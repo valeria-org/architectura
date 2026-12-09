@@ -28,12 +28,33 @@ use iced_x86::{
 };
 
 use crate::x86::manifest::{
-    X86_MANIFEST, X86_PROFILE_AVX, X86_PROFILE_AVX512, X86_PROFILE_BASELINE, X86_PROFILE_CRYPTO,
+    X86_FEATURE_ADX, X86_FEATURE_APX_F, X86_FEATURE_BMI1, X86_FEATURE_BMI2, X86_FEATURE_ENQCMD,
+    X86_FEATURE_INVPCID, X86_FEATURE_LZCNT, X86_FEATURE_MOVBE, X86_FEATURE_MOVDIR64B,
+    X86_FEATURE_MOVDIRI, X86_FEATURE_POPCNT, X86_FEATURE_RAO_INT, X86_FEATURE_VMX, X86_MANIFEST,
+    X86_PROFILE_AVX, X86_PROFILE_AVX512, X86_PROFILE_BASELINE, X86_PROFILE_CRYPTO,
     X86_PROFILE_LEGACY_BASE, X86_PROFILE_LEGACY_MMX, X86_PROFILE_MVEX, X86_PROFILE_OTHER_EXTENSION,
     X86_PROFILE_SSE, X86_PROFILE_X87,
 };
 use crate::x86::regmap;
 use crate::x86::table::X86_SEMANTICS;
+
+mod apx_alu;
+mod apx_amx;
+mod apx_bmi;
+mod apx_cmpccxadd;
+mod apx_conditional;
+mod apx_kmov;
+mod apx_memory;
+mod msr;
+mod rex2;
+use apx_alu::{AluForm, AluInsn};
+use apx_amx::{AmxForm, AmxInsn};
+use apx_bmi::{BmiForm, BmiInsn};
+use apx_cmpccxadd::{CmpccxaddForm, CmpccxaddInsn};
+use apx_conditional::{ConditionalForm, ConditionalInsn};
+use apx_kmov::{KmovForm, KmovInsn};
+use apx_memory::{MemoryForm, MemoryInsn};
+use msr::{MsrForm, MsrInsn};
 
 /// A decoded iced-x86 instruction, viewed through the neutral surface, with
 /// its raw bytes when it was decoded from a byte slice.
@@ -42,15 +63,312 @@ pub struct IcedInsn(
     Option<architectura_core::InsnEncoding>,
     /// iced-x86 decoder options governing the target's operand behavior.
     u32,
+    /// MPX rejects this legacy reserved-NOP encoding only when enabled.
+    bool,
+    /// Supplemental encodings have no iced Code.
+    Option<ApxInsn>,
+    /// REX2 reuses the legacy iced Code and projects its extended operands.
+    Option<rex2::Rex2>,
 );
+
+#[derive(Clone, Copy)]
+enum ApxOpcode {
+    PushPair,
+    PushPairHint,
+    PopPair,
+    PopPairHint,
+    PushHint,
+    PopHint,
+    Push16,
+    Push64,
+    Pop16,
+    Pop64,
+    JumpAbsolute,
+    Alu(AluForm),
+    Bmi(BmiForm),
+    Conditional(ConditionalForm),
+    Memory(MemoryForm),
+    Amx(AmxForm),
+    Cmpccxadd(CmpccxaddForm),
+    Kmov(KmovForm),
+    Msr(MsrForm),
+}
+
+impl ApxOpcode {
+    const ALL: [Self; 11] = [
+        Self::PushPair,
+        Self::PushPairHint,
+        Self::PopPair,
+        Self::PopPairHint,
+        Self::PushHint,
+        Self::PopHint,
+        Self::Push16,
+        Self::Push64,
+        Self::Pop16,
+        Self::Pop64,
+        Self::JumpAbsolute,
+    ];
+
+    const fn mnemonic(self) -> &'static str {
+        match self {
+            Self::PushPair => "PUSH2",
+            Self::PushPairHint => "PUSH2P",
+            Self::PopPair => "POP2",
+            Self::PopPairHint => "POP2P",
+            Self::PushHint => "PUSHP",
+            Self::PopHint => "POPP",
+            Self::Push16 | Self::Push64 => "PUSH",
+            Self::Pop16 | Self::Pop64 => "POP",
+            Self::JumpAbsolute => "JMPABS",
+            Self::Alu(form) => form.mnemonic(),
+            Self::Bmi(form) => form.mnemonic(),
+            Self::Conditional(form) => form.mnemonic(),
+            Self::Memory(form) => form.mnemonic(),
+            Self::Amx(form) => form.mnemonic(),
+            Self::Cmpccxadd(form) => form.mnemonic(),
+            Self::Kmov(form) => form.mnemonic(),
+            Self::Msr(form) => form.mnemonic(),
+        }
+    }
+
+    const fn semantic_row(self) -> &'static str {
+        match self {
+            Self::Push16 | Self::Push64 => "PUSH_REX2",
+            Self::Pop16 | Self::Pop64 => "POP_REX2",
+            Self::Alu(form) => form.semantic_row(),
+            Self::Bmi(form) => form.semantic_row(),
+            Self::Conditional(form) => form.semantic_row(),
+            Self::Memory(form) => form.semantic_row(),
+            Self::Amx(form) => form.semantic_row(),
+            Self::Cmpccxadd(form) => form.semantic_row(),
+            Self::Kmov(form) => form.semantic_row(),
+            Self::Msr(form) => form.semantic_row(),
+            _ => self.mnemonic(),
+        }
+    }
+
+    fn decoder_name(self) -> String {
+        match self {
+            Self::Push16 | Self::Push64 | Self::Pop16 | Self::Pop64 => {
+                format!("APX_{}_R{}", self.mnemonic(), self.width())
+            }
+            Self::Alu(form) => form.decoder_name(),
+            Self::Bmi(form) => form.decoder_name(),
+            Self::Conditional(form) => form.decoder_name(),
+            Self::Memory(form) => form.decoder_name(),
+            Self::Amx(form) => form.decoder_name(),
+            Self::Cmpccxadd(form) => form.decoder_name(),
+            Self::Kmov(form) => form.decoder_name(),
+            Self::Msr(form) => form.decoder_name(),
+            _ => format!("APX_{}", self.mnemonic()),
+        }
+    }
+
+    const fn is_pop(self) -> bool {
+        matches!(
+            self,
+            Self::PopPair | Self::PopPairHint | Self::PopHint | Self::Pop16 | Self::Pop64
+        )
+    }
+
+    const fn operand_count(self) -> usize {
+        match self {
+            Self::PushPair | Self::PushPairHint | Self::PopPair | Self::PopPairHint => 2,
+            Self::Alu(form) => form.operand_count(),
+            Self::Bmi(form) => form.operand_count(),
+            Self::Conditional(form) => form.operand_count(),
+            Self::Amx(form) => form.operand_count(),
+            Self::Cmpccxadd(_) => 3,
+            Self::Kmov(_) | Self::Memory(_) | Self::Msr(_) => 2,
+            _ => 1,
+        }
+    }
+
+    const fn width(self) -> u16 {
+        match self {
+            Self::Push16 | Self::Pop16 => 16,
+            Self::Alu(form) => form.width(),
+            Self::Bmi(form) => form.width(),
+            Self::Conditional(form) => form.width(),
+            Self::Memory(form) => form.width(),
+            Self::Amx(form) => form.width(),
+            Self::Cmpccxadd(form) => form.width(),
+            Self::Kmov(form) => form.width(),
+            _ => 64,
+        }
+    }
+
+    const fn flow(self) -> FlowClass {
+        match self {
+            Self::JumpAbsolute => FlowClass::UnconditionalBranch,
+            _ => FlowClass::Sequential,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ApxInsn {
+    Stack {
+        opcode: ApxOpcode,
+        registers: [u8; 2],
+    },
+    JumpAbsolute(u64),
+    Alu(AluInsn),
+    Bmi(BmiInsn),
+    Conditional(ConditionalInsn),
+    Memory(MemoryInsn),
+    Amx(AmxInsn),
+    Cmpccxadd(CmpccxaddInsn),
+    Kmov(KmovInsn),
+    Msr(MsrInsn),
+}
+
+impl ApxInsn {
+    const fn opcode(self) -> ApxOpcode {
+        match self {
+            Self::Stack { opcode, .. } => opcode,
+            Self::JumpAbsolute(_) => ApxOpcode::JumpAbsolute,
+            Self::Alu(insn) => ApxOpcode::Alu(insn.form()),
+            Self::Bmi(insn) => ApxOpcode::Bmi(insn.form()),
+            Self::Conditional(insn) => ApxOpcode::Conditional(insn.form()),
+            Self::Memory(insn) => ApxOpcode::Memory(insn.form()),
+            Self::Amx(insn) => ApxOpcode::Amx(insn.form()),
+            Self::Cmpccxadd(insn) => ApxOpcode::Cmpccxadd(insn.form()),
+            Self::Kmov(insn) => ApxOpcode::Kmov(insn.form()),
+            Self::Msr(insn) => ApxOpcode::Msr(insn.form()),
+        }
+    }
+
+    fn operand(self, index: usize) -> OperandView {
+        assert!(index < self.opcode().operand_count());
+        match self {
+            Self::Stack { opcode, registers } => {
+                OperandView::Register(regmap::gpr(u32::from(registers[index]), opcode.width()))
+            }
+            Self::JumpAbsolute(address) => OperandView::Immediate(
+                DecodedImmediate::try_from_u64(address, 64).expect("a 64-bit absolute address"),
+            ),
+            Self::Alu(insn) => insn.operand(index),
+            Self::Bmi(insn) => insn.operand(index),
+            Self::Conditional(insn) => insn.operand(index),
+            Self::Memory(insn) => insn.operand(index),
+            Self::Amx(insn) => insn.operand(index),
+            Self::Cmpccxadd(insn) => insn.operand(index),
+            Self::Kmov(insn) => insn.operand(index),
+            Self::Msr(insn) => insn.operand(index),
+        }
+    }
+
+    fn disassembly(self) -> String {
+        match self {
+            Self::JumpAbsolute(target) => format!("jmpabs {target:#x}"),
+            Self::Alu(insn) => insn.disassembly(),
+            Self::Bmi(insn) => insn.disassembly(),
+            Self::Conditional(insn) => insn.disassembly(),
+            Self::Memory(insn) => insn.disassembly(),
+            Self::Amx(insn) => insn.disassembly(),
+            Self::Cmpccxadd(insn) => insn.disassembly(),
+            Self::Kmov(insn) => insn.disassembly(),
+            Self::Msr(insn) => insn.disassembly(),
+            Self::Stack { opcode, registers } => {
+                let [first, second] = registers;
+                let mnemonic = opcode.mnemonic().to_ascii_lowercase();
+                let first = apx_gpr_name(first, opcode.width());
+                if opcode.operand_count() == 2 {
+                    let second = apx_gpr_name(second, opcode.width());
+                    format!("{mnemonic} {first},{second}")
+                } else {
+                    format!("{mnemonic} {first}")
+                }
+            }
+        }
+    }
+}
+
+fn apx_gpr_name(id: u8, bits: u16) -> String {
+    const LEGACY: [[&str; 8]; 4] = [
+        ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"],
+        ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"],
+        ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"],
+        ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"],
+    ];
+    let (row, suffix) = match bits {
+        8 => (0, "b"),
+        16 => (1, "w"),
+        32 => (2, "d"),
+        64 => (3, ""),
+        _ => unreachable!("unsupported APX GPR width"),
+    };
+    LEGACY[row]
+        .get(usize::from(id))
+        .map_or_else(|| format!("r{id}{suffix}"), |name| (*name).to_owned())
+}
 
 impl IcedInsn {
     /// Inspect the decoder-native instruction without bypassing this adapter's
-    /// checked construction boundary.
+    /// checked construction boundary. Supplemental encodings retain their
+    /// address, length and mode in a `Code::INVALID` sentinel. A generic REX2
+    /// instruction retains its legacy iced Code, with EGPRs available through
+    /// the normalized operands.
     pub const fn instruction(&self) -> &Instruction {
         &self.0
     }
 
+    /// Architectural mnemonic for a valid encoding outside iced-x86's catalog.
+    #[must_use]
+    pub fn supplemental_mnemonic(&self) -> Option<&'static str> {
+        self.4.map(|insn| insn.opcode().mnemonic())
+    }
+
+    /// Intel-syntax disassembly for encodings outside iced-x86's catalog.
+    #[must_use]
+    pub fn supplemental_disassembly(&self) -> Option<String> {
+        self.4
+            .map(ApxInsn::disassembly)
+            .or_else(|| self.5.and_then(|rex2| rex2.disassembly(&self.0)))
+    }
+
+    /// Uppercase architectural mnemonic for either decoder path.
+    #[must_use]
+    pub fn mnemonic_name(&self) -> String {
+        self.mnemonic_label().to_uppercase()
+    }
+
+    /// Symbolic identity published in [`decoder_catalog`].
+    #[must_use]
+    pub fn decoder_form_name(&self) -> String {
+        if let Some(insn) = self.4 {
+            insn.opcode().decoder_name()
+        } else {
+            format!("{:?}", self.0.code())
+        }
+    }
+
+    /// Architecture-owned catalog profiles for either decoder path.
+    #[must_use]
+    pub fn architecture_profiles(&self) -> Vec<ArchitectureProfileId> {
+        if self.4.is_some() {
+            vec![X86_PROFILE_OTHER_EXTENSION]
+        } else {
+            architecture_profiles_for_code(self.0.code())
+        }
+    }
+
+    /// Resolve the semantic row, including execution-state-dependent decoding
+    /// recovered from the original instruction bytes.
+    #[must_use]
+    pub fn semantic_index(&self) -> Option<SemIndex> {
+        if let Some(insn) = self.4 {
+            index_of(insn.opcode().semantic_row())
+        } else if self.3 {
+            index_of("MPX_INVALID")
+        } else {
+            sem_index(&self.0)
+        }
+    }
+
+    /// Return the native iced value. Supplemental encodings retain only their
+    /// address, length and mode in this representation.
     pub fn into_instruction(self) -> Instruction {
         self.0
     }
@@ -70,7 +388,7 @@ impl IcedInsn {
     /// the decode mode). It carries iced's [`Code::INVALID`] and lifts through
     /// the `UD2` row's `#UD` trap; see [`sem_index`].
     pub fn is_undefined_opcode(&self) -> bool {
-        self.0.code() == Code::INVALID
+        self.4.is_none() && self.0.code() == Code::INVALID
     }
 
     /// The `#UD` instruction for the complete invalid encoding of `len` bytes
@@ -79,6 +397,16 @@ impl IcedInsn {
     /// otherwise indistinguishable from truncated input, which is why
     /// [`Self::checked`] still refuses it.
     fn undefined_opcode(address: u64, len: usize, bitness: u32, bytes: &[u8]) -> Self {
+        Self::without_iced_code(address, len, bitness, bytes, None)
+    }
+
+    fn without_iced_code(
+        address: u64,
+        len: usize,
+        bitness: u32,
+        bytes: &[u8],
+        apx: Option<ApxInsn>,
+    ) -> Self {
         let mut insn = Instruction::default();
         insn.set_len(len);
         insn.set_code_size(match bitness {
@@ -88,7 +416,7 @@ impl IcedInsn {
         });
         insn.set_ip(address);
         insn.set_next_ip(address.wrapping_add(len as u64));
-        Self(insn, None, DecoderOptions::NONE).with_encoding(bytes)
+        Self(insn, None, DecoderOptions::NONE, false, apx, None).with_encoding(bytes)
     }
 
     /// The checked construction boundary. `bytes` are the bytes the
@@ -111,7 +439,7 @@ impl IcedInsn {
                     .with_detail(format!("iced produced an invalid immediate: {error}"))
             })?;
         }
-        let checked = Self(insn, None, decoder_options);
+        let checked = Self(insn, None, decoder_options, false, None, None);
         let checked = match bytes {
             Some(bytes) => checked.with_encoding(bytes),
             None => checked,
@@ -148,11 +476,17 @@ impl TryFrom<Instruction> for IcedInsn {
 
 impl InsnView for IcedInsn {
     fn operand_count(&self) -> usize {
+        if let Some(insn) = self.4 {
+            return insn.opcode().operand_count();
+        }
         self.0.op_count() as usize
             + usize::from(has_far_pointer_immediate(&self.0))
             + register_group(self.0.code()).map_or(0, |(_, members)| members as usize - 1)
     }
     fn operand(&self, i: usize) -> OperandView {
+        if let Some(insn) = self.4 {
+            return insn.operand(i);
+        }
         // A direct far pointer (`ptr16:16`/`ptr16:32`) is one iced operand
         // holding both halves. It is presented as the offset (operand 0, at the
         // operand size) followed by the 16-bit selector (operand 1): the
@@ -179,10 +513,26 @@ impl InsnView for IcedInsn {
                 &self.0, operand, members, member,
             )));
         }
-        convert_operand(&self.0, i as u32)
-            .expect("IcedInsn construction prevalidated every normalized operand")
+        let mut operand = convert_operand(&self.0, i as u32)
+            .expect("IcedInsn construction prevalidated every normalized operand");
+        if i == 1
+            && self.2 & DecoderOptions::AMD != 0
+            && self.0.code() == Code::Movsxd_r16_rm16
+            && let OperandView::Memory(memory) = &mut operand
+        {
+            // AMD APM Vol. 2 §2.5.9 and Vol. 3 MOVSXD: the memory source
+            // is a doubleword even when the destination is a word.
+            memory.size_bits = 32;
+        }
+        if let Some(rex2) = self.5 {
+            return rex2.project(&self.0, i as u32, operand);
+        }
+        operand
     }
     fn operand_width(&self) -> u16 {
+        if let Some(insn) = self.4 {
+            return insn.opcode().width();
+        }
         if let Some(bits) = stack_operand_size(self.0.code()) {
             return bits;
         }
@@ -211,6 +561,9 @@ impl InsnView for IcedInsn {
         }
     }
     fn flow_control(&self) -> FlowClass {
+        if let Some(insn) = self.4 {
+            return insn.opcode().flow();
+        }
         map_flow(self.0.flow_control())
     }
     fn byte_len(&self) -> usize {
@@ -223,7 +576,11 @@ impl InsnView for IcedInsn {
         self.0.next_ip()
     }
     fn predicate(&self) -> Option<Cond> {
-        map_condition(self.0.condition_code())
+        match self.4 {
+            Some(ApxInsn::Conditional(insn)) => insn.form().predicate(),
+            Some(ApxInsn::Cmpccxadd(insn)) => insn.form().predicate(),
+            _ => map_condition(self.0.condition_code()),
+        }
     }
     fn vector_shape(&self) -> Option<(u16, u16)> {
         vsib_vector_shape(&self.0)
@@ -265,6 +622,14 @@ impl InsnView for IcedInsn {
         let OperandView::Register(reg) = self.operand(operand) else {
             return RegisterWritePolicy::Default;
         };
+        let apx_zero_upper = match self.4 {
+            Some(ApxInsn::Alu(insn)) => insn.form().zero_upper(),
+            Some(ApxInsn::Conditional(insn)) => insn.form().zero_upper(),
+            _ => false,
+        };
+        if operand == 0 && apx_zero_upper {
+            return RegisterWritePolicy::ZeroUpper;
+        }
         if reg.id.cid < regmap::VEC_BASE || reg.id.cid >= regmap::VEC_BASE + 32 {
             return RegisterWritePolicy::Default;
         }
@@ -311,12 +676,58 @@ impl InsnView for IcedInsn {
         }
     }
     fn required_address_bits(&self) -> Option<u16> {
+        if let Some(rex2) = self.5 {
+            return Some(rex2.address_bits());
+        }
+        match self.4 {
+            Some(ApxInsn::Alu(insn)) => return Some(insn.address_bits()),
+            Some(ApxInsn::Bmi(insn)) => return Some(insn.address_bits()),
+            Some(ApxInsn::Conditional(insn)) => return Some(insn.address_bits()),
+            Some(ApxInsn::Memory(insn)) => return Some(insn.address_bits()),
+            Some(ApxInsn::Amx(insn)) => return Some(insn.address_bits()),
+            Some(ApxInsn::Cmpccxadd(insn)) => return Some(insn.address_bits()),
+            Some(ApxInsn::Kmov(insn)) => return Some(insn.address_bits()),
+            Some(_) => return Some(64),
+            None => {}
+        }
         // String instructions share one `Code` across address sizes; the `67`
         // prefix is visible only in which implicit SI/DI operand iced decodes.
         // That width sizes the pointer and count registers (SI/DI/CX vs
         // ESI/EDI/ECX vs RSI/RDI/RCX).
         if let Some(bits) = string_address_bits(&self.0) {
             return Some(bits);
+        }
+        if self.0.code() == Code::Loadall386 {
+            // LOADALL386 addresses its image through ES:(E)DI. iced exposes
+            // no operand for the image, so recover 67h from the encoding.
+            let address_override = self
+                .1
+                .as_ref()
+                .is_some_and(|encoding| encoding.as_bytes().contains(&0x67));
+            return match (self.mode_addr_bits(), address_override) {
+                (Some(16), true) => Some(32),
+                (Some(32), true) => Some(16),
+                (bits, _) => bits,
+            };
+        }
+        let strided_sib = self
+            .0
+            .code()
+            .op_code()
+            .op_kinds()
+            .contains(&OpCodeOperandKind::sibmem);
+        if strided_sib || (self.0.is_vsib() && self.0.encoding() != EncodingKind::MVEX) {
+            let base = self.0.memory_base();
+            let bytes = if base == Register::None {
+                // Displacement-only SIBs report 4 or 8 from iced according to
+                // the address size, even though both encode a disp32.
+                self.0.memory_displ_size() as usize
+            } else {
+                base.size()
+            };
+            if matches!(bytes, 4 | 8) {
+                return Some((bytes * 8) as u16);
+            }
         }
         match self.0.code().op_code().address_size() {
             16 | 32 | 64 => Some(self.0.code().op_code().address_size() as u16),
@@ -355,7 +766,26 @@ impl InsnView for IcedInsn {
     fn memory_alignment(&self) -> Option<architectura_core::MemoryAlignmentRequirement> {
         x86_memory_alignment(&self.0, self.2)
     }
+    fn memory_alignment_on_operand_use(&self) -> bool {
+        // These programs check vector state before accessing an operand.
+        x86_is_aligned_vector_move(&self.0)
+    }
+    fn memory_alignment_mask_lanes(&self) -> Option<u8> {
+        let insn = &self.0;
+        if self.2 & MASKED_ALIGNMENT_OPTION == 0
+            || insn.encoding() != EncodingKind::EVEX
+            || !x86_is_aligned_vector_move(insn)
+            || matches!(insn.op_mask(), Register::None | Register::K0)
+            || !insn.op_kinds().any(|kind| kind == OpKind::Memory)
+        {
+            return None;
+        }
+        u8::try_from(insn.memory_size().element_count()).ok()
+    }
     fn operand_size_attribute(&self) -> Option<u16> {
+        if let Some(insn) = self.4 {
+            return Some(insn.opcode().width());
+        }
         match self.0.code().op_code().operand_size() {
             bits @ (16 | 32 | 64) => Some(bits as u16),
             _ => None,
@@ -474,6 +904,11 @@ impl DecodedInsn for IcedInsn {
     fn mnemonic(&self) -> Mnemonic {
         self.0.mnemonic()
     }
+
+    fn mnemonic_label(&self) -> String {
+        self.supplemental_mnemonic()
+            .map_or_else(|| format!("{:?}", self.0.mnemonic()), str::to_owned)
+    }
 }
 
 /// The x86 alignment `#GP(0)` (SDM vol. 1 §4.1.1; vol. 2 exception classes).
@@ -487,6 +922,23 @@ const ALIGNMENT_GP: architectura_core::FaultKind = architectura_core::FaultKind:
 /// when the CPU's `MXCSR_MASK` does, so on Intel (where it is reserved) the bit
 /// is architecturally always clear and the waiver never applies.
 const MXCSR_MM_BIT: u16 = 17;
+
+fn x86_is_aligned_vector_move(insn: &Instruction) -> bool {
+    use EncodingKind::{Legacy, EVEX, VEX};
+    use Mnemonic::*;
+
+    matches!(
+        (insn.encoding(), insn.mnemonic()),
+        (
+            Legacy,
+            Movaps | Movapd | Movdqa | Movntps | Movntpd | Movntdq | Movntdqa
+        ) | (
+            VEX | EVEX,
+            Vmovaps | Vmovapd | Vmovntps | Vmovntpd | Vmovntdq | Vmovntdqa
+        ) | (VEX, Vmovdqa)
+            | (EVEX, Vmovdqa32 | Vmovdqa64)
+    )
+}
 
 /// The architectural natural-alignment requirement of one decoded form.
 ///
@@ -502,12 +954,11 @@ const MXCSR_MM_BIT: u16 = 17;
 ///   `MOVUPD`, `MOVDQU`, `LDDQU` and `PCMPxSTRx`. Narrower scalar/`m64`/`m32`
 ///   forms and all VEX/EVEX non-moves carry no requirement. With the AMD
 ///   personality, legacy SHA1/SHA256 memory operands also allow unaligned access.
-/// - `MOVDIR64B`: the destination address (register operand 0) must be
-///   64-byte aligned.
-///
-/// FXSAVE/FXRSTOR and CMPXCHG16B author their own checks; XSAVE-family and CET
-/// shadow-stack alignment stays inside their opaque boundaries, whose
-/// higher-priority enablement `#UD` is not modelled ahead of a guard.
+/// FXSAVE/FXRSTOR, CMPXCHG16B, AES, PCLMULQDQ, GFNI and covered packed SSE
+/// arithmetic, comparisons, rounding and conversions author their own checks.
+/// MOVDIR64B aligns the linear ES destination after its explicit source load.
+/// XSAVE-family and CET shadow-stack alignment stays inside their opaque
+/// boundaries along with the higher-priority enablement `#UD`.
 fn x86_memory_alignment(
     insn: &Instruction,
     decoder_options: u32,
@@ -516,40 +967,172 @@ fn x86_memory_alignment(
     if insn.encoding() == EncodingKind::MVEX {
         return mvex_alignment(insn);
     }
-    if insn.mnemonic() == Mnemonic::Movdir64b {
-        return (insn.op_count() == 2 && insn.op_kind(0) == OpKind::Register).then_some(
-            MemoryAlignmentRequirement {
-                operand: 0,
-                bytes: 64,
-                fault: ALIGNMENT_GP,
-                waiver: None,
-            },
-        );
+    if matches!(
+        insn.mnemonic(),
+        Mnemonic::Aesenc
+            | Mnemonic::Aesenclast
+            | Mnemonic::Aesdec
+            | Mnemonic::Aesdeclast
+            | Mnemonic::Aesimc
+            | Mnemonic::Aeskeygenassist
+            | Mnemonic::Cvtpd2pi
+            | Mnemonic::Cvttpd2pi
+            | Mnemonic::Cvtdq2ps
+            | Mnemonic::Cvtpd2dq
+            | Mnemonic::Cvtpd2ps
+            | Mnemonic::Cvtps2dq
+            | Mnemonic::Cvttpd2dq
+            | Mnemonic::Cvttps2dq
+            | Mnemonic::Pclmulqdq
+            | Mnemonic::Gf2p8mulb
+            | Mnemonic::Gf2p8affineqb
+            | Mnemonic::Gf2p8affineinvqb
+            | Mnemonic::Sqrtps
+            | Mnemonic::Sqrtpd
+            | Mnemonic::Addps
+            | Mnemonic::Addpd
+            | Mnemonic::Subps
+            | Mnemonic::Subpd
+            | Mnemonic::Mulps
+            | Mnemonic::Mulpd
+            | Mnemonic::Divps
+            | Mnemonic::Divpd
+            | Mnemonic::Minps
+            | Mnemonic::Minpd
+            | Mnemonic::Maxps
+            | Mnemonic::Maxpd
+            | Mnemonic::Cmpps
+            | Mnemonic::Cmppd
+            | Mnemonic::Roundps
+            | Mnemonic::Roundpd
+            | Mnemonic::Haddps
+            | Mnemonic::Haddpd
+            | Mnemonic::Hsubps
+            | Mnemonic::Hsubpd
+            | Mnemonic::Addsubps
+            | Mnemonic::Addsubpd
+            | Mnemonic::Dpps
+            | Mnemonic::Dppd
+            | Mnemonic::Shufps
+            | Mnemonic::Shufpd
+            | Mnemonic::Unpcklps
+            | Mnemonic::Unpckhps
+            | Mnemonic::Unpcklpd
+            | Mnemonic::Unpckhpd
+            | Mnemonic::Movsldup
+            | Mnemonic::Movshdup
+            | Mnemonic::Pblendvb
+            | Mnemonic::Blendvps
+            | Mnemonic::Blendvpd
+            | Mnemonic::Pblendw
+            | Mnemonic::Blendps
+            | Mnemonic::Blendpd
+            | Mnemonic::Pshufd
+            | Mnemonic::Pshufhw
+            | Mnemonic::Pshuflw
+            | Mnemonic::Psignb
+            | Mnemonic::Psignw
+            | Mnemonic::Psignd
+            | Mnemonic::Palignr
+            | Mnemonic::Pxor
+            | Mnemonic::Pand
+            | Mnemonic::Por
+            | Mnemonic::Pandn
+            | Mnemonic::Andps
+            | Mnemonic::Andpd
+            | Mnemonic::Andnps
+            | Mnemonic::Andnpd
+            | Mnemonic::Orps
+            | Mnemonic::Orpd
+            | Mnemonic::Xorps
+            | Mnemonic::Xorpd
+            | Mnemonic::Paddb
+            | Mnemonic::Paddw
+            | Mnemonic::Paddd
+            | Mnemonic::Paddq
+            | Mnemonic::Psubb
+            | Mnemonic::Psubw
+            | Mnemonic::Psubd
+            | Mnemonic::Psubq
+            | Mnemonic::Pmaddwd
+            | Mnemonic::Pmaddubsw
+            | Mnemonic::Phaddw
+            | Mnemonic::Phaddd
+            | Mnemonic::Phaddsw
+            | Mnemonic::Phsubw
+            | Mnemonic::Phsubd
+            | Mnemonic::Phsubsw
+            | Mnemonic::Pmulhrsw
+            | Mnemonic::Pshufb
+            | Mnemonic::Phminposuw
+            | Mnemonic::Ptest
+            | Mnemonic::Mpsadbw
+            | Mnemonic::Psllw
+            | Mnemonic::Pslld
+            | Mnemonic::Psllq
+            | Mnemonic::Psrlw
+            | Mnemonic::Psrld
+            | Mnemonic::Psrlq
+            | Mnemonic::Psraw
+            | Mnemonic::Psrad
+            | Mnemonic::Punpcklbw
+            | Mnemonic::Punpckhbw
+            | Mnemonic::Punpcklwd
+            | Mnemonic::Punpckhwd
+            | Mnemonic::Punpckldq
+            | Mnemonic::Punpckhdq
+            | Mnemonic::Punpcklqdq
+            | Mnemonic::Punpckhqdq
+            | Mnemonic::Paddsb
+            | Mnemonic::Paddsw
+            | Mnemonic::Paddusb
+            | Mnemonic::Paddusw
+            | Mnemonic::Psubsb
+            | Mnemonic::Psubsw
+            | Mnemonic::Psubusb
+            | Mnemonic::Psubusw
+            | Mnemonic::Pminub
+            | Mnemonic::Pminuw
+            | Mnemonic::Pminud
+            | Mnemonic::Pminsb
+            | Mnemonic::Pminsw
+            | Mnemonic::Pminsd
+            | Mnemonic::Pmaxub
+            | Mnemonic::Pmaxuw
+            | Mnemonic::Pmaxud
+            | Mnemonic::Pmaxsb
+            | Mnemonic::Pmaxsw
+            | Mnemonic::Pmaxsd
+            | Mnemonic::Pcmpeqb
+            | Mnemonic::Pcmpeqw
+            | Mnemonic::Pcmpeqd
+            | Mnemonic::Pcmpeqq
+            | Mnemonic::Pcmpgtb
+            | Mnemonic::Pcmpgtw
+            | Mnemonic::Pcmpgtd
+            | Mnemonic::Pcmpgtq
+            | Mnemonic::Pabsb
+            | Mnemonic::Pabsw
+            | Mnemonic::Pabsd
+            | Mnemonic::Pmulhw
+            | Mnemonic::Pmulhuw
+            | Mnemonic::Pmuldq
+            | Mnemonic::Pmuludq
+            | Mnemonic::Pmullw
+            | Mnemonic::Pmulld
+            | Mnemonic::Pavgb
+            | Mnemonic::Pavgw
+            | Mnemonic::Psadbw
+    ) {
+        // The programs check SSE enablement and applicable pending faults
+        // before memory alignment.
+        return None;
     }
     let operand = (0..insn.op_count()).find(|&i| insn.op_kind(i) == OpKind::Memory)?;
     let bytes = u16::try_from(insn.memory_size().size()).ok()?;
     let encoding = insn.encoding();
-    let explicit = match insn.mnemonic() {
-        Mnemonic::Movaps
-        | Mnemonic::Movapd
-        | Mnemonic::Movdqa
-        | Mnemonic::Movntps
-        | Mnemonic::Movntpd
-        | Mnemonic::Movntdq
-        | Mnemonic::Movntdqa => encoding == EncodingKind::Legacy,
-        Mnemonic::Vmovaps
-        | Mnemonic::Vmovapd
-        | Mnemonic::Vmovdqa
-        | Mnemonic::Vmovdqa32
-        | Mnemonic::Vmovdqa64
-        | Mnemonic::Vmovntps
-        | Mnemonic::Vmovntpd
-        | Mnemonic::Vmovntdq
-        | Mnemonic::Vmovntdqa => matches!(encoding, EncodingKind::VEX | EncodingKind::EVEX),
-        _ => false,
-    };
     let operand = u8::try_from(operand).ok()?;
-    if explicit {
+    if x86_is_aligned_vector_move(insn) {
         return matches!(bytes, 16 | 32 | 64).then_some(MemoryAlignmentRequirement {
             operand,
             bytes,
@@ -588,7 +1171,9 @@ fn x86_memory_alignment(
     })
 }
 
-/// A stateless x86 decoder over iced-x86 with no optional decoder personality.
+/// A stateless x86 decoder over iced-x86 with the baseline instruction map.
+/// MPX encodings retain their decode so their DSL programs can read the
+/// machine's effective MPX enable at execution time.
 pub struct IcedX86Decoder;
 
 impl Decoder for IcedX86Decoder {
@@ -655,6 +1240,9 @@ impl IcedX86DecoderWithOptions {
     /// option for this, so the bit is this adapter's own ([`POP_CS_OPTION`]);
     /// it never reaches iced.
     pub const POP_CS: Self = Self(POP_CS_OPTION);
+    /// Use the emulator profile that skips aligned EVEX move alignment
+    /// checks when every destination lane is masked off.
+    pub const SUPPRESS_EMPTY_MASK_ALIGNMENT: Self = Self(MASKED_ALIGNMENT_OPTION);
     /// AMD personality: the decode differences between AMD and Intel
     /// processors. In 64-bit mode AMD honours the `66` operand-size prefix
     /// on near branches (`Jcc`/`JMP`/`CALL rel16`, `RET`, `CALL`/`JMP r/m16`),
@@ -662,7 +1250,8 @@ impl IcedX86DecoderWithOptions {
     /// truncated to 16 bits. AMD also has no `REX.W` far `CALL`/`JMP [mem]`
     /// or `LSS`/`LFS`/`LGS` with a 64-bit offset, decodes `UD0` without a
     /// ModRM byte, and reads `LOCK MOV CR0` as `MOV CR8`.
-    /// Its legacy SHA1/SHA256 memory operands permit unaligned access.
+    /// Its legacy SHA1/SHA256 memory operands permit unaligned access, and
+    /// `MOVSXD r16, [mem]` reads a doubleword.
     pub const AMD: Self = Self(DecoderOptions::AMD);
 }
 
@@ -670,6 +1259,9 @@ impl IcedX86DecoderWithOptions {
 /// `0F`. It lies outside every iced [`DecoderOptions`] bit and is stripped
 /// before the options reach iced.
 pub const POP_CS_OPTION: u32 = 0x8000_0000;
+// This adapter-owned option follows the aligned masked move behavior in
+// Bochs. The default keeps the alignment requirement in Intel's E1 table.
+const MASKED_ALIGNMENT_OPTION: u32 = 0x4000_0000;
 
 /// The 8086 prefixes: segment overrides, `LOCK`, `REPNE`, `REP`. (`64`-`67`
 /// are not prefixes on the 8086; they alias the `7x` conditional jumps.)
@@ -737,7 +1329,30 @@ fn decode_with_options(
     {
         return IcedInsn::checked(insn, Some(bytes), options).map(DecodeOutcome::unchanged);
     }
-    let mut dec = IcedDecoder::with_ip(bitness, bytes, address, options & !POP_CS_OPTION);
+    if bitness == 64
+        && options & DecoderOptions::KNC == 0
+        && let Some(insn) = decode_supplemental(bytes, address, context, options)
+    {
+        return insn.map(DecodeOutcome::unchanged);
+    }
+    // iced makes even ordinary MPX instructions reserved NOPs by default.
+    // Select the MPX encoding map for the baseline, and preserve explicit
+    // decoder personalities, including AMD and FORCE_RESERVED_NOP.
+    let decode_options = options & !MASKED_ALIGNMENT_OPTION;
+    let mut iced_options = if decode_options == DecoderOptions::NONE {
+        DecoderOptions::MPX
+    } else {
+        decode_options & !POP_CS_OPTION
+    };
+    // On CPUs lacking these extensions the legacy prefixed encodings
+    // execute as BSF/BSR. The EVEX count forms have their own feature checks.
+    if !context.enabled_features().contains(X86_FEATURE_BMI1) {
+        iced_options |= DecoderOptions::NO_MPFX_0FBC;
+    }
+    if !context.enabled_features().contains(X86_FEATURE_LZCNT) {
+        iced_options |= DecoderOptions::NO_MPFX_0FBD;
+    }
+    let mut dec = IcedDecoder::with_ip(bitness, bytes, address, iced_options);
     if !dec.can_decode() {
         return Err(DecoderFailure::new(
             DecoderFailureKind::TruncatedInput,
@@ -754,8 +1369,18 @@ fn decode_with_options(
     // trap. Running out of bytes is not that: the rest of the instruction is
     // unknown, and fetching it is the caller's fault to report.
     if insn.is_invalid() {
+        let mpx_encoding = iced_options & DecoderOptions::MPX != 0
+            && iced_options & DecoderOptions::FORCE_RESERVED_NOP == 0
+            && has_mpx_opcode(bytes, bitness);
         let len = if dec.last_error() == DecoderError::NoMoreBytes {
-            match truncated_invalid_length(bytes, bitness, address, options & !POP_CS_OPTION) {
+            // These opcodes always have a ModRM byte and its full address
+            // encoding. An invalid bounds-register field does not turn a
+            // missing SIB or displacement byte into iced's phantom read.
+            match if mpx_encoding {
+                None
+            } else {
+                truncated_invalid_length(bytes, bitness, address, iced_options)
+            } {
                 Some(len) => len,
                 None => {
                     return Err(DecoderFailure::new(
@@ -782,6 +1407,13 @@ fn decode_with_options(
                 "invalid encoding at the 15-byte instruction limit (#UD, or #GP(0) when longer)",
             ));
         }
+        if mpx_encoding
+            && let Some(nop) = decode_mpx_reserved_nop(bytes, len, address, bitness, iced_options)
+        {
+            let mut decoded = IcedInsn::checked(nop, Some(bytes), options)?;
+            decoded.3 = true;
+            return Ok(DecodeOutcome::unchanged(decoded));
+        }
         return Ok(DecodeOutcome::unchanged(IcedInsn::undefined_opcode(
             address, len, bitness, bytes,
         )));
@@ -803,8 +1435,18 @@ fn decode_with_options(
         (CpuidFeature::SSE2, DecodeFeature(0)),
         (CpuidFeature::AVX, DecodeFeature(1)),
         (CpuidFeature::AVX2, DecodeFeature(2)),
-        (CpuidFeature::BMI2, DecodeFeature(3)),
+        (CpuidFeature::BMI2, X86_FEATURE_BMI2),
         (CpuidFeature::AES, DecodeFeature(4)),
+        (CpuidFeature::ADX, X86_FEATURE_ADX),
+        (CpuidFeature::BMI1, X86_FEATURE_BMI1),
+        (CpuidFeature::MOVBE, X86_FEATURE_MOVBE),
+        (CpuidFeature::POPCNT, X86_FEATURE_POPCNT),
+        (CpuidFeature::MOVDIRI, X86_FEATURE_MOVDIRI),
+        (CpuidFeature::MOVDIR64B, X86_FEATURE_MOVDIR64B),
+        (CpuidFeature::ENQCMD, X86_FEATURE_ENQCMD),
+        (CpuidFeature::RAO_INT, X86_FEATURE_RAO_INT),
+        (CpuidFeature::VMX, X86_FEATURE_VMX),
+        (CpuidFeature::INVPCID, X86_FEATURE_INVPCID),
     ] {
         if insn.cpuid_features().contains(&cpuid) && !context.enabled_features().contains(feature) {
             return Err(DecoderFailure::new(
@@ -818,6 +1460,225 @@ fn decode_with_options(
         }
     }
     IcedInsn::checked(insn, Some(bytes), options).map(DecodeOutcome::unchanged)
+}
+
+fn decode_supplemental(
+    bytes: &[u8],
+    address: u64,
+    context: &DecodeContext<NoDecodeState>,
+    options: u32,
+) -> Option<Result<IcedInsn, DecoderFailure>> {
+    let features = context.enabled_features();
+    let prefix_len = bytes
+        .iter()
+        .take(MAX_INSTRUCTION_BYTES)
+        .take_while(|&&byte| is_8086_prefix(byte) || matches!(byte, 0x40..=0x4f | 0x64..=0x67))
+        .count();
+    let (prefixes, rest) = bytes.split_at(prefix_len);
+    match rest.first() {
+        Some(0x0f) => apx_alu::decode_legacy_movrs(bytes, address, features, prefixes, rest)
+            .or_else(|| msr::decode(bytes, address, features, prefixes, rest)),
+        Some(0xc4) => apx_amx::decode(bytes, address, features, prefixes, rest)
+            .or_else(|| msr::decode(bytes, address, features, prefixes, rest)),
+        Some(0xd5) => Some(
+            decode_apx_rex2(bytes, address, features, prefixes, rest)
+                .unwrap_or_else(|| rex2::decode(bytes, address, context, options, prefixes, rest)),
+        ),
+        Some(0x62) => decode_apx_stack_pair(bytes, address, features, prefixes, rest)
+            .or_else(|| apx_alu::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| apx_bmi::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| apx_conditional::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| apx_memory::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| apx_amx::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| apx_cmpccxadd::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| apx_kmov::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| msr::decode(bytes, address, features, prefixes, rest)),
+        _ => None,
+    }
+}
+
+/// Intel APX rev. 9 §§3.1.2.1, 4.2.19, 4.2.20 and chapters 7 and 9.
+fn decode_apx_rex2(
+    bytes: &[u8],
+    address: u64,
+    features: &architectura_core::EnabledFeatures,
+    prefixes: &[u8],
+    rest: &[u8],
+) -> Option<Result<IcedInsn, DecoderFailure>> {
+    let &[0xd5, rex2, instruction, ..] = rest else {
+        return features.contains(X86_FEATURE_APX_F).then(|| {
+            Err(DecoderFailure::new(
+                DecoderFailureKind::TruncatedInput,
+                address,
+                bytes.len(),
+            ))
+        });
+    };
+    if rex2 & 0x80 != 0 {
+        return None;
+    }
+    let operand_size_override = prefixes.contains(&0x66);
+    let wide = rex2 & 8 != 0;
+    let opcode = match (instruction, wide, operand_size_override) {
+        (0xa1, _, _) => ApxOpcode::JumpAbsolute,
+        (0x50..=0x57, true, _) => ApxOpcode::PushHint,
+        (0x58..=0x5f, true, _) => ApxOpcode::PopHint,
+        (0x50..=0x57, false, true) => ApxOpcode::Push16,
+        (0x58..=0x5f, false, true) => ApxOpcode::Pop16,
+        (0x50..=0x57, false, false) => ApxOpcode::Push64,
+        (0x58..=0x5f, false, false) => ApxOpcode::Pop64,
+        _ => return None,
+    };
+    let is_jump = matches!(opcode, ApxOpcode::JumpAbsolute);
+    let opcode_end = prefixes.len() + 3;
+    let invalid = prefixes
+        .last()
+        .is_some_and(|&byte| matches!(byte, 0x40..=0x4f))
+        || prefixes.contains(&0xf0)
+        || is_jump
+            && (wide
+                || prefixes
+                    .iter()
+                    .any(|&byte| matches!(byte, 0x40..=0x4f | 0x66 | 0x67 | 0xf2 | 0xf3)))
+        || !features.contains(X86_FEATURE_APX_F);
+    // A rejected opcode or prefix combination does not consume an immediate.
+    let len = opcode_end + if is_jump && !invalid { 8 } else { 0 };
+    if len > MAX_INSTRUCTION_BYTES {
+        return Some(Err(DecoderFailure::new(
+            DecoderFailureKind::InvalidEncoding,
+            address,
+            bytes.len(),
+        )
+        .with_detail("APX REX2 encoding exceeds the 15-byte instruction limit")));
+    }
+    if invalid {
+        return Some(Ok(IcedInsn::undefined_opcode(address, len, 64, bytes)));
+    }
+    let decoded = if is_jump {
+        let Some(target) = rest[3..].first_chunk::<8>() else {
+            return Some(Err(DecoderFailure::new(
+                DecoderFailureKind::TruncatedInput,
+                address,
+                bytes.len(),
+            )));
+        };
+        ApxInsn::JumpAbsolute(u64::from_le_bytes(*target))
+    } else {
+        let register = (instruction & 7) | ((rex2 & 1) << 3) | (rex2 & 0x10);
+        ApxInsn::Stack {
+            opcode,
+            registers: [register, 0],
+        }
+    };
+    Some(Ok(IcedInsn::without_iced_code(
+        address,
+        len,
+        64,
+        bytes,
+        Some(decoded),
+    )))
+}
+
+/// Intel APX rev. 9, EVEX map 4 and exception class APX-EVEX-PP2. Only
+/// register forms belong to this overlay. Other encodings stay with iced.
+fn decode_apx_stack_pair(
+    bytes: &[u8],
+    address: u64,
+    features: &architectura_core::EnabledFeatures,
+    prefixes: &[u8],
+    rest: &[u8],
+) -> Option<Result<IcedInsn, DecoderFailure>> {
+    let [0x62, p0, p1, p2, opcode @ (0xff | 0x8f), ..] = *rest else {
+        return None;
+    };
+    if p0 & 7 != 4 {
+        return None;
+    }
+    let len = prefixes.len() + 6;
+    if len > MAX_INSTRUCTION_BYTES {
+        return Some(Err(DecoderFailure::new(
+            DecoderFailureKind::InvalidEncoding,
+            address,
+            bytes.len(),
+        )
+        .with_detail(
+            "APX stack-pair encoding exceeds the 15-byte instruction limit",
+        )));
+    }
+    let Some(&modrm) = rest.get(5) else {
+        return Some(Err(DecoderFailure::new(
+            DecoderFailureKind::TruncatedInput,
+            address,
+            bytes.len(),
+        )));
+    };
+    let opcode = match (opcode, modrm & 0xf8, p1 & 0x80 != 0) {
+        (0xff, 0xf0, false) => ApxOpcode::PushPair,
+        (0xff, 0xf0, true) => ApxOpcode::PushPairHint,
+        (0x8f, 0xc0, false) => ApxOpcode::PopPair,
+        (0x8f, 0xc0, true) => ApxOpcode::PopPairHint,
+        _ => return None,
+    };
+    let first = ((!p1 >> 3) & 0xf) | ((!p2 & 8) << 1);
+    let second = (modrm & 7) | ((!p0 & 0x20) >> 2) | ((p0 & 8) << 1);
+    let invalid_prefix = prefixes
+        .iter()
+        .any(|&byte| matches!(byte, 0x40..=0x4f | 0x66 | 0xf0 | 0xf2 | 0xf3));
+    if invalid_prefix
+        || p1 & 7 != 4
+        || p2 & 0xf7 != 0x10
+        || [first, second].contains(&(regmap::RSP as u8))
+        || opcode.is_pop() && first == second
+        || !features.contains(X86_FEATURE_APX_F)
+    {
+        return Some(Ok(IcedInsn::undefined_opcode(address, len, 64, bytes)));
+    }
+    let pair = ApxInsn::Stack {
+        opcode,
+        registers: [first, second],
+    };
+    Some(Ok(IcedInsn::without_iced_code(
+        address,
+        len,
+        64,
+        bytes,
+        Some(pair),
+    )))
+}
+
+fn has_mpx_opcode(bytes: &[u8], bitness: u32) -> bool {
+    let bytes = &bytes[..bytes.len().min(MAX_INSTRUCTION_BYTES)];
+    let prefix_len = bytes
+        .iter()
+        .take_while(|&&byte| {
+            is_8086_prefix(byte)
+                || matches!(byte, 0x64..=0x67)
+                || bitness == 64 && matches!(byte, 0x40..=0x4f)
+        })
+        .count();
+    matches!(bytes.get(prefix_len..), Some([0x0f, 0x1a | 0x1b, ..]))
+}
+
+/// Intel SDM Vol. 1 Appendix E.4.1 and E.5.1. A strictly rejected MPX form
+/// can still be a legacy NOP with MPX disabled. Accept only a complete
+/// second strict decode of the same length in iced's legacy map.
+fn decode_mpx_reserved_nop(
+    bytes: &[u8],
+    length: usize,
+    address: u64,
+    bitness: u32,
+    options: u32,
+) -> Option<Instruction> {
+    let bytes = bytes.get(..length)?;
+    let mut decoder = IcedDecoder::with_ip(
+        bitness,
+        bytes,
+        address,
+        (options & !DecoderOptions::NO_INVALID_CHECK) | DecoderOptions::FORCE_RESERVED_NOP,
+    );
+    let nop = decoder.decode();
+    (nop.mnemonic() == Mnemonic::Reservednop && nop.len() == length && !nop.has_lock_prefix())
+        .then_some(nop)
 }
 
 /// The length of the #UD instruction at the start of `bytes`, which iced
@@ -1725,6 +2586,9 @@ fn catalog_operand_access(
     kind: DecoderOperandKind,
     reported: OpAccess,
 ) -> DecoderOperandAccess {
+    if kind == DecoderOperandKind::Memory && has_mpx_mib(code) {
+        return DecoderOperandAccess::Address;
+    }
     // AMD INSERTQ preserves the destination bits outside the inserted field,
     // so operand 0 is architecturally read-modify-write. iced's synthetic
     // InstructionInfo query reports it as write-only for the immediate form;
@@ -1734,6 +2598,10 @@ fn catalog_operand_access(
         Mnemonic::Insertq | Mnemonic::Rdsspq | Mnemonic::Rdsspd
     ) && index == 0
     {
+        return DecoderOperandAccess::ReadWrite;
+    }
+    if index == 0 && matches!(code.mnemonic(), Mnemonic::Tileloadd | Mnemonic::Tileloaddt1) {
+        // A resumed load preserves the destination rows preceding start_row.
         return DecoderOperandAccess::ReadWrite;
     }
     if kind == DecoderOperandKind::Immediate {
@@ -1942,7 +2810,10 @@ fn representative_register(bits: u16, index: usize) -> Register {
 /// (`dq`/`dpd`) (KNC ISA §2.2.2-2.2.3).
 fn catalog_memory_bits(code: Code) -> u16 {
     let opcode = code.op_code();
-    let bits = u16::try_from(opcode.memory_size().size().saturating_mul(8)).unwrap_or(u16::MAX);
+    let bits = decoded_memory_bits(opcode.memory_size());
+    if has_mpx_mib(code) {
+        return 64;
+    }
     if bits == 0
         && code.encoding() == EncodingKind::MVEX
         && opcode
@@ -1955,12 +2826,40 @@ fn catalog_memory_bits(code: Code) -> u16 {
     bits
 }
 
+fn decoded_memory_bits(size: MemorySize) -> u16 {
+    // Iced reports zero bytes for SIBMEM because TILECFG sets the accessed
+    // extent. The operand contract describes the maximum palette-1 tile.
+    if size == MemorySize::Tile {
+        return 8192;
+    }
+    u16::try_from(size.size().saturating_mul(8)).unwrap_or(u16::MAX)
+}
+
+fn has_mpx_mib(code: Code) -> bool {
+    matches!(code, Code::Bndldx_bnd_mib | Code::Bndstx_mib_bnd)
+}
+
 fn operand_profiles(code: Code) -> Vec<DecoderOperandProfile> {
     let opcode = code.op_code();
     let memory_bits = catalog_memory_bits(code);
     let mut profiles = vec![Vec::new()];
-    for &kind in opcode.op_kinds().iter().take(opcode.op_count() as usize) {
-        let alternatives = operand_alternatives(kind, memory_bits);
+    for (index, &kind) in opcode
+        .op_kinds()
+        .iter()
+        .take(opcode.op_count() as usize)
+        .enumerate()
+    {
+        let mut alternatives = operand_alternatives(kind, memory_bits);
+        if code == Code::Movsxd_r16_rm16
+            && index == 1
+            && let Some(&memory) = alternatives
+                .iter()
+                .find(|operand| operand.kind == DecoderOperandKind::Memory)
+        {
+            // Catalog both the Intel memory width and the AMD personality's
+            // additional memory form. The register widths are identical.
+            alternatives.push(DecoderOperandProfileEntry { bits: 32, ..memory });
+        }
         let mut expanded = Vec::with_capacity(profiles.len().saturating_mul(alternatives.len()));
         for profile in profiles {
             for &alternative in &alternatives {
@@ -2004,10 +2903,17 @@ fn operand_profiles(code: Code) -> Vec<DecoderOperandProfile> {
                 match operand.kind {
                     DecoderOperandKind::Register => {
                         instruction.set_op_kind(index, OpKind::Register);
-                        instruction.set_op_register(
-                            index,
-                            representative_register(operand.bits, index as usize),
-                        );
+                        let register = match opcode.op_kind(index) {
+                            OpCodeOperandKind::bnd_reg | OpCodeOperandKind::bnd_or_mem_mpx => {
+                                if index == 0 {
+                                    Register::BND0
+                                } else {
+                                    Register::BND1
+                                }
+                            }
+                            _ => representative_register(operand.bits, index as usize),
+                        };
+                        instruction.set_op_register(index, register);
                     }
                     DecoderOperandKind::Immediate => {
                         instruction.set_op_kind(index, OpKind::Immediate8);
@@ -2038,6 +2944,9 @@ fn operand_profiles(code: Code) -> Vec<DecoderOperandProfile> {
                     catalog_operand_access(code, index, operand.kind, info.op_access(iced_index));
             }
             let dominant_width = stack_operand_size(code).unwrap_or_else(|| {
+                if code == Code::Movsxd_r16_rm16 {
+                    return operands[0].bits;
+                }
                 operands
                     .iter()
                     .find(|operand| operand.kind == DecoderOperandKind::Memory)
@@ -2056,7 +2965,7 @@ fn operand_profiles(code: Code) -> Vec<DecoderOperandProfile> {
         .collect()
 }
 
-/// Enumerate every real iced encoding available in at least one execution mode.
+/// Enumerate the iced and supplemental encodings admitted by the adapter.
 pub fn decoder_catalog() -> Vec<DecoderCatalogEntry> {
     Code::values()
         .filter_map(|code| {
@@ -2076,14 +2985,58 @@ pub fn decoder_catalog() -> Vec<DecoderCatalogEntry> {
                 operand_profiles: operand_profiles(code),
             })
         })
+        .chain(ApxOpcode::ALL.into_iter().map(|op| {
+            let mnemonic = op.mnemonic();
+            let is_jump = matches!(op, ApxOpcode::JumpAbsolute);
+            let operand = DecoderOperandProfileEntry {
+                kind: if is_jump {
+                    DecoderOperandKind::Immediate
+                } else {
+                    DecoderOperandKind::Register
+                },
+                bits: op.width(),
+                access: if op.is_pop() {
+                    DecoderOperandAccess::Write
+                } else {
+                    DecoderOperandAccess::Read
+                },
+                memory_index_width: None,
+            };
+            DecoderCatalogEntry {
+                encoding: op.decoder_name(),
+                mnemonic: mnemonic.to_owned(),
+                mode16: false,
+                mode32: false,
+                mode64: true,
+                profiles: vec![X86_PROFILE_OTHER_EXTENSION],
+                flow: op.flow(),
+                semantic_index: index_of(op.semantic_row()),
+                unmodelled: None,
+                operand_profiles: vec![DecoderOperandProfile {
+                    operands: vec![operand; op.operand_count()],
+                    dominant_width: op.width(),
+                    has_predicate: false,
+                    vector_shape: None,
+                    has_write_mask: false,
+                }],
+            }
+        }))
+        .chain(apx_alu::catalog())
+        .chain(apx_bmi::catalog())
+        .chain(apx_conditional::catalog())
+        .chain(apx_memory::catalog())
+        .chain(apx_amx::catalog())
+        .chain(apx_cmpccxadd::catalog())
+        .chain(apx_kmov::catalog())
+        .chain(msr::catalog())
         .collect()
 }
 
 /// Enumerate exactly the decoder encodings admitted by one architecture
 /// profile selector.
 ///
-/// Unknown manifest-local ids are rejected explicitly. The returned catalog is
-/// bounded by iced's finite [`Code`] inventory and preserves decoder order.
+/// Unknown manifest-local ids are rejected explicitly. Results preserve catalog
+/// order, with supplemental encodings following the iced encodings.
 pub fn decoder_catalog_for_profile(
     profile: ArchitectureProfileId,
 ) -> Option<Vec<DecoderCatalogEntry>> {
@@ -2223,7 +3176,9 @@ fn vendor_code_index(code: Code) -> Option<SemIndex> {
     index_of(name)
 }
 
-/// The semantic row that lifts a decoded instruction, if any.
+/// The semantic row that lifts a native iced instruction, if any. When the
+/// adapter decoded the bytes, [`IcedInsn::semantic_index`] also accounts for
+/// MPX validation that depends on execution state.
 ///
 /// A decoded [`Code::INVALID`] is the #UD instruction the decoder builds for a
 /// complete encoding that does not exist ([`IcedInsn::is_undefined_opcode`]).
@@ -2231,6 +3186,15 @@ fn vendor_code_index(code: Code) -> Option<SemIndex> {
 pub fn sem_index(insn: &Instruction) -> Option<SemIndex> {
     if insn.code() == Code::INVALID {
         return index_of("UD2");
+    }
+    // Intel SDM Vol. 2B, PREFETCHh: the instruction-prefetch encodings are NOPs
+    // unless they use RIP-relative addressing in 64-bit mode. The decoder's
+    // opcode table names both encodings even for other memory addresses.
+    // The address-size override truncates the relative address to 32 bits.
+    if matches!(insn.code(), Code::Prefetchit0_m8 | Code::Prefetchit1_m8)
+        && !insn.is_ip_rel_memory_operand()
+    {
+        return index_of("RESERVEDNOP");
     }
     // [`sem_index_for_code`] deliberately keeps resolving the refused encodings:
     // it answers "which semantic row does this encoding correspond to", which is
@@ -2422,7 +3386,13 @@ fn convert_memory(insn: &Instruction) -> MemoryView {
     // width, so fall back to the addressing registers' width (the pointer size),
     // defaulting to 64. This keeps operand validation and the effective-address
     // computation coherent instead of rejecting the instruction outright.
-    let size_bits = match insn.memory_size().size() {
+    let mpx_mib = has_mpx_mib(insn.code());
+    let size = insn.memory_size();
+    let size_bits = match decoded_memory_bits(size) {
+        0 if mpx_mib => match insn.code_size() {
+            iced_x86::CodeSize::Code16 | iced_x86::CodeSize::Code32 => 32,
+            _ => 64,
+        },
         0 => {
             let base_w = reg_opt(insn.memory_base()).map_or(0, |r| r.bits);
             let index_w = reg_opt(insn.memory_index()).map_or(0, |r| r.bits);
@@ -2431,7 +3401,25 @@ fn convert_memory(insn: &Instruction) -> MemoryView {
                 w => w,
             }
         }
-        bytes => (bytes * 8) as u16,
+        bits => bits,
+    };
+    // These programs use the decoded segment to distinguish noncanonical
+    // #SS from #GP. In 64-bit mode, CS/DS/ES/SS overrides are ignored.
+    let use_default_long_segment = matches!(size, MemorySize::Tile | MemorySize::Tilecfg)
+        || (insn.code_size() == iced_x86::CodeSize::Code64
+            && (matches!(size, MemorySize::Xsave | MemorySize::Xsave64)
+                || matches!(
+                    insn.mnemonic(),
+                    Mnemonic::Movdiri | Mnemonic::Movdir64b | Mnemonic::Enqcmd | Mnemonic::Enqcmds
+                )));
+    let segment = match (use_default_long_segment, insn.segment_prefix()) {
+        (true, Register::CS | Register::DS | Register::ES | Register::SS) => {
+            match insn.memory_base() {
+                Register::RSP | Register::RBP | Register::ESP | Register::EBP => Register::SS,
+                _ => Register::DS,
+            }
+        }
+        _ => insn.memory_segment(),
     };
     // RIP-relative resolves to an absolute address.
     if insn.is_ip_rel_memory_operand() {
@@ -2441,20 +3429,29 @@ fn convert_memory(insn: &Instruction) -> MemoryView {
             index_signed: false,
             displacement: insn.ip_rel_memory_address() as i64,
             size_bits,
-            segment: map_segment(insn.memory_segment()),
+            segment: map_segment(segment),
             writeback: Writeback::None,
             space: AddrSpace::Data,
         };
     }
     let base = reg_opt(insn.memory_base());
     let index = reg_opt(insn.memory_index()).map(|r| (r, insn.memory_index_scale() as u8));
+    // Intel MPX MIB has two independent inputs: the linear address of the
+    // pointer slot and the unscaled index register's pointer value. An absent
+    // base makes the pointer slot offset zero, even if a displacement was
+    // encoded. Keep the index for the DSL's raw memory_index expression.
+    let displacement = if mpx_mib && base.is_none() {
+        0
+    } else {
+        insn.memory_displacement64() as i64
+    };
     MemoryView {
         base,
         index,
         index_signed: false,
-        displacement: insn.memory_displacement64() as i64,
+        displacement,
         size_bits,
-        segment: map_segment(insn.memory_segment()),
+        segment: map_segment(segment),
         writeback: Writeback::None,
         space: AddrSpace::Data,
     }
@@ -2515,6 +3512,9 @@ fn map_reg(reg: Register) -> RegisterDesc {
     } else if (Register::DR0 as u32..=Register::DR15 as u32).contains(&(reg as u32)) {
         let cid = regmap::DR_BASE + (reg as u32 - Register::DR0 as u32);
         regmap::system(cid, bits.max(32))
+    } else if (Register::BND0 as u32..=Register::BND3 as u32).contains(&(reg as u32)) {
+        let cid = regmap::BND_BASE + (reg as u32 - Register::BND0 as u32);
+        regmap::system(cid, 128)
     } else if (Register::ES as u32..=Register::GS as u32).contains(&(reg as u32)) {
         let cid = regmap::SEG_BASE + (reg as u32 - Register::ES as u32);
         regmap::system(cid, 16)

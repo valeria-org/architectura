@@ -2,6 +2,7 @@ language asem 1.0;
 module x86.string_ops;
 import "registers.asem";
 import "choices.asem";
+import "string_rep.asem";
 
 // The handwritten streams use the decoded destination width to derive the
 // byte step.  DF=1 selects the negative step; DF=0 selects the positive step.
@@ -198,9 +199,7 @@ subprogram LODS_BODY {
 
 template movs_root() {
     static if has_rep_prefix {
-        let count = read reg RCX : bits<addr_width>;
-        let zero = const 0 : bits<addr_width>;
-        let nonzero = cmp ne(count, zero);
+        expand rep_string_start(0, 1, 0) -> (nonzero);
         finish rep nonzero body MOVS_BODY latch REP_COUNT_LATCH;
     } else {
         let rsi = read reg RSI : bits<addr_width>;
@@ -222,9 +221,7 @@ template movs_root() {
 
 template stos_root() {
     static if has_rep_prefix {
-        let count = read reg RCX : bits<addr_width>;
-        let zero = const 0 : bits<addr_width>;
-        let nonzero = cmp ne(count, zero);
+        expand rep_string_start(0, 0, 1) -> (nonzero);
         finish rep nonzero body STOS_BODY latch REP_COUNT_LATCH;
     } else {
         let rdi = read reg RDI : bits<addr_width>;
@@ -242,9 +239,7 @@ template stos_root() {
 
 template lods_root() {
     static if has_rep_prefix {
-        let count = read reg RCX : bits<addr_width>;
-        let zero = const 0 : bits<addr_width>;
-        let nonzero = cmp ne(count, zero);
+        expand rep_string_start(1, 0, 0) -> (nonzero);
         finish rep nonzero body LODS_BODY latch REP_COUNT_LATCH;
     } else {
         let rsi = read reg RSI : bits<addr_width>;
@@ -263,9 +258,7 @@ template lods_root() {
 
 template scas_root() {
     static if has_rep_prefix {
-        let count = read reg RCX : bits<addr_width>;
-        let zero = const 0 : bits<addr_width>;
-        let nonzero = cmp ne(count, zero);
+        expand rep_string_start(0, 0, 0) -> (nonzero);
         finish rep nonzero body REP_COMPARE_ENTRY latch SCAS_REP_LATCH;
     } else {
         let accumulator = read reg RAX : bits<dst_width>;
@@ -285,9 +278,7 @@ template scas_root() {
 
 template cmps_root() {
     static if has_rep_prefix {
-        let count = read reg RCX : bits<addr_width>;
-        let zero = const 0 : bits<addr_width>;
-        let nonzero = cmp ne(count, zero);
+        expand rep_string_start(0, 0, 0) -> (nonzero);
         finish rep nonzero body REP_COMPARE_ENTRY latch CMPS_REP_LATCH;
     } else {
         let es_first = choose CMPS_ES_BEFORE_DS;

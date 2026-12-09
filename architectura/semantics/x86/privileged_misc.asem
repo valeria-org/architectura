@@ -1,7 +1,14 @@
 language asem 1.0;
 module x86.privileged_misc;
+import "choices.asem";
 import "privilege.asem";
 import "registers.asem";
+import "segmentation_arch.asem";
+import "system_state.asem";
+
+fault FSGSBASE_NON_CANONICAL = "#GP" trigger undefined class fault;
+fault PKRU_GP = "#GP" trigger undefined class fault;
+fault SYSTEM_VC = "#VC" trigger software class fault;
 
 // STTILECFG is intentionally owned by x86.amx_tile.asem and is not repeated
 // here; this module must remain disjoint from existing generated Asem routes.
@@ -79,6 +86,120 @@ opaque intrinsic wbnoinvd_state {
     };
 }
 
+// Bits 0–5 describe VMX non-root, an effective SVM INVD intercept, Intel
+// processor-reserved memory protection, effective Intel INVD prevention
+// after BIOS completion, SEV-ES guest state, and effective SEV-SNP ReflectVC.
+// The Intel protection bits are clear on unsupported CPUs.
+opaque intrinsic invd_context {
+    identity: "x86.cache.invd_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// A nonzero reason requests a VMX/SVM exit and returns the restored host IP.
+// The predicate selects SVM VMEXIT_VC and records that reason in the VMSA.
+// Otherwise perform serializing cache invalidation according to this model's
+// cache hierarchy and hardware controls. The inputs include the instruction
+// address and length for VM-exit reporting.
+opaque intrinsic invd_effect {
+    identity: "x86.cache.invd_effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Bits 0–5 indicate CPUID WBNOINVD support, an enabled WBINVD intercept in
+// VMX non-root, an enabled WBINVD intercept in an SVM guest, SEV-ES guest
+// state, effective SEV-SNP ReflectVC, and CPUID INT_WBINVD support.
+opaque intrinsic wbnoinvd_context {
+    identity: "x86.cache.wbnoinvd_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The first predicate requests the serializing cache writeback. The second
+// retains the cache lines for WBNOINVD. With the third predicate set, the
+// local writeback can be interrupted. On interruption, return the handler
+// IP and set the second output. Save the original instruction IP so that
+// returning from the handler restarts the writeback. A nonzero exit reason
+// instead performs VM exit and returns the restored host IP. The next input
+// gives VMX exit qualification. The following predicate selects an SVM
+// VMEXIT_VC that records the given reason in the VMSA. The final inputs are
+// the address and length of the guest instruction. With no operation
+// requested, the service has no architectural effects.
+opaque intrinsic wbnoinvd_effect {
+    identity: "x86.cache.wbnoinvd_effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, predicate, state_selector, value, predicate, address, value);
+    outputs: (control_target unknown, status unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 opaque intrinsic lldt_state {
     identity: "x86.lldt";
     revision: 0;
@@ -144,6 +265,62 @@ opaque intrinsic lmsw_state {
         facets: (external, ordering, faults);
         approximation: unknown;
         evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Bits 0–7 describe active VMX, VMX non-root, effective unrestricted guest
+// mode, effective SVM general and selective CR0-write intercepts, effective
+// SVM CR0-read intercept, SEV-ES guest state, and effective SEV-SNP ReflectVC.
+// The remaining outputs are the VMX CR0 mask, read shadow, FIXED0 and FIXED1.
+opaque intrinsic msw_context {
+    identity: "x86.cr0.msw_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The first predicate requests a host transition. The second selects SVM
+// VMEXIT_VC and records the supplied exit reason in the VMSA. For a VMX
+// exit, the next inputs give the exit qualification and decoded effective
+// offset for recording the guest linear address of a memory-source LMSW.
+// The final inputs give the guest instruction address and length. Return the
+// restored host IP on a transition. A cleared first predicate has no effect.
+opaque intrinsic msw_guest_exit {
+    identity: "x86.cr0.msw_guest_exit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, state_selector, value, address, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
@@ -219,14 +396,53 @@ opaque intrinsic tlbsync_state {
     };
 }
 
-opaque intrinsic rdpkru_state {
-    identity: "x86.rdpkru";
-    revision: 0;
+// Shared AMD broadcast-TLB policy. The outputs are the executing CPU's
+// CPUID.80000008h.EBX, CPUID.80000008h.EDX[15:0], the supported ASID upper
+// bound, effective SVM controls, and the active guest ASID. The controls use bits 0–4
+// for guest mode, guest permission, unconditional INVLPGB intercept,
+// illegal INVLPGB intercept, and TLBSYNC intercept, respectively. Bits 5–6
+// indicate SEV-ES guest state and effective SEV-SNP ReflectVC. Permission
+// includes the hardware rule for SEV-ES and for an absent VMCB enable bit.
+opaque intrinsic amd_tlbi_controls {
+    identity: "x86.amd_tlbi.controls";
+    revision: 1;
     reason: external_environment;
-    inputs: (state_selector);
-    outputs: ();
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown);
     registers: ();
     memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The request contains rAX controls/VA, ECX count-minus-one/stride, EDX
+// ASID/PCID, and the issuing processor's EFER.TCE after the exit selectors.
+// Exit code zero issues the validated broadcast without waiting. Otherwise,
+// a nonzero alternate code leaves simultaneous intercept priority to the
+// environment. The next predicate requests the resolved #VC error code as
+// the second output, with no architectural effects. The last predicate
+// selects VMEXIT_VC with the resolved code in the VMSA instead of an ordinary
+// SVM exit. Both exit paths return the restored host IP as the first output
+// and save guest instruction state using the final address and length inputs.
+opaque intrinsic invlpgb_arch_state {
+    identity: "x86.invlpgb.arch";
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value, state_selector, state_selector, predicate, predicate, predicate, address, value);
+    outputs: (control_target unknown, value unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
     faults: unknown;
     control: fall_through;
     choices: none;
@@ -235,43 +451,69 @@ opaque intrinsic rdpkru_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, faults);
+        facets: (external, ordering, registers, flags, memory, faults);
         approximation: unknown;
-        evidence: (none);
+        evidence: (specification_review);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
 
-opaque intrinsic wrpkru_state {
-    identity: "x86.wrpkru";
+// Exit code zero waits for the initiating processor's pending broadcasts,
+// with the optional IOMMU wait. Nonzero performs SVM #VMEXIT instead.
+opaque intrinsic tlbsync_arch_state {
+    identity: "x86.tlbsync.arch";
     revision: 0;
     reason: external_environment;
-    inputs: (state_selector, value, value);
+    inputs: (state_selector, predicate);
     outputs: ();
     registers: ();
     memory: none;
-    faults: unknown;
-    control: fall_through;
+    faults: none;
+    control: unknown;
     choices: none;
     volatile: true;
     fidelity: {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, faults);
+        facets: (external, ordering, control);
         approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
+// Use the same selector-specific base and CET storage and validation
+// as WRMSR. WRMSRNS keeps its own non-serializing service contract.
 opaque intrinsic wrmsrns_state {
     identity: "x86.wrmsrns";
     revision: 0;
     reason: external_environment;
     inputs: (state_selector, value, value);
     outputs: ();
-    registers: ();
+    registers: (register(FS_BASE) : bits<64> conservative_clobber,
+                register(GS_BASE) : bits<64> conservative_clobber,
+                register(KERNEL_GS_BASE) : bits<64> conservative_clobber,
+                register(IA32_U_CET) : bits<64> conservative_clobber,
+                register(IA32_S_CET) : bits<64> conservative_clobber,
+                register(IA32_PL0_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL1_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL2_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL3_SSP) : bits<64> conservative_clobber,
+                register(IA32_FRED_CONFIG) : bits<64> conservative_clobber,
+                register(IA32_XFD) : bits<64> conservative_clobber,
+                register(IA32_XFD_ERR) : bits<64> conservative_clobber,
+                register(IA32_FRED_STKLVLS) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP0) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP3) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP3) : bits<64> conservative_clobber,
+                register(IA32_INTERRUPT_SSP_TABLE_ADDR) : bits<64> conservative_clobber,
+                register(MAX_LINEAR_ADDRESS_BITS) : bits<8> read,
+                register(SHSTK_ENABLED) : bits<1> conservative_clobber);
     memory: none;
     faults: unknown;
     control: fall_through;
@@ -281,7 +523,53 @@ opaque intrinsic wrmsrns_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, faults);
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Same IA32_BNDCFGS access contract as WRMSR revision 1, with WRMSRNS ordering.
+opaque intrinsic wrmsrns_state_mpx {
+    identity: "x86.wrmsrns";
+    revision: 1;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (register(FS_BASE) : bits<64> conservative_clobber,
+                register(GS_BASE) : bits<64> conservative_clobber,
+                register(KERNEL_GS_BASE) : bits<64> conservative_clobber,
+                register(IA32_U_CET) : bits<64> conservative_clobber,
+                register(IA32_S_CET) : bits<64> conservative_clobber,
+                register(IA32_PL0_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL1_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL2_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL3_SSP) : bits<64> conservative_clobber,
+                register(IA32_FRED_CONFIG) : bits<64> conservative_clobber,
+                register(IA32_XFD) : bits<64> conservative_clobber,
+                register(IA32_XFD_ERR) : bits<64> conservative_clobber,
+                register(IA32_FRED_STKLVLS) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP0) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP3) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP3) : bits<64> conservative_clobber,
+                register(IA32_INTERRUPT_SSP_TABLE_ADDR) : bits<64> conservative_clobber,
+                register(MAX_LINEAR_ADDRESS_BITS) : bits<8> read,
+                register(SHSTK_ENABLED) : bits<1> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults);
         approximation: unknown;
         evidence: (none);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
@@ -326,121 +614,40 @@ opaque intrinsic prefetch_state {
     };
 }
 
-// FSGSBASE instructions expose the segment-base dataflow, but the enablement
-// and privilege checks remain architectural state outside this ASEM unit.
-// Keep the successful value edge explicit and retain the hidden/fault boundary
-// for consumers that need a conservative legality result.
-opaque intrinsic rdfsbase_state {
-    identity: "x86.rdfsbase";
-    revision: 0;
-    reason: external_environment;
-    inputs: ();
-    // The value produced *is* FS_BASE, which WRFSBASE/WRGSBASE write as a concrete
-    // register below. Declaring the read is what connects a write to a later
-    // read of the same cell; `registers: ()` broke that round trip.
-    outputs: (value unknown);
-    registers: (register(FS_BASE) : bits<64> read);
-    memory: none;
-    faults: may {
-        fault "#UD" trigger undefined class fault condition none;
-    };
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, faults, registers);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-opaque intrinsic rdgsbase_state {
-    identity: "x86.rdgsbase";
-    revision: 0;
-    reason: external_environment;
-    inputs: ();
-    // The value produced *is* GS_BASE, which WRFSBASE/WRGSBASE write as a concrete
-    // register below. Declaring the read is what connects a write to a later
-    // read of the same cell; `registers: ()` broke that round trip.
-    outputs: (value unknown);
-    registers: (register(GS_BASE) : bits<64> read);
-    memory: none;
-    faults: may {
-        fault "#UD" trigger undefined class fault condition none;
-    };
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, faults, registers);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-opaque intrinsic wrfsbase_state {
-    identity: "x86.wrfsbase";
-    revision: 0;
-    reason: external_environment;
-    inputs: (value);
-    outputs: ();
-    registers: ();
-    memory: none;
-    faults: may {
-        fault "#GP" trigger privileged class fault condition none;
-        fault "#UD" trigger undefined class fault condition none;
-    };
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, faults);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-opaque intrinsic wrgsbase_state {
-    identity: "x86.wrgsbase";
-    revision: 0;
-    reason: external_environment;
-    inputs: (value);
-    outputs: ();
-    registers: ();
-    memory: none;
-    faults: may {
-        fault "#GP" trigger privileged class fault condition none;
-        fault "#UD" trigger undefined class fault condition none;
-    };
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, ordering, faults);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
 template no_operand_invd() {
     opaque () = invd_state() : bits<1>;
     finish fallthrough;
+}
+
+template invd_arch() {
+    expand cpl() -> (level);
+    let unprivileged = cmp ne(level, (const 0 : bits<8>));
+    fault GP when unprivileged code (const 0 : bits<32>);
+
+    opaque (state) = invd_context() : bits<8>;
+    let vmx_exit = snapshot(state[0:0]) : bits<1>;
+    let svm_intercept = snapshot(state[1:1]) : bits<1>;
+    let intercepted = binop or(vmx_exit, svm_intercept) : bits<1>;
+    let prm_protected = snapshot(state[2:2]) : bits<1>;
+    let bios_blocked = snapshot(state[3:3]) : bits<1>;
+    let platform_blocked = binop or(prm_protected, bios_blocked) : bits<1>;
+    let blocked = binop andnot(platform_blocked, intercepted) : bits<1>;
+    fault GP when blocked code (const 0 : bits<32>);
+
+    let encrypted = snapshot(state[4:4]) : bits<1>;
+    let reflect_vc = snapshot(state[5:5]) : bits<1>;
+    let encrypted_intercept = binop and(svm_intercept, encrypted) : bits<1>;
+    let reflected = binop and(encrypted_intercept, reflect_vc) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, reflect_vc) : bits<1>;
+    let svm_reason = const 0x76 : bits<32>;
+    fault SYSTEM_VC when guest_vc code svm_reason;
+
+    let reason = select(svm_intercept, svm_reason, (const 0 : bits<32>));
+    let reason = select(vmx_exit, (const 13 : bits<32>), reason);
+    let address = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = invd_effect(reason, reflected, address, length) : bits<64>;
+    branch intercepted to indirect(host_ip) mode dynamic;
 }
 
 template no_operand_wbinvd() {
@@ -451,6 +658,49 @@ template no_operand_wbinvd() {
 template no_operand_wbnoinvd() {
     opaque () = wbnoinvd_state() : bits<1>;
     finish fallthrough;
+}
+
+template cache_writeback_arch(prefixed: width) {
+    expand cpl() -> (level);
+    let unprivileged = cmp ne(level, (const 0 : bits<8>));
+    fault GP when unprivileged code (const 0 : bits<32>);
+
+    opaque (state) = wbnoinvd_context() : bits<8>;
+    static if prefixed {
+        expand bit(8, 0, state) -> (no_invalidate);
+    } else {
+        let no_invalidate = const 0 : bits<1>;
+    }
+    expand bit(8, 1, state) -> (vmx_exit);
+    expand bit(8, 2, state) -> (svm_intercept);
+    expand bit(8, 3, state) -> (encrypted);
+    expand bit(8, 4, state) -> (reflect_vc);
+    let encrypted_intercept = binop and(svm_intercept, encrypted) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, reflect_vc) : bits<1>;
+    let reflected = binop and(encrypted_intercept, reflect_vc) : bits<1>;
+    let svm_reason = const 0x89 : bits<32>;
+    fault SYSTEM_VC when guest_vc code svm_reason;
+
+    let svm_exit = binop andnot(svm_intercept, guest_vc) : bits<1>;
+    let exit_reason = select(svm_exit, svm_reason, (const 0 : bits<32>));
+    let exit_reason = select(vmx_exit, (const 54 : bits<32>), exit_reason);
+    let intercepted = binop or(vmx_exit, svm_intercept) : bits<1>;
+    let writeback = unop not(intercepted) : bits<1>;
+    let qualification = binop and(vmx_exit, no_invalidate) : bits<1>;
+
+    expand bit(8, 5, state) -> (supports_interrupt);
+    let efer = choose MSR_IA32_EFER;
+    expand bit(64, 18, efer) -> (intwb);
+    let can_interrupt = binop and(supports_interrupt, intwb) : bits<1>;
+    let interruptible = binop and(writeback, can_interrupt) : bits<1>;
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (target, interrupted) = wbnoinvd_effect(writeback, no_invalidate, interruptible, exit_reason, qualification, reflected, instruction_address, instruction_length) : bits<64>;
+    let interrupted = cmp ne(interrupted, (const 0 : bits<64>));
+    let interrupt = binop and(interruptible, interrupted) : bits<1>;
+    let exit = binop or(vmx_exit, svm_exit) : bits<1>;
+    let transfer = binop or(interrupt, exit) : bits<1>;
+    branch transfer to indirect(target) mode dynamic;
 }
 
 template prefetch() {
@@ -505,6 +755,95 @@ template load_lmsw() {
     finish fallthrough;
 }
 
+// SVM CR0 access intercepts are non-automatic exits in SEV-ES guests.
+fragment msw_svm_exit_delivery(controls: bits<64>, svm_intercept: bits<1>) -> (guest_vc, reflected) {
+    expand bit(64, 6, controls) -> (encrypted);
+    expand bit(64, 7, controls) -> (reflect_vc);
+    let encrypted_intercept = binop and(svm_intercept, encrypted) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, reflect_vc) : bits<1>;
+    let reflected = binop and(encrypted_intercept, reflect_vc) : bits<1>;
+}
+
+template load_lmsw_arch() {
+    expand cpl() -> (level);
+    let unprivileged = cmp ne(level, (const 0 : bits<8>));
+    let error = const 0 : bits<32>;
+    fault PRIVILEGE_VIOLATION when unprivileged code error;
+
+    opaque (controls, guest_mask, read_shadow, fixed0, fixed1) = msw_context() : bits<64>;
+    expand bit(64, 0, controls) -> (vmx);
+    expand bit(64, 1, controls) -> (vmx_guest);
+    expand bit(64, 2, controls) -> (unrestricted);
+    expand bit(64, 3, controls) -> (svm_direct);
+    expand bit(64, 4, controls) -> (svm_selective);
+    let svm_exit = binop or(svm_direct, svm_selective) : bits<1>;
+    let no_exit = const 0 : bits<32>;
+    let svm_reason = select(svm_selective, (const 0x65 : bits<32>), no_exit);
+    let svm_reason = select(svm_direct, (const 0x10 : bits<32>), svm_reason);
+    expand msw_svm_exit_delivery(controls, svm_exit) -> (guest_vc, reflected);
+    fault SYSTEM_VC when guest_vc code svm_reason;
+
+    // Both AMD CR0-write intercepts precede memory faults; Intel evaluates
+    // its source-dependent exit after the full 16-bit operand read.
+    static if operand_is_memory(0) {
+        let offset = effective_offset operand 0;
+        let read_source = unop not(svm_exit) : bits<1>;
+        let word = load_cond(offset, read_source) : bits<16>;
+        let form = const 0x70 : bits<64>;
+    } else {
+        let offset = const 0 : bits<64>;
+        let word = read operand 0 : bits<16>;
+        let form = const 0x30 : bits<64>;
+    }
+    let source = zext(word) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let guest_mask = select(vmx_guest, guest_mask, zero);
+    let masked = binop and(source, guest_mask) : bits<64>;
+    let shadow_clear = binop andnot(masked, read_shadow) : bits<64>;
+    expand andi(64, shadow_clear, 1) -> (pe_exit);
+    let changed = binop xor(source, read_shadow) : bits<64>;
+    let changed = binop and(changed, guest_mask) : bits<64>;
+    expand andi(64, changed, 14) -> (other_exit);
+    let exit_bits = binop or(pe_exit, other_exit) : bits<64>;
+    let vmx_exit = cmp ne(exit_bits, zero);
+    let vmx_reason = select(vmx_exit, (const 28 : bits<32>), no_exit);
+    let reason = select(svm_exit, svm_reason, vmx_reason);
+    let intercepted = cmp ne(reason, no_exit);
+    let proceed = unop not(intercepted) : bits<1>;
+
+    let old_cr0 = read reg CR0 : bits<64>;
+    expand andi(64, old_cr0, 1) -> (old_pe);
+    let requested = binop or(source, old_pe) : bits<64>;
+    let writable = binop andnot((const 15 : bits<64>), guest_mask) : bits<64>;
+    let new_bits = binop and(requested, writable) : bits<64>;
+    let preserved = binop andnot(old_cr0, writable) : bits<64>;
+    let new_cr0 = binop or(new_bits, preserved) : bits<64>;
+
+    // Check fixed bits only for writable CR0 bits. Unrestricted guests are
+    // exempt from the VMX PE constraint; LMSW never writes PG.
+    expand andi(64, writable, 14) -> (without_pe);
+    let check_mask = select(unrestricted, without_pe, writable);
+    let fixed0_missing = binop andnot(fixed0, new_cr0) : bits<64>;
+    let fixed1_excess = binop andnot(new_cr0, fixed1) : bits<64>;
+    let wrong = binop or(fixed0_missing, fixed1_excess) : bits<64>;
+    let wrong = binop and(wrong, check_mask) : bits<64>;
+    let wrong = cmp ne(wrong, zero);
+    let check = binop and(vmx, proceed) : bits<1>;
+    let invalid = binop and(check, wrong) : bits<1>;
+    fault PRIVILEGE_VIOLATION when invalid code error;
+
+    let source_field = binop shl(source, (const 16 : bits<64>)) : bits<64>;
+    let qualification = binop or(source_field, form) : bits<64>;
+    let pc = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    let exit = binop andnot(intercepted, guest_vc) : bits<1>;
+    opaque (host_ip) = msw_guest_exit(exit, reflected, reason, qualification, offset, pc, length) : bits<64>;
+    when proceed {
+        write reg CR0 <- new_cr0 : bits<64>;
+    }
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
 // SMSW stores the low `operand_width(0)` bits of CR0: the 16-bit machine status
 // word for a memory or 16-bit destination, CR0[31:0] for `Smsw_r32m16`, and
 // CR0[63:0] for `Smsw_r64m16`. Reading the register identity at the destination
@@ -518,41 +857,84 @@ template store_smsw() {
     finish fallthrough;
 }
 
-// `RDFSBASE r32` writes the low 32 bits of the base and zero-extends
-// into the 64-bit parent; the `r64` form writes all 64. Narrowing to the
-// operand's own width is the architecture — writing the full 64 bits at a
-// 32-bit destination is not a truncation the write performs for us.
-template read_fsbase() {
-    opaque (value) = rdfsbase_state() : bits<64>;
+template store_smsw_arch() {
+    expand cpl() -> (level);
+    let unprivileged = cmp ne(level, (const 0 : bits<8>));
+    let cr4 = read reg CR4 : bits<64>;
+    let denied = binop and(unprivileged, cr4[CR4.UMIP]) : bits<1>;
+    let zero = const 0 : bits<32>;
+    fault PRIVILEGE_VIOLATION when denied code zero;
+
+    opaque (controls, guest_mask, read_shadow, fixed0, fixed1) = msw_context() : bits<64>;
+    expand bit(64, 1, controls) -> (vmx_guest);
+    expand bit(64, 5, controls) -> (intercepted);
+    expand msw_svm_exit_delivery(controls, intercepted) -> (guest_vc, reflected);
+    // SVM's CR0-read reason is zero. Its intercept precedes all destination
+    // accesses, including segment and page checks for the memory form.
+    fault SYSTEM_VC when guest_vc code zero;
+    let exit = binop andnot(intercepted, guest_vc) : bits<1>;
+    let proceed = unop not(intercepted) : bits<1>;
+    let pc = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    let no_operand_info = const 0 : bits<64>;
+    opaque (host_ip) = msw_guest_exit(exit, reflected, zero, no_operand_info, no_operand_info, pc, length) : bits<64>;
+
+    let cr0 = read reg CR0 : bits<64>;
+    let mask = select(vmx_guest, guest_mask, no_operand_info);
+    let actual = binop andnot(cr0, mask) : bits<64>;
+    let shadowed = binop and(read_shadow, mask) : bits<64>;
+    let visible = binop or(actual, shadowed) : bits<64>;
+    static if operand_is_memory(0) {
+        let address = effective_offset operand 0;
+        let word = trunc(visible) : bits<16>;
+        store_cond(address, word, proceed);
+    } else {
+        let value = trunc(visible) : bits<operand_width(0)>;
+        when proceed {
+            static if dst_width_eq(32) {
+                write decoded operand 0 <- value : bits<32> parent bits<64> zero_extend;
+            } else {
+                write decoded operand 0 <- value : bits<operand_width(0)> parent bits<64> preserve;
+            }
+        }
+    }
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
+fragment require_fsgsbase() {
+    let cr4 = read reg CR4 : bits<64>;
+    let disabled = unop not(cr4[CR4.FSGSBASE]) : bits<1>;
+    fault UD when disabled;
+}
+
+template read_segment_base(fs: width) {
+    expand require_fsgsbase();
+    static if fs {
+        let value = read reg FS_BASE : bits<64>;
+    } else {
+        let value = read reg GS_BASE : bits<64>;
+    }
     let written = trunc(value) : bits<operand_width(0)>;
     write operand 0 <- written;
     finish fallthrough;
 }
 
-// `RDGSBASE r32` writes the low 32 bits of the base and zero-extends
-// into the 64-bit parent; the `r64` form writes all 64. Narrowing to the
-// operand's own width is the architecture — writing the full 64 bits at a
-// 32-bit destination is not a truncation the write performs for us.
-template read_gsbase() {
-    opaque (value) = rdgsbase_state() : bits<64>;
-    let written = trunc(value) : bits<operand_width(0)>;
-    write operand 0 <- written;
-    finish fallthrough;
-}
-
-template write_fsbase() {
+template write_segment_base(fs: width) {
+    expand require_fsgsbase();
     let value = read operand 0 : bits<operand_width(0)>;
     let wide = zext(value) : bits<64>;
-    opaque () = wrfsbase_state(wide) : bits<1>;
-    write reg FS_BASE <- wide : bits<64>;
-    finish fallthrough;
-}
-
-template write_gsbase() {
-    let value = read operand 0 : bits<operand_width(0)>;
-    let wide = zext(value) : bits<64>;
-    opaque () = wrgsbase_state(wide) : bits<1>;
-    write reg GS_BASE <- wide : bits<64>;
+    // Intel SDM Vol. 3A §4.5.3 and AMD APM Vol. 2. The
+    // 32-bit form zero-extends, so only r64 needs paging canonicality checked.
+    static if operand_width(0) >= 64 {
+        expand non_canonical(wide) -> (invalid);
+        let zero = const 0 : bits<32>;
+        fault FSGSBASE_NON_CANONICAL when invalid code zero;
+    }
+    static if fs {
+        write reg FS_BASE <- wide : bits<64>;
+    } else {
+        write reg GS_BASE <- wide : bits<64>;
+    }
     finish fallthrough;
 }
 
@@ -562,28 +944,108 @@ template load_lkgs() {
     finish fallthrough;
 }
 
+// Intel SDM Vol. 2A: LKGS checks CPL before reading its selector. The
+// descriptor updates the GS cache except for its base, which goes to the
+// kernel GS base MSR as a zero-extended dword.
+template load_lkgs_arch() @fidelity(exact, error_codes) {
+    static if long_mode {
+        expand cpl() -> (level);
+        let unprivileged = cmp ne(level, (const 0 : bits<8>));
+        fault UD when unprivileged;
+        static if operand_is_memory(0) {
+            let source = operand_guest_base operand 0 bytes(2) read : bits<guest_addr_width>;
+            expand require_canonical_operand(0, source, (const 1 : bits<1>), 1);
+            let selector = load(source) : bits<16>;
+        } else {
+            let selector = read operand 0 : bits<16>;
+        }
+
+        expand null_selector(selector) -> (null);
+        let nonnull = unop not(null) : bits<1>;
+        let extent = const 7 : bits<64>;
+        expand locate_descriptor(selector, extent) -> (address, outside);
+        let last = binop add(address, extent) : bits<64>;
+        expand non_canonical(address) -> (bad_first);
+        expand non_canonical(last) -> (bad_last);
+        let noncanonical = binop or(bad_first, bad_last) : bits<1>;
+        let invalid_address = binop or(outside, noncanonical) : bits<1>;
+        expand fault_sel(GP, invalid_address, nonnull, selector, 0);
+        let descriptor = load_cond linear(address, nonnull) : bits<64>;
+
+        expand is_data(descriptor) -> (data);
+        expand is_code(descriptor) -> (code);
+        expand bit(64, 41, descriptor) -> (readable);
+        let readable_code = binop and(code, readable) : bits<1>;
+        let valid_type = binop or(data, readable_code) : bits<1>;
+        let bad_type = unop not(valid_type) : bits<1>;
+        expand rpl_of(selector) -> (rpl);
+        expand dpl(descriptor) -> (desc_dpl);
+        let bad_privilege = cmp ugt(rpl, desc_dpl);
+        let invalid = binop or(bad_type, bad_privilege) : bits<1>;
+        expand fault_sel(GP, invalid, nonnull, selector, 0);
+        expand bit(64, 47, descriptor) -> (present);
+        let absent = unop not(present) : bits<1>;
+        expand fault_sel(NP, absent, nonnull, selector, 0);
+        expand write_cache_from(GS, KERNEL_GS_BASE, 64, GS_LIMIT, GS_ATTR, selector, descriptor, address, nonnull);
+        expand null_load(GS, GS_ATTR, selector, null);
+        expand write_guarded(KERNEL_GS_BASE, 64, (const 0 : bits<64>), null);
+    } else {
+        fault UD;
+    }
+    finish fallthrough;
+}
+
+// Intel SDM Vols. 2B and 2D and AMD APM Vol. 3. CR4.PKE controls
+// instruction availability at every privilege level and takes priority over
+// the #GP(0) checks on the low 32 bits of the implicit GPRs.
+fragment require_pkru_enabled() {
+    let cr4 = read reg CR4 : bits<64>;
+    let disabled = unop not(cr4[CR4.PKE]) : bits<1>;
+    fault UD when disabled;
+}
+
 template read_rdpkru() {
-    let index = read reg RCX : bits<32>;
-    opaque (value) = rdpkru_state(index) : bits<32>;
+    expand require_pkru_enabled();
+    let ecx = read reg RCX : bits<32>;
     let zero = const 0 : bits<32>;
+    let invalid = cmp ne(ecx, zero);
+    fault PKRU_GP when invalid code zero;
+    let value = read reg PKRU : bits<32>;
     write reg RAX <- value : bits<32>;
     write reg RDX <- zero : bits<32>;
     finish fallthrough;
 }
 
 template write_wrpkru() {
-    let index = read reg RCX : bits<32>;
-    let low = read reg RAX : bits<32>;
-    let high = read reg RDX : bits<32>;
-    opaque () = wrpkru_state(index, low, high) : bits<1>;
+    expand require_pkru_enabled();
+    let ecx = read reg RCX : bits<32>;
+    let edx = read reg RDX : bits<32>;
+    let reserved = binop or(ecx, edx) : bits<32>;
+    let zero = const 0 : bits<32>;
+    let invalid = cmp ne(reserved, zero);
+    fault PKRU_GP when invalid code zero;
+    let eax = read reg RAX : bits<32>;
+    // Intel orders later PKRU-dependent accesses after the update. AMD also
+    // orders all data accesses across WRPKRU. Both guarantees are outside this
+    // state transfer until the memory model can represent them per profile.
+    write reg PKRU <- eax : bits<32>;
     finish fallthrough;
 }
 
-template write_wrmsrns() {
+template write_wrmsrns(mpx: width) {
+    static if mpx {
+        expand require_ring0();
+    }
     let index = read reg RCX : bits<32>;
     let low = read reg RAX : bits<32>;
     let high = read reg RDX : bits<32>;
-    opaque () = wrmsrns_state(index, low, high) : bits<1>;
+    static if mpx {
+        opaque () = wrmsrns_state_mpx(index, low, high) : bits<1>;
+        let (value) = merge_msr_halves(low, high);
+        expand commit_bndcfgs_write(index, value);
+    } else {
+        opaque () = wrmsrns_state(index, low, high) : bits<1>;
+    }
     finish fallthrough;
 }
 
@@ -604,12 +1066,182 @@ template tlbsync() {
     finish fallthrough;
 }
 
+fragment amd_tlbi_access(capabilities: bits<32>, controls: bits<32>) -> (unavailable, guest) {
+    expand bit(32, 3, capabilities) -> (supported);
+    expand pe() -> (protected_enable);
+    expand vm86() -> (virtual_8086);
+    let protected = binop andnot(protected_enable, virtual_8086) : bits<1>;
+    let recognized = binop and(protected, supported) : bits<1>;
+    expand cpl() -> (level);
+    let ring0 = const 0 : bits<8>;
+    let unprivileged = cmp ne(level, ring0);
+    let privilege_fault = binop and(recognized, unprivileged) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault GP when privilege_fault code error;
+
+    expand bit(32, 0, controls) -> (guest);
+    expand bit(32, 1, controls) -> (guest_allowed);
+    let guest_denied = binop andnot(guest, guest_allowed) : bits<1>;
+    let available = binop andnot(recognized, guest_denied) : bits<1>;
+    let unavailable = unop not(available) : bits<1>;
+}
+
+// AMD APM 24594 r3.39: validate the descriptor fields even when their match
+// enable bits are clear. IOMMU invalidation requires EFER.EnhancedTlbi.
+fragment invlpgb_illegal(va: bits<addr_width>, count: bits<32>, tags: bits<32>,
+        features: bits<32>, max_count: bits<32>, max_asid: bits<32>, efer: bits<64>) -> (illegal) {
+    let zero = const 0 : bits<32>;
+    let rax_low = vec_resize unsigned(va) from(addr_width) lanes(32, 1);
+    expand andi(32, rax_low, 0xf80) -> (reserved_rax);
+    expand andi(32, tags, 0xf0000000) -> (reserved_edx);
+    let reserved = binop or(reserved_rax, reserved_edx) : bits<32>;
+    let reserved_set = cmp ne(reserved, zero);
+
+    expand bit(32, 5, rax_low) -> (nested_requested);
+    expand bit(32, 21, features) -> (nested_supported);
+    let invalid_nested = binop andnot(nested_requested, nested_supported) : bits<1>;
+    expand bit(32, 6, rax_low) -> (iommu_requested);
+    expand bit(64, 24, efer) -> (enhanced);
+    let invalid_iommu = binop andnot(iommu_requested, enhanced) : bits<1>;
+
+    let asid = trunc(tags) : bits<16>;
+    let asid = zext(asid) : bits<32>;
+    let asid_present = cmp ne(asid, zero);
+    expand bit(64, 12, efer) -> (svme);
+    let asid_disabled = binop andnot(asid_present, svme) : bits<1>;
+    let asid_unsupported = cmp ugt(asid, max_asid);
+    let invalid_asid = binop or(asid_disabled, asid_unsupported) : bits<1>;
+
+    let cr4 = read reg CR4 : bits<64>;
+    expand andi(32, tags, 0x0fff0000) -> (pcid);
+    let pcid_present = cmp ne(pcid, zero);
+    expand bit(64, 17, cr4) -> (pcide);
+    let invalid_pcid = binop andnot(pcid_present, pcide) : bits<1>;
+
+    let low_count = trunc(count) : bits<16>;
+    let low_count = zext(low_count) : bits<32>;
+    let invalid_count = cmp ugt(low_count, max_count);
+    let cr0 = read reg CR0 : bits<64>;
+    expand bit(64, 31, cr0) -> (paging);
+    expand bit(64, 4, cr4) -> (pse);
+    expand bit(64, 5, cr4) -> (pae);
+    let non_pae_pse = binop andnot(pse, pae) : bits<1>;
+    let paging_4m = binop and(paging, non_pae_pse) : bits<1>;
+
+    let illegal = binop or(reserved_set, invalid_nested) : bits<1>;
+    let illegal = binop or(illegal, invalid_iommu) : bits<1>;
+    let illegal = binop or(illegal, invalid_asid) : bits<1>;
+    let illegal = binop or(illegal, invalid_pcid) : bits<1>;
+    let illegal = binop or(illegal, invalid_count) : bits<1>;
+    let illegal = binop or(illegal, paging_4m) : bits<1>;
+}
+
+template invalidate_pages_arch() {
+    opaque (features, max_count, max_asid, controls, guest_asid) = amd_tlbi_controls() : bits<32>;
+    expand amd_tlbi_access(features, controls) -> (unavailable, guest);
+    let va = read reg RAX : bits<addr_width>;
+    let count = read reg RCX : bits<32>;
+    let tags = read reg RDX : bits<32>;
+    let efer = choose MSR_IA32_EFER;
+    expand invlpgb_illegal(va, count, tags, features, max_count, max_asid, efer) -> (illegal);
+
+    // AMD APM Vol. 2, Table 15-7: both instruction intercepts precede
+    // descriptor #GP and activation #UD. The CPL check has already run.
+    expand bit(32, 2, controls) -> (intercept_all);
+    expand bit(32, 3, controls) -> (intercept_invalid);
+    let intercept_all = binop and(guest, intercept_all) : bits<1>;
+    let intercept_invalid = binop and(guest, intercept_invalid) : bits<1>;
+    let intercept_invalid = binop and(intercept_invalid, illegal) : bits<1>;
+    let intercepted = binop or(intercept_all, intercept_invalid) : bits<1>;
+    let missing = binop andnot(unavailable, intercepted) : bits<1>;
+    fault UD when missing;
+    let invalid = binop andnot(illegal, intercepted) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault GP when invalid code error;
+
+    let normal = const 0 : bits<8>;
+    let invalid_exit = const 0xa1 : bits<8>;
+    let all_exit = const 0xa0 : bits<8>;
+    let exit_code = select(intercept_invalid, invalid_exit, normal);
+    let exit_code = select(intercept_all, all_exit, exit_code);
+    let both_intercepts = binop and(intercept_all, intercept_invalid) : bits<1>;
+    let alternate_exit = select(both_intercepts, invalid_exit, normal);
+
+    // A guest broadcast matches the active ASID, regardless of the input
+    // ASID match bit. Keep the original descriptor for an instruction exit.
+    let use_guest_asid = binop andnot(guest, intercepted) : bits<1>;
+    let asid_match = const 4 : bits<addr_width>;
+    let guest_va = binop or(va, asid_match) : bits<addr_width>;
+    let effective_va = select(use_guest_asid, guest_va, va);
+    expand andi(32, tags, 0xffff0000) -> (upper_tags);
+    expand andi(32, guest_asid, 0xffff) -> (asid);
+    let guest_tags = binop or(upper_tags, asid) : bits<32>;
+    let effective_tags = select(use_guest_asid, guest_tags, tags);
+    expand bit(64, 15, efer) -> (tce);
+
+    expand bit(32, 5, controls) -> (encrypted);
+    expand bit(32, 6, controls) -> (reflect_vc);
+    let encrypted_intercept = binop and(intercepted, encrypted) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, reflect_vc) : bits<1>;
+    let reflected = binop and(encrypted_intercept, reflect_vc) : bits<1>;
+    let exit = binop andnot(intercepted, guest_vc) : bits<1>;
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip, vc_error) = invlpgb_arch_state(effective_va, count, effective_tags, exit_code, alternate_exit, tce, guest_vc, reflected, instruction_address, instruction_length) : bits<64>;
+    let vc_error = trunc(vc_error) : bits<32>;
+    fault SYSTEM_VC when guest_vc code vc_error;
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
+subprogram TLBSYNC_ORDERING {
+    fence combined sequentially_consistent reads_and_writes completion synchronize_instruction_stream;
+    finish fallthrough;
+}
+
+subprogram TLBSYNC_ONCE {
+    let repeat = const 0 : bits<1>;
+    finish loop_latch repeat;
+}
+
+template tlbsync_arch() {
+    opaque (features, max_count, max_asid, controls, guest_asid) = amd_tlbi_controls() : bits<32>;
+    expand amd_tlbi_access(features, controls) -> (unavailable, guest);
+    expand bit(32, 4, controls) -> (intercept);
+    let intercepted = binop and(guest, intercept) : bits<1>;
+    let missing = binop andnot(unavailable, intercepted) : bits<1>;
+    fault UD when missing;
+
+    // The EnhancedTlbi form consumes the full RAX and adds an IOMMU wait.
+    // Reserved high bits generate #GP before a TLBSYNC intercept.
+    let efer = choose MSR_IA32_EFER;
+    expand bit(64, 24, efer) -> (enhanced);
+    let rax = read reg RAX : bits<64>;
+    expand andi(64, rax, 0xfffffffffffffffe) -> (high);
+    let zero = const 0 : bits<64>;
+    let reserved = cmp ne(high, zero);
+    let invalid = binop and(enhanced, reserved) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault GP when invalid code error;
+    let iommu_requested = trunc(rax) : bits<1>;
+    let iommu_wait = binop and(enhanced, iommu_requested) : bits<1>;
+    let normal = const 0 : bits<8>;
+    let tlbsync_exit = const 0xa4 : bits<8>;
+    let exit_code = select(intercepted, tlbsync_exit, normal);
+    opaque () = tlbsync_arch_state(exit_code, iommu_wait) : bits<1>;
+    let completed = unop not(intercepted) : bits<1>;
+    finish rep completed body TLBSYNC_ORDERING latch TLBSYNC_ONCE;
+}
+
 program INVD route "INVD" = no_operand_invd();
+program INVD_ARCH route "INVD.arch" = invd_arch();
 program WBINVD route "WBINVD" = no_operand_wbinvd();
+program WBINVD_ARCH route "WBINVD.arch" = cache_writeback_arch(0);
 program WBNOINVD route "WBNOINVD" = no_operand_wbnoinvd();
+program WBNOINVD_ARCH route "WBNOINVD.arch" = cache_writeback_arch(1);
 
 program PREFETCH route "PREFETCH" = prefetch();
 program PREFETCHW route "PREFETCHW" = prefetch();
+// The decoder selects these routes only for RIP-relative operands.
 program PREFETCHIT0 route "PREFETCHIT0" = prefetch();
 program PREFETCHIT1 route "PREFETCHIT1" = prefetch();
 program PREFETCHT0 route "PREFETCHT0" = prefetch();
@@ -624,19 +1256,25 @@ program LTR route "LTR" = load_ltr();
 program SLDT route "SLDT" = store_sldt();
 program STR route "STR" = store_str();
 program LMSW route "LMSW" = load_lmsw();
+program LMSW_ARCH route "LMSW.arch" = load_lmsw_arch();
 program SMSW route "SMSW" = store_smsw();
+program SMSW_ARCH route "SMSW.arch" = store_smsw_arch();
 
-program RDFSBASE route "RDFSBASE" = read_fsbase();
-program RDGSBASE route "RDGSBASE" = read_gsbase();
-program WRFSBASE route "WRFSBASE" = write_fsbase();
-program WRGSBASE route "WRGSBASE" = write_gsbase();
+program RDFSBASE route "RDFSBASE" = read_segment_base(1);
+program RDGSBASE route "RDGSBASE" = read_segment_base(0);
+program WRFSBASE route "WRFSBASE" = write_segment_base(1);
+program WRGSBASE route "WRGSBASE" = write_segment_base(0);
 program LKGS route "LKGS" = load_lkgs();
+program LKGS_ARCH route "LKGS.arch" = load_lkgs_arch();
 program RDPKRU route "RDPKRU" = read_rdpkru();
 program WRPKRU route "WRPKRU" = write_wrpkru();
-program WRMSRNS route "WRMSRNS" = write_wrmsrns();
+program WRMSRNS route "WRMSRNS" = write_wrmsrns(0);
+program WRMSRNS_MPX route "WRMSRNS.mpx" = write_wrmsrns(1);
 
 program INVLPGB route "INVLPGB" = invalidate_pages();
+program INVLPGB_ARCH route "INVLPGB.arch" = invalidate_pages_arch();
 program TLBSYNC route "TLBSYNC" = tlbsync();
+program TLBSYNC_ARCH route "TLBSYNC.arch" = tlbsync_arch();
 
 form INVD for INVD {
     decoder "Invd";
@@ -666,6 +1304,7 @@ form RDFSBASE_R32 for RDFSBASE {
     lowering privileged_system;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     implicit "FS_BASE" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form RDFSBASE_R64 for RDFSBASE {
     decoder "Rdfsbase_r64";
@@ -676,6 +1315,7 @@ form RDFSBASE_R64 for RDFSBASE {
     lowering privileged_system;
     operand 0 write reg gpr : bits<64>;
     implicit "FS_BASE" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form RDGSBASE_R32 for RDGSBASE {
     decoder "Rdgsbase_r32";
@@ -686,6 +1326,7 @@ form RDGSBASE_R32 for RDGSBASE {
     lowering privileged_system;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form RDGSBASE_R64 for RDGSBASE {
     decoder "Rdgsbase_r64";
@@ -696,6 +1337,7 @@ form RDGSBASE_R64 for RDGSBASE {
     lowering privileged_system;
     operand 0 write reg gpr : bits<64>;
     implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form WRFSBASE_R32 for WRFSBASE {
     decoder "Wrfsbase_r32";
@@ -706,6 +1348,7 @@ form WRFSBASE_R32 for WRFSBASE {
     lowering privileged_system;
     operand 0 read reg gpr : bits<32>;
     implicit "FS_BASE" reg write system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form WRFSBASE_R64 for WRFSBASE {
     decoder "Wrfsbase_r64";
@@ -716,6 +1359,7 @@ form WRFSBASE_R64 for WRFSBASE {
     lowering privileged_system;
     operand 0 read reg gpr : bits<64>;
     implicit "FS_BASE" reg write system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form WRGSBASE_R32 for WRGSBASE {
     decoder "Wrgsbase_r32";
@@ -726,6 +1370,7 @@ form WRGSBASE_R32 for WRGSBASE {
     lowering privileged_system;
     operand 0 read reg gpr : bits<32>;
     implicit "GS_BASE" reg write system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form WRGSBASE_R64 for WRGSBASE {
     decoder "Wrgsbase_r64";
@@ -736,28 +1381,33 @@ form WRGSBASE_R64 for WRGSBASE {
     lowering privileged_system;
     operand 0 read reg gpr : bits<64>;
     implicit "GS_BASE" reg write system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form RDPKRU for RDPKRU {
     decoder "Rdpkru";
     family legacy;
-    // Gated by CR4.PKE (the `pku` feature below), not by long mode.
     modes(16, 32, 64);
     features(pku);
+    prefix lock forbidden;
     lowering privileged_system;
     implicit "RAX" reg write gpr : bits<32>;
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg write gpr : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "PKRU" reg read system : bits<32>;
 }
 form WRPKRU for WRPKRU {
     decoder "Wrpkru";
     family legacy;
-    // Gated by CR4.PKE (the `pku` feature below), not by long mode.
     modes(16, 32, 64);
     features(pku);
+    prefix lock forbidden;
     lowering privileged_system;
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "PKRU" reg write system : bits<32>;
 }
 form LLDT_RM16 for LLDT {
     decoder "Lldt_rm16";
@@ -810,7 +1460,7 @@ form LMSW_RM16 for LMSW {
     lowering privileged_system;
     operand 0 read rm gpr : bits<16>;
     implicit "CS" reg read segment : bits<16>;
-    implicit "CR0" reg read system : bits<64>;
+    implicit "CR0" reg read_write system : bits<64>;
     implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form SMSW_RM16 for SMSW {
@@ -925,7 +1575,7 @@ form LMSW_R32M16 for LMSW {
     operand 0 read rm gpr : bits<32>;
     alternative operand 0 mem any : bits<16>;
     implicit "CS" reg read segment : bits<16>;
-    implicit "CR0" reg read system : bits<64>;
+    implicit "CR0" reg read_write system : bits<64>;
     implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     memory operand 0 read may_fault may_alias nonatomic;
 }
@@ -937,6 +1587,7 @@ form LMSW_R64M16 for LMSW {
     operand 0 read rm gpr : bits<64>;
     alternative operand 0 mem any : bits<16>;
     implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read_write system : bits<64>;
     memory operand 0 read may_fault may_alias nonatomic;
 }
 form SMSW_R32M16 for SMSW {
@@ -1042,6 +1693,7 @@ form TLBSYNC for TLBSYNC {
     modes(16, 32, 64);
     features(invlpgb);
     lowering privileged_system;
+    implicit "RAX" reg read gpr : bits<64>;
 }
 // Prefetch hints only compute an effective address; they never access or
 // fault on memory, so the operand is an address, not a read.

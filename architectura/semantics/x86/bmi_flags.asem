@@ -1,0 +1,37 @@
+language asem 1.0;
+module x86.bmi_flags;
+
+// For ANDN, BZHI, BLSI, BLSMSK and BLSR, Intel and AMD leave AF/PF undefined. libLISA records
+// AF=0 on Ryzen 3900X/7700X, Core i9-13900 P/E and Xeon Silver 4110.
+// PF is derived from the low result byte on these Ryzen CPUs and cleared on
+// the sampled Intel CPUs. QEMU TCG derives parity, and Bochs preserves PF.
+// libLISA register encodings use VEX prefixes C40200/C40280 with tails
+// F2C0 (ANDN), F5C0 (BZHI), F3D8 (BLSI), F3D0 (BLSMSK) and F3C8 (BLSR).
+// 0: unspecified, 1: clear AF/PF, 2: clear AF and derive PF, 3: clear AF and preserve PF.
+choice BMI_UNDEFINED_FLAGS = implementation_defined scope machine_profile key 8718 values(0, 1, 2, 3) : bits<2>;
+
+fragment bmi_result_parity(result: value) -> (parity) {
+    let low_byte = trunc(result) : bits<8>;
+    let population = unop popcnt(low_byte) : bits<8>;
+    let odd_parity = trunc(population) : bits<1>;
+    let parity = unop not(odd_parity) : bits<1>;
+}
+
+fragment bmi_logic_undefined_flags(result: value) -> (auxiliary, parity) {
+    let policy = choose BMI_UNDEFINED_FLAGS;
+    let unspecified_code = const 0 : bits<2>;
+    let parity_code = const 2 : bits<2>;
+    let preserve_code = const 3 : bits<2>;
+    let unspecified = cmp eq(policy, unspecified_code);
+    let derive_parity = cmp eq(policy, parity_code);
+    let preserve_parity = cmp eq(policy, preserve_code);
+    expand bmi_result_parity(result) -> (result_parity);
+    let clear = const 0 : bits<1>;
+    let parity_or_clear = select(derive_parity, result_parity, clear);
+    let old_parity = read flag parity;
+    let profile_parity = select(preserve_parity, old_parity, parity_or_clear);
+    let unknown_auxiliary = choose unspecified : bits<1>;
+    let unknown_parity = choose unspecified : bits<1>;
+    let auxiliary = select(unspecified, unknown_auxiliary, clear);
+    let parity = select(unspecified, unknown_parity, profile_parity);
+}

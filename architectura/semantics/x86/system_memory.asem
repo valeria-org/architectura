@@ -1,13 +1,93 @@
 language asem 1.0;
 module x86.system_memory;
 import "registers.asem";
+import "choices.asem";
+import "privilege.asem";
+import "segmentation_arch.asem";
+import "mxcsr.asem";
 
-// The resolver keeps the 64-suffixed spellings as aliases of the canonical
-// programs below: XSAVE64→XSAVE, XSAVEC64→XSAVEC, XSAVEOPT64→XSAVEOPT,
-// XSAVES64→XSAVES, XRSTOR64→XRSTOR, and XRSTORS64→XRSTORS. They are
-// deliberately not separate Asem routes; each alias must retain its
-// canonical resolver identity.
+fault XSTATE_UNAVAILABLE = "#NM" trigger undefined class fault;
+fault XSTATE_GP = "#GP" trigger privileged class fault;
 
+// The flat routes obtain IA32_XSS through the legacy environment interface.
+// The selector inputs are the original EDX:EAX request and save predicate.
+opaque intrinsic xstate_supervisor_controls {
+    identity: "x86.xstate.supervisor_controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, state_selector, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// IA32_XSS, the VMCS XSS-exiting bitmap, and two VMX state bits:
+// non-root execution and the enable-XSAVES/XRSTORS execution control.
+opaque intrinsic xstate_vmx_controls {
+    identity: "x86.xstate.vmx_controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// For an admitted exit, save guest state and return restored host IP.
+// The environment fills VMX instruction-information fields using the
+// original decoded instruction. The qualification input is its displacement
+// or the decoded next-IP-relative address. A false predicate has no effect.
+opaque intrinsic xstate_vmx_exit {
+    identity: "x86.xstate.vmx_exit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, state_selector, value, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, memory, flags, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The provider performs byte-load paging checks, including setting the
+// page-table accessed bit, and applies the cache and ordering effects.
 opaque intrinsic clflush_memory {
     identity: "x86.clflush";
     revision: 0;
@@ -84,6 +164,9 @@ opaque intrinsic clflushopt_memory {
     };
 }
 
+// The provider also resolves execute-only permission in segmented modes.
+// The AMD APM grants that permission explicitly. The Intel SDM describes
+// byte-load permission checks without specifying an exception.
 opaque intrinsic clwb_memory {
     identity: "x86.clwb";
     revision: 0;
@@ -122,16 +205,17 @@ opaque intrinsic clwb_memory {
     };
 }
 
+// Each save service receives base, RFBM, legacy layout, XFD-disabled
+// requested components, the compact SSE save override, and alignment.
+// It snapshots XINUSE and saves only component payloads. The program writes
+// XSTATE_BV and, for compact formats, XCOMP_BV. Misaligned operands take
+// the remaining #GP/#AC path in the service before any payload access.
 opaque intrinsic xsave_memory {
     identity: "x86.xsave";
-    revision: 0;
+    revision: 2;
     reason: external_environment;
-    inputs: (address, state_selector, state_selector);
-    outputs: ();
-    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
-    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
-    // list means *absent*, not unknown, and would let a liveness pass delete an
-    // LDMXCSR that determines the stored image.
+    inputs: (address, state_selector, state_selector, state_selector, predicate, predicate);
+    outputs: (value unknown);
     registers: (all_registers read);
     memory: events {
         event write {
@@ -166,14 +250,10 @@ opaque intrinsic xsave_memory {
 
 opaque intrinsic xsavec_memory {
     identity: "x86.xsavec";
-    revision: 0;
+    revision: 2;
     reason: external_environment;
-    inputs: (address, state_selector, state_selector);
-    outputs: ();
-    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
-    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
-    // list means *absent*, not unknown, and would let a liveness pass delete an
-    // LDMXCSR that determines the stored image.
+    inputs: (address, state_selector, state_selector, state_selector, predicate, predicate);
+    outputs: (value unknown);
     registers: (all_registers read);
     memory: events {
         event write {
@@ -208,14 +288,10 @@ opaque intrinsic xsavec_memory {
 
 opaque intrinsic xsaveopt_memory {
     identity: "x86.xsaveopt";
-    revision: 0;
+    revision: 2;
     reason: external_environment;
-    inputs: (address, state_selector, state_selector);
-    outputs: ();
-    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
-    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
-    // list means *absent*, not unknown, and would let a liveness pass delete an
-    // LDMXCSR that determines the stored image.
+    inputs: (address, state_selector, state_selector, state_selector, predicate, predicate);
+    outputs: (value unknown);
     registers: (all_registers read);
     memory: events {
         event write {
@@ -250,14 +326,13 @@ opaque intrinsic xsaveopt_memory {
 
 opaque intrinsic xsaves_memory {
     identity: "x86.xsaves";
-    revision: 0;
+    revision: 4;
     reason: external_environment;
-    inputs: (address, state_selector, state_selector);
-    outputs: ();
-    // Reads the x87/MMX/XMM banks and MXCSR to build the save image (MXCSR at
-    // bytes 24-27 of the FXSAVE area).  Declared as an aggregate read: an empty
-    // list means *absent*, not unknown, and would let a liveness pass delete an
-    // LDMXCSR that determines the stored image.
+    // The local-aligned predicate must hold before any payload or PT effect.
+    inputs: (address, state_selector, state_selector, state_selector, predicate, predicate);
+    outputs: (value unknown);
+    // Saving Processor Trace state can clear IA32_RTIT_CTL.TraceEn. The
+    // service owns that side effect because PT state is external here.
     registers: (all_registers read);
     memory: events {
         event write {
@@ -292,16 +367,27 @@ opaque intrinsic xsaves_memory {
 
 opaque intrinsic xrstor_memory {
     identity: "x86.xrstor";
-    revision: 1;
+    revision: 6;
     reason: external_environment;
-    inputs: (address, state_selector, state_selector);
+    // Arguments are the image base, low/high RFBM, legacy layout, the two
+    // decoded header bitmaps, and whether the operand was aligned. On a
+    // misaligned operand the service resolves the remaining #GP/#AC case
+    // before memory access. On the aligned path the program has validated
+    // the header and the service restores only the payload components.
+    // The last inputs specify the MXCSR load/init, its CPU mask, and the
+    // XFD error bitmap to record if XFD causes #NM. A load reads only the
+    // image dword at offset 24 and rejects bits outside the supplied mask.
+    inputs: (address, state_selector, state_selector, state_selector, value, value,
+             predicate, predicate, predicate, value, state_selector);
     outputs: ();
-    // Conservatively clobber every XRSTOR-managed cell represented by this
-    // register model. The selector and XCR0 decide the actual subset. Other
-    // xstate components (PKRU, MPX, AMX and implementation state) remain
-    // inside this structured boundary rather than falsely clobbering GPRs,
-    // segment state, control registers, or flags.
+    // The selector and XCR0 determine which user-state cells are restored.
+    // CET is supervisor state and can only be restored by XRSTORS.
+    // CR0, RFLAGS and CS determine whether an alignment check may raise #AC.
     registers: (
+        register(CR0) : bits<64> read,
+        register(XCR0) : bits<64> read,
+        register(RFLAGS_CONTROL) : bits<64> read,
+        register(CS) : bits<16> read,
         register(ST0) : bits<80> conservative_clobber,
         register(ST1) : bits<80> conservative_clobber,
         register(ST2) : bits<80> conservative_clobber,
@@ -319,9 +405,19 @@ opaque intrinsic xrstor_memory {
         register(FPU_OP) : bits<16> conservative_clobber,
         register(FPU_CS) : bits<16> conservative_clobber,
         register(FPU_DS) : bits<16> conservative_clobber,
-        register(FPU_POINTER_BITS) : bits<8> conservative_clobber,
         register(FPU_POINTER_KNOWN_BITS) : bits<8> conservative_clobber,
         register(MXCSR) : bits<32> conservative_clobber,
+        register(IA32_XFD_ERR) : bits<64> conservative_clobber,
+        register(PKRU) : bits<32> conservative_clobber,
+        register(TILECFG) : bits<512> conservative_clobber,
+        register(TMM0) : bits<8192> conservative_clobber,
+        register(TMM1) : bits<8192> conservative_clobber,
+        register(TMM2) : bits<8192> conservative_clobber,
+        register(TMM3) : bits<8192> conservative_clobber,
+        register(TMM4) : bits<8192> conservative_clobber,
+        register(TMM5) : bits<8192> conservative_clobber,
+        register(TMM6) : bits<8192> conservative_clobber,
+        register(TMM7) : bits<8192> conservative_clobber,
         register(VEC0) : bits<512> conservative_clobber,
         register(VEC1) : bits<512> conservative_clobber,
         register(VEC2) : bits<512> conservative_clobber,
@@ -338,8 +434,14 @@ opaque intrinsic xrstor_memory {
         register(K5) : bits<64> conservative_clobber,
         register(K6) : bits<64> conservative_clobber,
         register(K7) : bits<64> conservative_clobber,
-        register(SSP) : bits<64> conservative_clobber,
-        register(SHSTK_ENABLED) : bits<1> conservative_clobber
+        register(BND0) : bits<128> conservative_clobber,
+        register(BND1) : bits<128> conservative_clobber,
+        register(BND2) : bits<128> conservative_clobber,
+        register(BND3) : bits<128> conservative_clobber,
+        register(BNDSTATUS) : bits<64> conservative_clobber,
+        register(BNDCFGU) : bits<64> conservative_clobber,
+        register(MPX_ENABLED) : bits<1> conservative_clobber,
+        register(BND_IN_USE) : bits<1> conservative_clobber
     );
     memory: events {
         event read {
@@ -357,15 +459,14 @@ opaque intrinsic xrstor_memory {
             may_fault: may_fault;
         }
     };
-    // SDM XRSTOR exceptions: malformed or misaligned xstate is #GP; the
-    // source can fault through paging/segment checks; unavailable xstate is
-    // #NM; unsupported OSXSAVE/encoding state is #UD.
+    // The transfer can reject a malformed image, arbitrate alignment checks
+    // at CPL 3, or fault during paging and segment checks.
     faults: may {
         fault "#GP" trigger alignment class fault condition none;
         fault "#PF" trigger page class fault condition none;
         fault "#SS" trigger page class fault condition none;
+        fault "#AC" trigger alignment class fault condition none;
         fault "#NM" trigger undefined class fault condition none;
-        fault "#UD" trigger undefined class fault condition none;
     };
     control: fall_through;
     choices: none;
@@ -383,14 +484,17 @@ opaque intrinsic xrstor_memory {
 
 // The additional vector state exists only in 64-bit mode. Keeping it in a
 // second boundary lets legacy XRSTOR restore its architectural VEC0-7 state
-// without claiming that inaccessible VEC8-31 registers are live.
+// without claiming that inaccessible VEC8-31 registers are live. TILECFG
+// and TILEDATA are in the common boundary because XRSTOR can restore them
+// in any mode.
 opaque intrinsic xrstor_long_state {
     identity: "x86.xrstor.long_state";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: (state_selector, state_selector);
     outputs: ();
     registers: (
+        register(XCR0) : bits<64> read,
         register(VEC8) : bits<512> conservative_clobber,
         register(VEC9) : bits<512> conservative_clobber,
         register(VEC10) : bits<512> conservative_clobber,
@@ -414,15 +518,7 @@ opaque intrinsic xrstor_long_state {
         register(VEC28) : bits<512> conservative_clobber,
         register(VEC29) : bits<512> conservative_clobber,
         register(VEC30) : bits<512> conservative_clobber,
-        register(VEC31) : bits<512> conservative_clobber,
-        register(TMM0) : bits<8192> conservative_clobber,
-        register(TMM1) : bits<8192> conservative_clobber,
-        register(TMM2) : bits<8192> conservative_clobber,
-        register(TMM3) : bits<8192> conservative_clobber,
-        register(TMM4) : bits<8192> conservative_clobber,
-        register(TMM5) : bits<8192> conservative_clobber,
-        register(TMM6) : bits<8192> conservative_clobber,
-        register(TMM7) : bits<8192> conservative_clobber
+        register(VEC31) : bits<512> conservative_clobber
     );
     memory: none;
     faults: none;
@@ -442,9 +538,13 @@ opaque intrinsic xrstor_long_state {
 
 opaque intrinsic xrstors_memory {
     identity: "x86.xrstors";
-    revision: 0;
+    revision: 4;
     reason: external_environment;
-    inputs: (address, state_selector, state_selector);
+    // The program supplies both validated bitmaps, the MXCSR load/init and
+    // CPU mask, and the error bitmap to record before an XFD #NM.
+    // The last predicate admits the local aligned restore and every effect.
+    inputs: (address, state_selector, state_selector, state_selector, value, value,
+             predicate, predicate, value, state_selector, predicate);
     outputs: ();
     // The reserved-MXCSR `#GP(0)` is *not* a named fault here, unlike the one
     // `mxcsr.asem` declares for LDMXCSR. fxrstor.pdf raises it on the same
@@ -491,90 +591,432 @@ opaque intrinsic xrstors_memory {
     };
 }
 
-template cache_flush() {
+// In 16- and 32-bit modes the opaque address operand is checked and
+// translated by the manifest's byte extent. In 64-bit mode the effective
+// address already includes FS or GS and gets the appropriate #SS/#GP check.
+template cache_flush(architectural: width) {
     let address = effective_address operand 0;
+    static if architectural {
+        expand require_canonical_operand(0, address, (const 1 : bits<1>), 0);
+    }
     opaque () = clflush_memory(address) : bits<1>;
     finish fallthrough;
 }
 
-template cache_flushopt() {
+template cache_flushopt(architectural: width) {
     let address = effective_address operand 0;
+    static if architectural {
+        expand require_canonical_operand(0, address, (const 1 : bits<1>), 0);
+    }
     opaque () = clflushopt_memory(address) : bits<1>;
     finish fallthrough;
 }
 
-template cache_writeback() {
+template cache_writeback(architectural: width) {
     let address = effective_address operand 0;
+    static if architectural {
+        expand require_canonical_operand(0, address, (const 1 : bits<1>), 0);
+    }
     opaque () = clwb_memory(address) : bits<1>;
     finish fallthrough;
 }
 
-template xsave() {
-    let address = effective_address operand 0;
-    let low = read reg RAX : bits<32>;
-    let high = read reg RDX : bits<32>;
-    opaque () = xsave_memory(address, low, high) : bits<1>;
+// VMX admits the instruction without consulting the memory operand.
+fragment xstate_vmx_admission(eax: bits<32>, edx: bits<32>) -> (xss, exit, local) {
+    opaque (xss, intercepts, controls) = xstate_vmx_controls() : bits<64>;
+    let nonroot = controls[0:0];
+    let enabled = controls[1:1];
+    let unavailable = binop andnot(nonroot, enabled) : bits<1>;
+    fault UD when unavailable;
+    let requested = zext(eax) : bits<64>;
+    let requested = vec_insert(requested, edx, 1);
+    let requested_xss = binop and(requested, xss) : bits<64>;
+    let intercepted = binop and(requested_xss, intercepts) : bits<64>;
+    let selected = cmp ne(intercepted, (const 0 : bits<64>));
+    let admits_exit = binop and(nonroot, enabled) : bits<1>;
+    let exit = binop and(admits_exit, selected) : bits<1>;
+    let blocked = binop or(unavailable, exit) : bits<1>;
+    let local = unop not(blocked) : bits<1>;
+}
+
+fragment xstate_guest_address(saving: const, local: bits<1>) -> (address) {
+    static if long_mode {
+        expand long_linear_operand(0) -> (linear);
+        let address = segment_address ds(linear) : bits<guest_addr_width> data bits<8> access read when local;
+    } else {
+        let offset = effective_offset operand 0;
+        let segment = const mem_segment(0) : bits<3>;
+        // Only the decoded segment can raise a base-address fault. Each
+        // header field and payload transfer checks its own access extent.
+        let is_es = cmp eq(segment, (const 0 : bits<3>));
+        let check_es = binop and(is_es, local) : bits<1>;
+        let is_cs = cmp eq(segment, (const 1 : bits<3>));
+        let check_cs = binop and(is_cs, local) : bits<1>;
+        let is_ss = cmp eq(segment, (const 2 : bits<3>));
+        let check_ss = binop and(is_ss, local) : bits<1>;
+        let is_fs = cmp eq(segment, (const 4 : bits<3>));
+        let check_fs = binop and(is_fs, local) : bits<1>;
+        let is_gs = cmp eq(segment, (const 5 : bits<3>));
+        let check_gs = binop and(is_gs, local) : bits<1>;
+        let is_ds = cmp eq(segment, (const 3 : bits<3>));
+        let check_ds = binop and(is_ds, local) : bits<1>;
+        static if saving {
+            let es_address = segment_address es(offset) : bits<guest_addr_width> data bits<8> access write when check_es;
+            let cs_address = segment_address cs(offset) : bits<guest_addr_width> data bits<8> access write when check_cs;
+            let ss_address = segment_address ss(offset) : bits<guest_addr_width> data bits<8> access write when check_ss;
+            let fs_address = segment_address fs(offset) : bits<guest_addr_width> data bits<8> access write when check_fs;
+            let gs_address = segment_address gs(offset) : bits<guest_addr_width> data bits<8> access write when check_gs;
+            let ds_address = segment_address ds(offset) : bits<guest_addr_width> data bits<8> access write when check_ds;
+        } else {
+            let es_address = segment_address es(offset) : bits<guest_addr_width> data bits<8> access read when check_es;
+            let cs_address = segment_address cs(offset) : bits<guest_addr_width> data bits<8> access read when check_cs;
+            let ss_address = segment_address ss(offset) : bits<guest_addr_width> data bits<8> access read when check_ss;
+            let fs_address = segment_address fs(offset) : bits<guest_addr_width> data bits<8> access read when check_fs;
+            let gs_address = segment_address gs(offset) : bits<guest_addr_width> data bits<8> access read when check_gs;
+            let ds_address = segment_address ds(offset) : bits<guest_addr_width> data bits<8> access read when check_ds;
+        }
+        let address = select(is_es, es_address, ds_address);
+        let address = select(is_cs, cs_address, address);
+        let address = select(is_ss, ss_address, address);
+        let address = select(is_fs, fs_address, address);
+        let address = select(is_gs, gs_address, address);
+    }
+}
+
+fragment complete_xstate_exit(exit_reason: const, exit: bits<1>) -> (host_ip) {
+    let reason = const exit_reason : bits<32>;
+    let displacement = const mem_disp(0) : bits<64>;
+    let ip = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = xstate_vmx_exit(exit, reason, displacement, ip, length) : bits<64>;
+}
+
+// Intel SDM Vol. 2D and Vol. 3A: the OS enable and task-switch checks precede
+// the image access. The supervisor forms also require CPL zero.
+fragment prepare_xstate(saving: const, supervisor: const, may_ac: const, rex_w: const, guest: const)
+    -> (address, low, high, layout, xcr0, enabled, aligned, exit) {
+    expand require_osxsave();
+    let cr0 = read reg CR0 : bits<64>;
+    let task_switched = cr0[CR0.TS];
+    fault XSTATE_UNAVAILABLE when task_switched;
+    let eax = read reg RAX : bits<32>;
+    let edx = read reg RDX : bits<32>;
+    let xcr0 = read reg XCR0 : bits<64>;
+    static if supervisor {
+        expand require_ring0();
+        static if guest {
+            expand xstate_vmx_admission(eax, edx) -> (xss, exit, local);
+        } else {
+            let save = const saving : bits<1>;
+            opaque (xss) = xstate_supervisor_controls(eax, edx, save) : bits<64>;
+            let exit = const 0 : bits<1>;
+            let local = const 1 : bits<1>;
+        }
+        let enabled = binop or(xcr0, xss) : bits<64>;
+    } else {
+        let enabled = snapshot(xcr0) : bits<64>;
+        let exit = const 0 : bits<1>;
+        let local = const 1 : bits<1>;
+    }
+    let low = binop and(eax, enabled[31:0]) : bits<32>;
+    let high = binop and(edx, enabled[63:32]) : bits<32>;
+
+    static if guest {
+        expand xstate_guest_address(saving, local) -> (address);
+    } else {
+        static if saving {
+            let address = operand_guest_base operand 0 bytes(1) write : bits<guest_addr_width>;
+        } else {
+            let address = operand_guest_base operand 0 bytes(1) read : bits<guest_addr_width>;
+        }
+    }
+    expand require_canonical_operand(0, address, local, 0);
+    let byte_offset = trunc(address) : bits<6>;
+    let zero = const 0 : bits<6>;
+    let misaligned = cmp ne(byte_offset, zero);
+    static if guest {
+        let aligned = binop andnot(local, misaligned) : bits<1>;
+    } else {
+        let aligned = unop not(misaligned) : bits<1>;
+    }
+    static if may_ac {
+        // XSAVE, XSAVEOPT, XSAVEC and XRSTOR permit #AC in place of #GP on some
+        // implementations and for some misalignments. Leave that arbitration
+        // and any higher-priority page fault with the memory boundary.
+        let (cpl) = current_privilege();
+        let ring3 = const 3 : bits<16>;
+        let user = cmp eq(cpl, ring3);
+        let rflags = read reg RFLAGS_CONTROL : bits<64>;
+        let alignment_enabled = binop and(cr0[CR0.AM], rflags[RFLAGS_CONTROL.AC]) : bits<1>;
+        let may_raise_ac = binop and(user, alignment_enabled) : bits<1>;
+        let alignment_gp = binop andnot(misaligned, may_raise_ac) : bits<1>;
+        fault GP_UNALIGNED when alignment_gp;
+    } else {
+        let misaligned = binop and(local, misaligned) : bits<1>;
+        fault GP_UNALIGNED when misaligned;
+    }
+
+    // Intel SDM Vol. 1 §13.5.1: x87 pointers use their 64-bit image only
+    // with REX.W. The number of accessible XMM registers depends on the
+    // execution mode separately.
+    static if long_mode {
+        let layout = const add(1, rex_w) : bits<2>;
+    } else {
+        let layout = const 0 : bits<2>;
+    }
+}
+
+// Field offsets wrap at the decoded address size. The effective offset
+// retains its segment for the legacy-mode access checks. Long mode adds
+// the FS or GS base after wrapping the offset.
+fragment xstate_field_address(base: value, segment_base: value, byte: const, active: bits<1>)
+    -> (address) {
+    let displacement = const byte : bits<address_size>;
+    let offset = binop add(base, displacement) : bits<address_size>;
+    static if long_mode {
+        let extended = zext(offset) : bits<64>;
+        let address = binop add(extended, segment_base) : bits<64>;
+        expand require_canonical_operand(0, address, active, 0);
+    } else {
+        let address = snapshot(offset) : bits<address_size>;
+    }
+}
+
+fragment xstate_image_offsets() -> (base, segment_base) {
+    let offset = effective_offset operand 0;
+    let base = trunc(offset) : bits<address_size>;
+    static if long_mode {
+        let address = effective_address operand 0;
+        let segment_base = binop sub(address, offset) : bits<64>;
+    } else {
+        let segment_base = const 0 : bits<64>;
+    }
+}
+
+fragment xstate_header_qword(base: value, segment_base: value, index: const, active: bits<1>)
+    -> (word) {
+    expand xstate_field_address(base, segment_base, add(512, mul(index, 8)), active) -> (address);
+    let word = load_cond(address, active) : bits<64>;
+}
+
+fragment xstate_reserved_tail(base: value, segment_base: value, active: bits<1>)
+    -> (nonzero) {
+    let tail = const 0 : bits<64>;
+    static for word in 3 .. 8 {
+        expand xstate_header_qword(base, segment_base, word, active) -> (extra);
+        let tail = binop or(tail, extra) : bits<64>;
+    }
+    let nonzero = cmp ne(tail, (const 0 : bits<64>));
+}
+
+fragment read_xstate_header(enabled: bits<64>, active: bits<1>, supervisor: const)
+    -> (state, format) {
+    expand xstate_image_offsets() -> (base, segment_base);
+    expand xstate_header_qword(base, segment_base, 0, active) -> (state);
+    expand xstate_header_qword(base, segment_base, 1, active) -> (format);
+    expand xstate_header_qword(base, segment_base, 2, active) -> (reserved);
+    let zero = const 0 : bits<64>;
+    let nonzero_reserved = cmp ne(reserved, zero);
+    let compact = format[63:63];
+    let low_bits = const 0x7fff_ffff_ffff_ffff : bits<64>;
+    let components = binop and(format, low_bits) : bits<64>;
+    // Bit 63 selects compaction in XCOMP_BV and never names a component.
+    let absent_components = binop andnot(state, components) : bits<64>;
+    let invalid_compact_state = cmp ne(absent_components, zero);
+    let disabled_components = binop andnot(components, enabled) : bits<64>;
+    let invalid_compact_layout = cmp ne(disabled_components, zero);
+    let invalid_compact = binop or(invalid_compact_layout, invalid_compact_state) : bits<1>;
+
+    static if supervisor {
+        // XRSTORS reads the full header before accepting its compact format.
+        expand xstate_reserved_tail(base, segment_base, active) -> (nonzero_tail);
+        let standard = unop not(compact) : bits<1>;
+        let invalid_form = binop or(standard, invalid_compact) : bits<1>;
+        let bad_prefix = binop or(invalid_form, nonzero_reserved) : bits<1>;
+    } else {
+        // Intel SDM Vol. 1 §13.8: the standard format ignores bytes 24:63.
+        // Without CPUID.XSAVEC a nonzero XCOMP_BV is invalid. With it, read
+        // the rest of a compact header after its bitmaps and first reserved
+        // qword pass validation, as in Bochs.
+        let standard_only = choose XRSTOR_STANDARD_ONLY;
+        let compact_form = binop andnot(compact, standard_only) : bits<1>;
+        let disabled_state = binop andnot(state, enabled) : bits<64>;
+        let invalid_standard_state = cmp ne(disabled_state, zero);
+        let invalid_standard_layout = cmp ne(format, zero);
+        let invalid_standard = binop or(invalid_standard_state, invalid_standard_layout) : bits<1>;
+        let invalid_form = select(compact_form, invalid_compact, invalid_standard);
+        let bad_prefix = binop or(invalid_form, nonzero_reserved) : bits<1>;
+        let tail_format = binop and(compact_form, active) : bits<1>;
+        let tail_active = binop andnot(tail_format, bad_prefix) : bits<1>;
+        expand xstate_reserved_tail(base, segment_base, tail_active) -> (nonzero_tail);
+    }
+    let bad_header = binop or(bad_prefix, nonzero_tail) : bits<1>;
+    let faulted = binop and(active, bad_header) : bits<1>;
+    fault XSTATE_GP when faulted code (const 0 : bits<32>);
+}
+
+fragment xstate_requested(low: bits<32>, high: bits<32>) -> (request) {
+    let request = zext(low) : bits<64>;
+    let request = vec_insert(request, high, 1);
+}
+
+fragment xstate_requested_xfd(request: bits<64>, xcr0: bits<64>) -> (disabled) {
+    let xfd = read reg IA32_XFD : bits<64>;
+    let disabled = binop and(xfd, xcr0) : bits<64>;
+    let disabled = binop and(disabled, request) : bits<64>;
+}
+
+fragment prepare_xstate_save(low: bits<32>, high: bits<32>, xcr0: bits<64>, aligned: bits<1>, compact: const)
+    -> (request, disabled, force_sse, state_address, format_address, previous) {
+    expand xstate_requested(low, high) -> (request);
+    expand xstate_requested_xfd(request, xcr0) -> (disabled);
+    expand xstate_image_offsets() -> (base, segment_base);
+    expand xstate_field_address(base, segment_base, 512, aligned) -> (state_address);
+    probe_write(state_address, aligned) : bits<64>;
+    static if compact {
+        expand xstate_field_address(base, segment_base, 520, aligned) -> (format_address);
+        probe_write(format_address, aligned) : bits<64>;
+        let previous = const 0 : bits<64>;
+        let sse_requested = request[1:1];
+        expand xstate_mxcsr_noninitial(sse_requested) -> (force_sse);
+    } else {
+        let previous = load_cond(state_address, aligned) : bits<64>;
+        let format_address = const 0 : bits<address_size>;
+        let force_sse = const 0 : bits<1>;
+    }
+}
+
+// Choose the MXCSR operation without moving the actual access relative
+// to payload restores. The service uses the CPU mask, not the image's
+// MXCSR_MASK field, and updates IA32_XFD_ERR if a disabled load takes #NM.
+fragment xstate_restore_policy(
+    low: bits<32>, high: bits<32>, state: bits<64>, format: bits<64>, xcr0: bits<64>, aligned: bits<1>
+)
+    -> (mxcsr_load, mxcsr_init, mxcsr_mask, xfd_error) {
+    expand xstate_requested(low, high) -> (request);
+    expand xstate_requested_xfd(request, xcr0) -> (disabled);
+    let present_disabled = binop and(disabled, state) : bits<64>;
+    let xfd_error = select(aligned, present_disabled, (const 0 : bits<64>));
+
+    let standard_load = binop or(request[1:1], request[2:2]) : bits<1>;
+    let compact_load = binop and(request[1:1], state[1:1]) : bits<1>;
+    let load = select(format[63:63], compact_load, standard_load);
+    let mxcsr_load = binop and(aligned, load) : bits<1>;
+    let compact_init = binop andnot(request[1:1], state[1:1]) : bits<1>;
+    let init = binop and(format[63:63], compact_init) : bits<1>;
+    let mxcsr_init = binop and(aligned, init) : bits<1>;
+    let cpu_mask = read reg MXCSR_MASK : bits<32>;
+    let mxcsr_mask = binop and(cpu_mask, (const 0x0002ffff : bits<32>)) : bits<32>;
+}
+
+// Standard saves merge only selected bits. Compact saves replace both
+// bitmaps. A requested component disabled by IA32_XFD is marked initial.
+fragment write_xstate_save(request: bits<64>, in_use: bits<64>, disabled: bits<64>, force_sse: bits<1>,
+    state_address: value, format_address: value, previous: bits<64>, aligned: bits<1>, compact: const) {
+    let sse = select(force_sse, (const 2 : bits<64>), (const 0 : bits<64>));
+    let tracked = binop or(in_use, sse) : bits<64>;
+    let active = binop andnot(tracked, disabled) : bits<64>;
+    let selected = binop and(active, request) : bits<64>;
+    let preserved = binop andnot(previous, request) : bits<64>;
+    let state = binop or(selected, preserved) : bits<64>;
+    store_cond(state_address, state, aligned);
+    static if compact {
+        let format = binop or(request, (const 0x8000_0000_0000_0000 : bits<64>)) : bits<64>;
+        store_cond(format_address, format, aligned);
+    }
+}
+
+template xsave(rex_w: width) {
+    expand prepare_xstate(1, 0, 1, rex_w, 0) -> (address, low, high, layout, xcr0, enabled, aligned, exit);
+    expand prepare_xstate_save(low, high, xcr0, aligned, 0) -> (request, disabled, force_sse, state_address, format_address, previous);
+    opaque (in_use) = xsave_memory(address, request, layout, disabled, force_sse, aligned) : bits<64>;
+    expand write_xstate_save(request, in_use, disabled, force_sse, state_address, format_address, previous, aligned, 0);
     finish fallthrough;
 }
 
-template xsavec() {
-    let address = effective_address operand 0;
-    let low = read reg RAX : bits<32>;
-    let high = read reg RDX : bits<32>;
-    opaque () = xsavec_memory(address, low, high) : bits<1>;
+template xsavec(rex_w: width) {
+    expand prepare_xstate(1, 0, 1, rex_w, 0) -> (address, low, high, layout, xcr0, enabled, aligned, exit);
+    expand prepare_xstate_save(low, high, xcr0, aligned, 1) -> (request, disabled, force_sse, state_address, format_address, previous);
+    opaque (in_use) = xsavec_memory(address, request, layout, disabled, force_sse, aligned) : bits<64>;
+    expand write_xstate_save(request, in_use, disabled, force_sse, state_address, format_address, previous, aligned, 1);
     finish fallthrough;
 }
 
-template xsaveopt() {
-    let address = effective_address operand 0;
-    let low = read reg RAX : bits<32>;
-    let high = read reg RDX : bits<32>;
-    opaque () = xsaveopt_memory(address, low, high) : bits<1>;
+template xsaveopt(rex_w: width) {
+    expand prepare_xstate(1, 0, 1, rex_w, 0) -> (address, low, high, layout, xcr0, enabled, aligned, exit);
+    expand prepare_xstate_save(low, high, xcr0, aligned, 0) -> (request, disabled, force_sse, state_address, format_address, previous);
+    opaque (in_use) = xsaveopt_memory(address, request, layout, disabled, force_sse, aligned) : bits<64>;
+    expand write_xstate_save(request, in_use, disabled, force_sse, state_address, format_address, previous, aligned, 0);
     finish fallthrough;
 }
 
-template xsaves() {
-    let address = effective_address operand 0;
-    let low = read reg RAX : bits<32>;
-    let high = read reg RDX : bits<32>;
-    opaque () = xsaves_memory(address, low, high) : bits<1>;
-    finish fallthrough;
+template xsaves(rex_w: width, guest: width) {
+    expand prepare_xstate(1, 1, 0, rex_w, guest) -> (address, low, high, layout, xcr0, enabled, aligned, exit);
+    expand prepare_xstate_save(low, high, xcr0, aligned, 1) -> (request, disabled, force_sse, state_address, format_address, previous);
+    opaque (in_use) = xsaves_memory(address, request, layout, disabled, force_sse, aligned) : bits<64>;
+    expand write_xstate_save(request, in_use, disabled, force_sse, state_address, format_address, previous, aligned, 1);
+    static if guest {
+        expand complete_xstate_exit(63, exit) -> (host_ip);
+        branch exit to indirect(host_ip) mode dynamic;
+    } else {
+        finish fallthrough;
+    }
 }
 
-template xrstor() {
-    let address = effective_address operand 0;
-    let low = read reg RAX : bits<32>;
-    let high = read reg RDX : bits<32>;
-    opaque () = xrstor_memory(address, low, high) : bits<1>;
+template xrstor(rex_w: width) {
+    expand prepare_xstate(0, 0, 1, rex_w, 0) -> (address, low, high, layout, xcr0, enabled, aligned, exit);
+    expand read_xstate_header(enabled, aligned, 0) -> (state, format);
+    expand xstate_restore_policy(low, high, state, format, xcr0, aligned) -> (mxcsr_load, mxcsr_init, mxcsr_mask, xfd_error);
+    opaque () = xrstor_memory(address, low, high, layout, state, format, aligned, mxcsr_load, mxcsr_init, mxcsr_mask, xfd_error) : bits<1>;
     static if long_mode {
         opaque () = xrstor_long_state(low, high) : bits<1>;
     }
     finish fallthrough;
 }
 
-template xrstors() {
-    let address = effective_address operand 0;
-    let low = read reg RAX : bits<32>;
-    let high = read reg RDX : bits<32>;
-    opaque () = xrstors_memory(address, low, high) : bits<1>;
-    finish fallthrough;
+template xrstors(rex_w: width, guest: width) {
+    expand prepare_xstate(0, 1, 0, rex_w, guest) -> (address, low, high, layout, xcr0, enabled, aligned, exit);
+    expand read_xstate_header(enabled, aligned, 1) -> (state, format);
+    expand xstate_restore_policy(low, high, state, format, xcr0, aligned) -> (mxcsr_load, mxcsr_init, mxcsr_mask, xfd_error);
+    opaque () = xrstors_memory(address, low, high, layout, state, format, mxcsr_load, mxcsr_init, mxcsr_mask, xfd_error, aligned) : bits<1>;
+    static if guest {
+        expand complete_xstate_exit(64, exit) -> (host_ip);
+        branch exit to indirect(host_ip) mode dynamic;
+    } else {
+        finish fallthrough;
+    }
 }
 
-program CLFLUSH route "CLFLUSH" = cache_flush();
-program CLFLUSHOPT route "CLFLUSHOPT" = cache_flushopt();
-program CLWB route "CLWB" = cache_writeback();
-program XSAVE route "XSAVE" = xsave();
-program XSAVEC route "XSAVEC" = xsavec();
-program XSAVEOPT route "XSAVEOPT" = xsaveopt();
-program XSAVES route "XSAVES" = xsaves();
-program XRSTOR route "XRSTOR" = xrstor();
-program XRSTORS route "XRSTORS" = xrstors();
+program CLFLUSH route "CLFLUSH" = cache_flush(0);
+program CLFLUSHOPT route "CLFLUSHOPT" = cache_flushopt(0);
+program CLWB route "CLWB" = cache_writeback(0);
+program CLFLUSH_ARCH route "CLFLUSH.arch" = cache_flush(1);
+program CLFLUSHOPT_ARCH route "CLFLUSHOPT.arch" = cache_flushopt(1);
+program CLWB_ARCH route "CLWB.arch" = cache_writeback(1);
+program XSAVE route "XSAVE" = xsave(0);
+program XSAVEC route "XSAVEC" = xsavec(0);
+program XSAVEOPT route "XSAVEOPT" = xsaveopt(0);
+program XSAVES route "XSAVES" = xsaves(0, 0);
+program XRSTOR route "XRSTOR" = xrstor(0);
+program XRSTORS route "XRSTORS" = xrstors(0, 0);
+program XSAVE64 route "XSAVE64" = xsave(1);
+program XSAVEC64 route "XSAVEC64" = xsavec(1);
+program XSAVEOPT64 route "XSAVEOPT64" = xsaveopt(1);
+program XSAVES64 route "XSAVES64" = xsaves(1, 0);
+program XRSTOR64 route "XRSTOR64" = xrstor(1);
+program XRSTORS64 route "XRSTORS64" = xrstors(1, 0);
+// The exit and local writes are mutually exclusive. The exit service can
+// fault while restoring host state and is inert on the local save path.
+program XSAVES_ARCH @allow(fault_after_commit) route "XSAVES.arch" = xsaves(0, 1);
+program XSAVES64_ARCH @allow(fault_after_commit) route "XSAVES64.arch" = xsaves(1, 1);
+program XRSTORS_ARCH route "XRSTORS.arch" = xrstors(0, 1);
+program XRSTORS64_ARCH route "XRSTORS64.arch" = xrstors(1, 1);
 
 form CLFLUSH_M8 for CLFLUSH {
     decoder "Clflush_m8";
     family legacy;
     modes(16, 32, 64);
-    features(sse2);
+    features(clflush);
     lowering cache_flush;
     operand 0 read mem any : bits<8>;
 }
@@ -595,7 +1037,7 @@ form CLWB_M8 for CLWB {
     operand 0 read mem any : bits<8>;
 }
 
-// XSAVE family; the 64-suffixed (REX.W) decoder identities alias the same programs.
+// The REX.W forms use the full x87 FIP and FDP in the legacy region.
 form XSAVE_MEM for XSAVE {
     decoder "Xsave_mem";
     family legacy;
@@ -608,6 +1050,12 @@ form XSAVE_MEM for XSAVE {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form XRSTOR_MEM for XRSTOR {
     decoder "Xrstor_mem";
@@ -621,6 +1069,14 @@ form XRSTOR_MEM for XRSTOR {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "IA32_XFD_ERR" reg write system : bits<64>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form XSAVEOPT_MEM for XSAVEOPT {
     decoder "Xsaveopt_mem";
@@ -634,6 +1090,12 @@ form XSAVEOPT_MEM for XSAVEOPT {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form XRSTORS_MEM for XRSTORS {
     decoder "Xrstors_mem";
@@ -647,6 +1109,14 @@ form XRSTORS_MEM for XRSTORS {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "IA32_XFD_ERR" reg write system : bits<64>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form XSAVEC_MEM for XSAVEC {
     decoder "Xsavec_mem";
@@ -660,6 +1130,13 @@ form XSAVEC_MEM for XSAVEC {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form XSAVES_MEM for XSAVES {
     decoder "Xsaves_mem";
@@ -673,8 +1150,15 @@ form XSAVES_MEM for XSAVES {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form XSAVE64_MEM for XSAVE {
+form XSAVE64_MEM for XSAVE64 {
     decoder "Xsave64_mem";
     family legacy;
     modes(64);
@@ -686,8 +1170,14 @@ form XSAVE64_MEM for XSAVE {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form XRSTOR64_MEM for XRSTOR {
+form XRSTOR64_MEM for XRSTOR64 {
     decoder "Xrstor64_mem";
     family legacy;
     modes(64);
@@ -699,8 +1189,16 @@ form XRSTOR64_MEM for XRSTOR {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "IA32_XFD_ERR" reg write system : bits<64>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form XSAVEOPT64_MEM for XSAVEOPT {
+form XSAVEOPT64_MEM for XSAVEOPT64 {
     decoder "Xsaveopt64_mem";
     family legacy;
     modes(64);
@@ -712,8 +1210,14 @@ form XSAVEOPT64_MEM for XSAVEOPT {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form XRSTORS64_MEM for XRSTORS {
+form XRSTORS64_MEM for XRSTORS64 {
     decoder "Xrstors64_mem";
     family legacy;
     modes(64);
@@ -725,8 +1229,15 @@ form XRSTORS64_MEM for XRSTORS {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "IA32_XFD_ERR" reg write system : bits<64>;
+    implicit "MXCSR_MASK" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
 }
-form XSAVEC64_MEM for XSAVEC {
+form XSAVEC64_MEM for XSAVEC64 {
     decoder "Xsavec64_mem";
     family legacy;
     modes(64);
@@ -738,8 +1249,15 @@ form XSAVEC64_MEM for XSAVEC {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form XSAVES64_MEM for XSAVES {
+form XSAVES64_MEM for XSAVES64 {
     decoder "Xsaves64_mem";
     family legacy;
     modes(64);
@@ -751,4 +1269,10 @@ form XSAVES64_MEM for XSAVES {
     // EDX:EAX is the requested-feature bitmap.
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "IA32_XFD" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
 }

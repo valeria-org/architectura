@@ -1,11 +1,14 @@
 language asem 1.0;
 module x86.psadbw;
+import "avx_activation.asem";
 
 // PSADBW: two independent sums of eight unsigned byte absolute differences.
 // This reproduces the single 16-slot PSADBW program from
 // archsem-x86/src/programs.rs exactly, including the two accumulator rebinds
 // and the final word inserts at lanes 0 and 4.
 template psadbw() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -39,6 +42,9 @@ form PSADBW_XMM_XMMM128 for PSADBW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_sum_abs_diff;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;

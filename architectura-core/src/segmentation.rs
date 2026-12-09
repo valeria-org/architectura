@@ -69,6 +69,8 @@ pub enum SegmentationModel {
 pub enum SegmentAccess {
     Read,
     Write,
+    /// Read-style checks that also allow execute-only code segments.
+    ReadOrExecute,
 }
 
 /// Register identities of an architecture's hidden segment descriptor caches,
@@ -298,20 +300,7 @@ impl<E: IrEmitter> LiftCtx<'_, E> {
         // Unusable-segment and type checks apply with protection enabled
         // (protected and virtual-8086 mode); real-address mode checks limits
         // only.
-        let pe = self.protection_enabled(layout);
-        let unusable = bit_set(self.emitter, attributes.clone(), attr::UNUSABLE, lin);
-        let code = bit_set(self.emitter, attributes.clone(), attr::TYPE_CODE, lin);
-        let rw = bit_set(self.emitter, attributes, attr::TYPE_WRITE_READ, lin);
-        let one = self.emitter.imm(1, 1);
-        let not_rw = self.emitter.binop(BinOp::Xor, rw, one, 1);
-        let type_fault = match access {
-            // Execute-only code segments are not readable.
-            SegmentAccess::Read => self.emitter.binop(BinOp::And, code, not_rw, 1),
-            // Code segments and read-only data segments are not writable.
-            SegmentAccess::Write => self.emitter.binop(BinOp::Or, code, not_rw, 1),
-        };
-        let protection_fault = self.emitter.binop(BinOp::Or, unusable, type_fault, 1);
-        let protection_fault = self.emitter.binop(BinOp::And, protection_fault, pe, 1);
+        let protection_fault = self.segment_protection_fault(layout, attributes, access);
         fault = self.emitter.binop(BinOp::Or, fault, protection_fault, 1);
         let kind = if segment == Segment::Ss {
             layout.stack_fault
@@ -325,6 +314,33 @@ impl<E: IrEmitter> LiftCtx<'_, E> {
         let base = self.segment_base_value(segment);
         let linear = self.emitter.binop(BinOp::Add, base, offset, lin);
         self.real_mode_a20(layout, linear)
+    }
+
+    fn segment_protection_fault(
+        &mut self,
+        layout: &SegmentCacheLayout,
+        attributes: E::Value,
+        access: SegmentAccess,
+    ) -> E::Value {
+        let lin = SEGMENTED_LINEAR_BITS;
+        let pe = self.protection_enabled(layout);
+        let unusable = bit_set(self.emitter, attributes.clone(), attr::UNUSABLE, lin);
+        let bad_type = match access {
+            SegmentAccess::ReadOrExecute => unusable,
+            SegmentAccess::Read | SegmentAccess::Write => {
+                let code = bit_set(self.emitter, attributes.clone(), attr::TYPE_CODE, lin);
+                let rw = bit_set(self.emitter, attributes, attr::TYPE_WRITE_READ, lin);
+                let one = self.emitter.imm(1, 1);
+                let not_rw = self.emitter.binop(BinOp::Xor, rw, one, 1);
+                let invalid = if access == SegmentAccess::Read {
+                    self.emitter.binop(BinOp::And, code, not_rw, 1)
+                } else {
+                    self.emitter.binop(BinOp::Or, code, not_rw, 1)
+                };
+                self.emitter.binop(BinOp::Or, unusable, invalid, 1)
+            }
+        };
+        self.emitter.binop(BinOp::And, bad_type, pe, 1)
     }
 
     /// The linear address of `offset` in `segment` without limit or attribute
@@ -727,18 +743,7 @@ impl<E: IrEmitter> LiftCtx<'_, E> {
         let expand_down = self.emitter.compare(CmpOp::Eq, kind, down_kind);
         let mut fault = self.emitter.select(expand_down, down_fault, up_fault);
         // Protection checks as for any access (protection enabled only).
-        let pe = self.protection_enabled(layout);
-        let unusable = bit_set(self.emitter, attributes.clone(), attr::UNUSABLE, lin);
-        let code = bit_set(self.emitter, attributes.clone(), attr::TYPE_CODE, lin);
-        let rw = bit_set(self.emitter, attributes, attr::TYPE_WRITE_READ, lin);
-        let one = self.emitter.imm(1, 1);
-        let not_rw = self.emitter.binop(BinOp::Xor, rw, one, 1);
-        let type_fault = match access {
-            SegmentAccess::Read => self.emitter.binop(BinOp::And, code, not_rw, 1),
-            SegmentAccess::Write => self.emitter.binop(BinOp::Or, code, not_rw, 1),
-        };
-        let protection_fault = self.emitter.binop(BinOp::Or, unusable, type_fault, 1);
-        let protection_fault = self.emitter.binop(BinOp::And, protection_fault, pe, 1);
+        let protection_fault = self.segment_protection_fault(layout, attributes, access);
         fault = self.emitter.binop(BinOp::Or, fault, protection_fault, 1);
         fault = self.emitter.binop(BinOp::And, fault, any, 1);
         let kind = if segment == Segment::Ss {

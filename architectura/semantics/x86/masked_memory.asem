@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.maskmov;
+import "avx_activation.asem";
 import "choices.asem";
 
 // MASKMOVDQU/VMASKMOVDQU store through the implicit DS:rDI operand 0;
@@ -14,7 +15,12 @@ import "choices.asem";
 // Intel SDM Vol. 2 and AMD APM Vol. 4 allow faults on masked-off bytes. Intel
 // Coffee Lake checks the full destination before writing any selected bytes;
 // QEMU TCG 11.1 checks only selected bytes with either CPUID vendor string.
-template maskmov_implicit_rdi(width: width, lanes: width) {
+template maskmov_implicit_rdi(width: width, lanes: width, vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+    }
     let address = effective_address operand 0;
     let data = read operand 1 : bits<width>;
     let mask = read operand 2 : bits<width>;
@@ -32,14 +38,11 @@ template maskmov_implicit_rdi(width: width, lanes: width) {
     finish fallthrough;
 }
 
-// VMASKMOV*/VPMASKMOV* dispatch on whether operand 0 is memory. Memory
-// destination => conditional-store stream; register destination => the
-// non-faulting conditional-load stream.
-// The Intel SDM suppresses accesses to inactive elements. Native Coffee Lake
-// confirms this even at an unmapped page. QEMU TCG 11.1 reads masked-off lanes
-// in these load forms and may fault on them. The AMD APM permits implementation
-// variation in fault reporting for inactive elements.
+// The Intel SDM suppresses accesses to inactive elements. QEMU TCG loads
+// the vector before calling its mask helper and may fault on inactive lanes.
+// The AMD APM permits implementation variation in fault reporting.
 template vmaskmov(elem_bits: width, log2_elem_bits: width, bytes: width) {
+    expand avx_require_state(0);
     static if operand_is_memory(0) {
         let address = effective_address operand 0;
         let mask = read operand 1 : bits<operand_width(2)>;
@@ -56,23 +59,29 @@ template vmaskmov(elem_bits: width, log2_elem_bits: width, bytes: width) {
     } else {
         let address = effective_address operand 2;
         let mask = read operand 1 : bits<operand_width(0)>;
+        let full_read = choose VEX_MASKED_MOVE_READS_FULL_SOURCE;
+        let full_source = load_cond(address, full_read) : bits<operand_width(0)>;
         let result = const 0 : bits<operand_width(0)>;
         let zero = const 0 : bits<elem_bits>;
         static for lane in 0 .. shr(operand_width(0), log2_elem_bits) {
             let mask_element = vec_extract(mask, lane) : bits<elem_bits>;
             let enabled = cmp slt(mask_element, zero);
+            let read_lane = binop andnot(enabled, full_read) : bits<1>;
             let offset = const mul(lane, bytes) : bits<addr_width>;
             let lane_address = binop add(address, offset) : bits<addr_width>;
-            let loaded = load_cond(lane_address, enabled) : bits<elem_bits>;
-            let result = vec_insert(result, loaded, lane);
+            let loaded = load_cond(lane_address, read_lane) : bits<elem_bits>;
+            let from_full = vec_extract(full_source, lane) : bits<elem_bits>;
+            let value = select(full_read, from_full, loaded);
+            let value = select(enabled, value, zero);
+            let result = vec_insert(result, value, lane);
         }
         write operand 0 <- result;
     }
     finish fallthrough;
 }
 
-program MASKMOVDQU route "MASKMOVDQU"  = maskmov_implicit_rdi(128, 16);
-program VMASKMOVDQU route "VMASKMOVDQU" = maskmov_implicit_rdi(128, 16);
+program MASKMOVDQU route "MASKMOVDQU"  = maskmov_implicit_rdi(128, 16, 0);
+program VMASKMOVDQU route "VMASKMOVDQU" = maskmov_implicit_rdi(128, 16, 1);
 program VMASKMOVPS route "VMASKMOVPS"  = vmaskmov(32, 5, 4);
 program VPMASKMOVD route "VPMASKMOVD"  = vmaskmov(32, 5, 4);
 program VMASKMOVPD route "VMASKMOVPD"  = vmaskmov(64, 6, 8);
@@ -86,6 +95,8 @@ form MASKMOVDQU_RDI_XMM_XMM for MASKMOVDQU {
     operand 0 address address any : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMASKMOVDQU_RDI_XMM_XMM for VMASKMOVDQU {
     decoder "VEX_Vmaskmovdqu_rDI_xmm_xmm";
@@ -96,6 +107,10 @@ form VMASKMOVDQU_RDI_XMM_XMM for VMASKMOVDQU {
     operand 0 address address any : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPS_M128_XMM_XMM for VMASKMOVPS {
     decoder "VEX_Vmaskmovps_m128_xmm_xmm";
@@ -106,6 +121,11 @@ form VMASKMOVPS_M128_XMM_XMM for VMASKMOVPS {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPS_XMM_XMM_M128 for VMASKMOVPS {
     decoder "VEX_Vmaskmovps_xmm_xmm_m128";
@@ -116,6 +136,11 @@ form VMASKMOVPS_XMM_XMM_M128 for VMASKMOVPS {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read mem any : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPS_M256_YMM_YMM for VMASKMOVPS {
     decoder "VEX_Vmaskmovps_m256_ymm_ymm";
@@ -126,6 +151,11 @@ form VMASKMOVPS_M256_YMM_YMM for VMASKMOVPS {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPS_YMM_YMM_M256 for VMASKMOVPS {
     decoder "VEX_Vmaskmovps_ymm_ymm_m256";
@@ -136,6 +166,11 @@ form VMASKMOVPS_YMM_YMM_M256 for VMASKMOVPS {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read mem any : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPD_M128_XMM_XMM for VMASKMOVPD {
     decoder "VEX_Vmaskmovpd_m128_xmm_xmm";
@@ -146,6 +181,11 @@ form VMASKMOVPD_M128_XMM_XMM for VMASKMOVPD {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPD_XMM_XMM_M128 for VMASKMOVPD {
     decoder "VEX_Vmaskmovpd_xmm_xmm_m128";
@@ -156,6 +196,11 @@ form VMASKMOVPD_XMM_XMM_M128 for VMASKMOVPD {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read mem any : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPD_M256_YMM_YMM for VMASKMOVPD {
     decoder "VEX_Vmaskmovpd_m256_ymm_ymm";
@@ -166,6 +211,11 @@ form VMASKMOVPD_M256_YMM_YMM for VMASKMOVPD {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMASKMOVPD_YMM_YMM_M256 for VMASKMOVPD {
     decoder "VEX_Vmaskmovpd_ymm_ymm_m256";
@@ -176,6 +226,11 @@ form VMASKMOVPD_YMM_YMM_M256 for VMASKMOVPD {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read mem any : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVD_M128_XMM_XMM for VPMASKMOVD {
     decoder "VEX_Vpmaskmovd_m128_xmm_xmm";
@@ -186,6 +241,11 @@ form VPMASKMOVD_M128_XMM_XMM for VPMASKMOVD {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVD_XMM_XMM_M128 for VPMASKMOVD {
     decoder "VEX_Vpmaskmovd_xmm_xmm_m128";
@@ -196,6 +256,11 @@ form VPMASKMOVD_XMM_XMM_M128 for VPMASKMOVD {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read mem any : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVD_M256_YMM_YMM for VPMASKMOVD {
     decoder "VEX_Vpmaskmovd_m256_ymm_ymm";
@@ -206,6 +271,11 @@ form VPMASKMOVD_M256_YMM_YMM for VPMASKMOVD {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVD_YMM_YMM_M256 for VPMASKMOVD {
     decoder "VEX_Vpmaskmovd_ymm_ymm_m256";
@@ -216,6 +286,11 @@ form VPMASKMOVD_YMM_YMM_M256 for VPMASKMOVD {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read mem any : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVQ_M128_XMM_XMM for VPMASKMOVQ {
     decoder "VEX_Vpmaskmovq_m128_xmm_xmm";
@@ -226,6 +301,11 @@ form VPMASKMOVQ_M128_XMM_XMM for VPMASKMOVQ {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read reg vector : bits<128>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVQ_XMM_XMM_M128 for VPMASKMOVQ {
     decoder "VEX_Vpmaskmovq_xmm_xmm_m128";
@@ -236,6 +316,11 @@ form VPMASKMOVQ_XMM_XMM_M128 for VPMASKMOVQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read mem any : bits<128>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVQ_M256_YMM_YMM for VPMASKMOVQ {
     decoder "VEX_Vpmaskmovq_m256_ymm_ymm";
@@ -246,6 +331,11 @@ form VPMASKMOVQ_M256_YMM_YMM for VPMASKMOVQ {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read reg vector : bits<256>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPMASKMOVQ_YMM_YMM_M256 for VPMASKMOVQ {
     decoder "VEX_Vpmaskmovq_ymm_ymm_m256";
@@ -256,4 +346,9 @@ form VPMASKMOVQ_YMM_YMM_M256 for VPMASKMOVQ {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read mem any : bits<256>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

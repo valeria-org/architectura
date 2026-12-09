@@ -87,6 +87,18 @@ fn execute(
     registers: &[(RegisterDesc, BitVector)],
 ) -> (ConcreteEnvironment, ReferenceExecution) {
     let mut environment = ConcreteEnvironment::new();
+    for (cid, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, 1 << 18),
+        (regmap::XCR0, 0xe7),
+    ] {
+        environment
+            .set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     for (register, value) in registers {
         environment
             .set_register(*register, value.clone())

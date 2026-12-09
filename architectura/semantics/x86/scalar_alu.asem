@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.scalar_alu;
+import "registers.asem";
 
 // Scalar GPR ALU semantics migrated from the shared Pattern::BinaryRmw,
 // Pattern::Test, Pattern::IncDec, and Pattern::Unary routes.  This unit is the
@@ -79,7 +80,20 @@ template sbb() {
     finish fallthrough;
 }
 
-// AND/OR/XOR: CF and OF are cleared, AF is architecturally undefined.
+// The SDM and AMD APM leave AF undefined for AND/OR/XOR/TEST. The sampled
+// Intel and AMD processors in libLISA and BinPrey clear it. SingleStepTests
+// captures on the Intel 386EX also show AF cleared, including LOCK forms.
+choice LOGIC_CLEARS_AUXILIARY_CARRY = implementation_defined scope machine_profile key 8733 : bits<1>;
+
+fragment clear_logical_auxiliary() {
+    let clears = choose LOGIC_CLEARS_AUXILIARY_CARRY;
+    when clears {
+        let clear = const 0 : bits<1>;
+        write reg AF <- clear : bits<1>;
+    }
+}
+
+// AND/OR/XOR: CF and OF are cleared.
 template logic<Op: binop>() {
     let lhs = read operand 0 : bits<dst_width>;
     let rhs = read operand 1 : bits<dst_width>;
@@ -95,6 +109,7 @@ template logic<Op: binop>() {
         parity    <- pf;
         aux_carry <- undefined;
     }
+    expand clear_logical_auxiliary();
     finish fallthrough;
 }
 
@@ -113,6 +128,7 @@ template test() {
         parity    <- pf;
         aux_carry <- undefined;
     }
+    expand clear_logical_auxiliary();
     finish fallthrough;
 }
 

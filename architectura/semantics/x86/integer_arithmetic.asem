@@ -1,6 +1,8 @@
 language asem 1.0;
 module x86.integer_arithmetic;
 import "registers.asem";
+import "choices.asem";
+import "apx_activation.asem";
 
 // MUL/IMUL and DIV/IDIV use the architectural accumulator pair RAX/RDX.  The
 // byte forms still address the architectural AX image, so their reads and
@@ -13,18 +15,49 @@ import "registers.asem";
 // SF and PF from the low half of the product and clear AF. The Core i5-9600KF
 // samples derive SF and PF from that half and clear both AF and ZF. Both
 // platforms preserved the incoming status flags after successful DIV/IDIV.
-// The generic programs give each architecturally undefined flag its own
+// The generic policy gives each architecturally undefined flag its own
 // produced-value choice.
 
-template mul() {
+// libLISA's long-mode MUL/IMUL records give three models for SF/ZF/AF/PF:
+// 1 preserves them (Ryzen 3900X/7700X). 2 derives SF/PF from the low half
+// and clears AF/ZF (Core i9-13900 P-core, Xeon Silver 4110). 3 also derives
+// ZF from that half (Core i9-13900 E-core, QEMU TCG, Bochs). 0 is generic.
+// Register and memory records cover 8/32/64-bit one-operand forms and
+// 32/64-bit two-operand forms. The 32/64-bit immediate IMUL records cover
+// both source kinds and both immediate encodings.
+// Key 8713 still selects the long-mode IMUL r32,r32 policy.
+// BinPrey's hardware records extend the preserve model to 16-bit unary and
+// binary register forms and 16/32-bit immediate IMUL on four Zen generations.
+// Intel's 16-bit immediate captures derive SF/PF from the result and clear
+// AF. Under profile 2 a zero result leaves ZF unspecified for those forms.
+// BinPrey's Core Ultra 7 358H records include register and memory sources.
+// QEMU and Bochs also compute model 3 for the 16-bit forms.
+// 4 models ZF in the 8/16/32-bit Intel 386EX SingleStepTests captures.
+// The signed forms test the accumulator, old destination, or r/m source
+// for unary, binary, or immediate IMUL, respectively. MUL tests the low
+// half of the last partial product, or the accumulator for a zero source.
+// SF/AF/PF remain unspecified. The 64-bit forms fall back to 0.
+choice MUL_IMUL_STATUS_FLAGS = implementation_defined scope machine_profile key 8721 values(0, 1, 2, 3, 4) : bits<3>;
+
+fragment unary_integer_source(apx: const) -> (source) {
+    static if apx {
+        expand require_apx();
+        static if operand_is_memory(0) {
+            let active = const 1 : bits<1>;
+            expand check_apx_memory_operand(0, active);
+        }
+    }
     let source = read operand 0 : bits<dst_width>;
+}
+
+template mul(apx: width, write_flags: width) {
+    expand unary_integer_source(apx) -> (source);
     let accumulator = read reg RAX : bits<dst_width>;
     let product = binop mul_wide_u(accumulator, source) : bits<dst_width>;
+    let low = trunc(product) : bits<dst_width>;
     static if dst_width_eq(8) {
-        let low = trunc(product) : bits<dst_width>;
         write reg RAX <- product : bits<16>;
     } else {
-        let low = trunc(product) : bits<dst_width>;
         let shift = const dst_width : bits<dst_width_x2>;
         let shifted = binop lshr(product, shift) : bits<dst_width_x2>;
         let high = trunc(shifted) : bits<dst_width>;
@@ -32,26 +65,186 @@ template mul() {
         write reg RDX <- high : bits<dst_width>;
     }
 
-    // CF and OF report whether the high half of the wide product is non-zero.
-    // SF, ZF, AF, and PF are architecturally *undefined* after MUL (SDM Vol. 2B,
-    // MUL); each gets its own fresh `unspecified` choice, the same convention
-    // DIV/IDIV below and `undefined_flags.asem` use.
-    let shift = const dst_width : bits<dst_width_x2>;
-    let high = binop lshr(product, shift) : bits<dst_width_x2>;
-    let zero_wide = const 0 : bits<dst_width_x2>;
-    let high_nonzero = cmp ne(high, zero_wide);
-    flags {
-        carry     <- high_nonzero;
-        overflow  <- high_nonzero;
-        zero      <- undefined;
-        sign      <- undefined;
-        parity    <- undefined;
-        aux_carry <- undefined;
+    static if write_flags {
+        // CF and OF report whether the high half of the wide product is non-zero.
+        let shift = const dst_width : bits<dst_width_x2>;
+        let high = binop lshr(product, shift) : bits<dst_width_x2>;
+        let zero_wide = const 0 : bits<dst_width_x2>;
+        let high_nonzero = cmp ne(high, zero_wide);
+        flags {
+            carry     <- high_nonzero;
+            overflow  <- high_nonzero;
+            rest      <- preserve;
+        }
+        static if apx {
+            expand apx_multiply_result_flags(low);
+        } else {
+            static if dst_width_eq(64) {
+                let legacy_zf = const 0 : bits<1>;
+            } else {
+                // The early-out multiply loop shifts through the highest set source
+                // bit. ZF observes its last addition before that step's right shift.
+                let zero = const 0 : bits<dst_width>;
+                let source_zero = cmp eq(source, zero);
+                let top_index = const sub(dst_width, 1) : bits<dst_width>;
+                let leading_zeroes = unop clz(source) : bits<dst_width>;
+                let highest_bit_index = binop sub(top_index, leading_zeroes) : bits<dst_width>;
+                let partial_shift = select(source_zero, zero, highest_bit_index);
+                let shift_wide = zext(partial_shift) : bits<dst_width_x2>;
+                let partial = binop lshr(product, shift_wide) : bits<dst_width_x2>;
+                let partial_low = trunc(partial) : bits<dst_width>;
+                let zf_input = select(source_zero, accumulator, partial_low);
+                let legacy_zf = cmp eq(zf_input, zero);
+            }
+            expand multiply_result_flags(low, legacy_zf);
+        }
     }
     finish fallthrough;
 }
 
-program MUL route "MUL" = mul();
+program MUL route "MUL" = mul(0, 1);
+
+fragment multiply_profile_flags(result: value, policy: bits<3>, legacy_zf: value) {
+    let unspecified_code = const 0 : bits<3>;
+    let preserve_code = const 1 : bits<3>;
+    let result_zero_code = const 3 : bits<3>;
+    let intel_386_code = const 4 : bits<3>;
+    let unspecified = cmp eq(policy, unspecified_code);
+    let writes_flags = cmp ne(policy, preserve_code);
+    let derive_zero = cmp eq(policy, result_zero_code);
+    let intel_386 = cmp eq(policy, intel_386_code);
+    let unspecified_other = binop or(unspecified, intel_386) : bits<1>;
+
+    let zero_result = const 0 : bits<dst_width>;
+    let product_sign = cmp slt(result, zero_result);
+    let low_byte = trunc(result) : bits<8>;
+    let bit_count = unop popcnt(low_byte) : bits<8>;
+    let odd_parity = trunc(bit_count) : bits<1>;
+    let product_parity = unop not(odd_parity) : bits<1>;
+    let product_zero = cmp eq(result, zero_result);
+    let zero = const 0 : bits<1>;
+    let default_zero = select(derive_zero, product_zero, zero);
+    static if dst_width_eq(16) {
+        static if operand_count >= 3 {
+            let intel_code = const 2 : bits<3>;
+            let intel_profile = cmp eq(policy, intel_code);
+            let varies_on_zero = binop and(intel_profile, product_zero) : bits<1>;
+        } else {
+            let varies_on_zero = const 0 : bits<1>;
+        }
+    } else {
+        let varies_on_zero = const 0 : bits<1>;
+    }
+    static if dst_width_eq(64) {
+        let profile_zero = snapshot(default_zero) : bits<1>;
+        let unspecified_zero = snapshot(unspecified_other) : bits<1>;
+    } else {
+        let profile_zero = select(intel_386, legacy_zf, default_zero);
+        let unspecified_zero = binop or(unspecified, varies_on_zero) : bits<1>;
+    }
+
+    let unspecified_sf = choose unspecified : bits<1>;
+    let unspecified_pf = choose unspecified : bits<1>;
+    let unspecified_zf = choose unspecified : bits<1>;
+    let unspecified_af = choose unspecified : bits<1>;
+    let sf = select(unspecified_other, unspecified_sf, product_sign);
+    let pf = select(unspecified_other, unspecified_pf, product_parity);
+    let zf = select(unspecified_zero, unspecified_zf, profile_zero);
+    let af = select(unspecified_other, unspecified_af, zero);
+    // Conditional register writes leave the flag cells alone on the preserve
+    // policy and do not require even the generic policy to read their values.
+    when writes_flags {
+        write reg ZF <- zf : bits<1>;
+        write reg SF <- sf : bits<1>;
+        write reg PF <- pf : bits<1>;
+        write reg AF <- af : bits<1>;
+    }
+}
+
+fragment multiply_result_flags(result: value, legacy_zf: value) {
+    let policy = choose MUL_IMUL_STATUS_FLAGS;
+    expand multiply_profile_flags(result, policy, legacy_zf);
+}
+
+// QEMU and Bochs use profile 3 for APX as well as legacy. The other
+// hardware profiles describe legacy encodings, so APX falls back to
+// independent unspecified values for them.
+fragment apx_multiply_result_flags(result: value) {
+    let selected = choose MUL_IMUL_STATUS_FLAGS;
+    let emulator = const 3 : bits<3>;
+    let use_emulator = cmp eq(selected, emulator);
+    let policy = select(use_emulator, emulator, (const 0 : bits<3>));
+    expand multiply_profile_flags(result, policy, (const 0 : bits<1>));
+}
+
+fragment imul_two_operand_flags(result: value, legacy_zf: value) {
+    static if dst_width_eq(32) {
+        static if long_mode {
+            static if operand_is_register(1) {
+                let register_policy = choose IMUL32_RR_FLAGS;
+                let policy = zext(register_policy) : bits<3>;
+            } else {
+                let policy = choose MUL_IMUL_STATUS_FLAGS;
+            }
+        } else {
+            let policy = choose MUL_IMUL_STATUS_FLAGS;
+        }
+        expand multiply_profile_flags(result, policy, legacy_zf);
+    } else {
+        expand multiply_result_flags(result, legacy_zf);
+    }
+}
+
+fragment imul_immediate_flags(result: value, legacy_zf: value) {
+    static if dst_width_eq(16) {
+        static if operand_is_register(1) {
+            expand multiply_result_flags(result, legacy_zf);
+        } else {
+            // The AMD preservation profile is measured on register sources
+            // at this width and on memory sources at 32 and 64 bits.
+            let policy = choose MUL_IMUL_STATUS_FLAGS;
+            let preserve_code = const 1 : bits<3>;
+            let unspecified_code = const 0 : bits<3>;
+            let unsupported_preserve = cmp eq(policy, preserve_code);
+            let effective_policy = select(unsupported_preserve, unspecified_code, policy);
+            expand multiply_profile_flags(result, effective_policy, legacy_zf);
+        }
+    } else {
+        expand multiply_result_flags(result, legacy_zf);
+    }
+}
+
+fragment imul_one(apx: const, write_flags: const) {
+    expand unary_integer_source(apx) -> (source);
+    let accumulator = read reg RAX : bits<dst_width>;
+    let product = binop mul_wide_s(accumulator, source) : bits<dst_width>;
+    let result = trunc(product) : bits<dst_width>;
+    static if dst_width_eq(8) {
+        write reg RAX <- product : bits<16>;
+    } else {
+        let shift = const dst_width : bits<dst_width_x2>;
+        let shifted = binop lshr(product, shift) : bits<dst_width_x2>;
+        let high = trunc(shifted) : bits<dst_width>;
+        write reg RAX <- result : bits<dst_width>;
+        write reg RDX <- high : bits<dst_width>;
+    }
+    static if write_flags {
+        let sign_extended = sext(result) : bits<dst_width_x2>;
+        let mul_overflow = cmp ne(sign_extended, product);
+        flags {
+            carry    <- mul_overflow;
+            overflow <- mul_overflow;
+            rest     <- preserve;
+        }
+        static if apx {
+            expand apx_multiply_result_flags(result);
+        } else {
+            let zero = const 0 : bits<dst_width>;
+            let legacy_zf = cmp eq(accumulator, zero);
+            expand multiply_result_flags(result, legacy_zf);
+        }
+    }
+}
 
 template imul() {
     static if operand_count >= 2 {
@@ -62,6 +255,8 @@ template imul() {
             let lhs = read operand 0 : bits<dst_width>;
             let rhs = read operand 1 : bits<dst_width>;
         }
+        let zero = const 0 : bits<dst_width>;
+        let legacy_zf = cmp eq(lhs, zero);
         let product = binop mul_wide_s(lhs, rhs) : bits<dst_width>;
         let result = trunc(product) : bits<dst_width>;
         write operand 0 <- result;
@@ -77,41 +272,13 @@ template imul() {
             overflow <- mul_overflow;
             rest     <- preserve;
         }
-    } else {
-        let source = read operand 0 : bits<dst_width>;
-        let accumulator = read reg RAX : bits<dst_width>;
-        let product = binop mul_wide_s(accumulator, source) : bits<dst_width>;
-        static if dst_width_eq(8) {
-            let low = trunc(product) : bits<dst_width>;
-            write reg RAX <- product : bits<16>;
+        static if operand_count >= 3 {
+            expand imul_immediate_flags(result, legacy_zf);
         } else {
-            let low = trunc(product) : bits<dst_width>;
-            let shift = const dst_width : bits<dst_width_x2>;
-            let shifted = binop lshr(product, shift) : bits<dst_width_x2>;
-            let high = trunc(shifted) : bits<dst_width>;
-            write reg RAX <- low : bits<dst_width>;
-            write reg RDX <- high : bits<dst_width>;
+            expand imul_two_operand_flags(result, legacy_zf);
         }
-        let result = trunc(product) : bits<dst_width>;
-        let sign_extended = sext(result) : bits<dst_width_x2>;
-        let mul_overflow = cmp ne(sign_extended, product);
-        flags {
-            carry    <- mul_overflow;
-            overflow <- mul_overflow;
-            rest     <- preserve;
-        }
-    }
-    // SF, ZF, AF, and PF are architecturally *undefined* after IMUL (SDM
-    // Vol. 2A, IMUL) in every operand form, so they do not depend on which form
-    // was taken above and each is a fresh `unspecified` choice. CF/OF were
-    // already committed per form, so this block preserves them (a bare
-    // unguarded `preserve` emits no effect).
-    flags {
-        zero      <- undefined;
-        sign      <- undefined;
-        parity    <- undefined;
-        aux_carry <- undefined;
-        rest      <- preserve;
+    } else {
+        expand imul_one(0, 1);
     }
     finish fallthrough;
 }
@@ -122,14 +289,61 @@ program IMUL route "IMUL" = imul();
 // destination width.  The pure division nodes use a sanitized divisor so the
 // backend never evaluates a partial operation on the faulting path.
 
-// Every status flag is architecturally unspecified after DIV. One `flags`
-// block states the whole clobber (see `undefined_flags.asem`); `status` names
-// all six flags, so a flag left out of coverage is a compile error rather than
-// a silent preserve, and each flag still gets its own independent fresh
-// `unspecified` choice at `produced_value` scope, matching the handwritten
-// stream's six separate `choose unspecified` micro-ops.
-template div() {
-    let divisor_source = read operand 0 : bits<dst_width>;
+// Both vendor manuals leave all six status flags undefined after successful
+// DIV/IDIV. The libLISA Ryzen 3900X/7700X records preserve CF and OF, set AF,
+// and clear PF, ZF, and SF (r/m8, r/m32, r/m64, e.g. F6F0, F6F8, F730,
+// 48F738). The i9-13900 P/E and Xeon Silver 4110 records preserve all six.
+// For measured widths this choice takes precedence over DIV_PRESERVES_STATUS.
+choice DIV_ZEN_STATUS = implementation_defined scope machine_profile key 8724 : bits<1>;
+
+// Intel386 EX Specification Update, Specification Change 7, documents
+// suppressed #DE on a subset of overflowing IDIV calculations. In the
+// SingleStepTests byte forms, opposite-sign operands completed with AL=80H
+// when |AX| - 128*|divisor| was in [4000H, 4000H + |divisor|). AH received
+// the low byte of AX + 128*divisor. The choice applies to byte IDIV only.
+choice IDIV8_386EX_OVERFLOW = implementation_defined scope machine_profile key 8732 : bits<1>;
+
+fragment divide_status_flags(apx: const) {
+    static if apx {
+        // Zen measurements apply to legacy DIV/IDIV. QEMU's selectable
+        // preservation behavior applies to APX DIV/IDIV as well.
+        let zen_flags = const 0 : bits<1>;
+    } else {
+        static if dst_width_eq(16) {
+            let zen_flags = const 0 : bits<1>;
+        } else {
+            let zen_flags = choose DIV_ZEN_STATUS;
+        }
+    }
+    let keeps_flags = choose DIV_PRESERVES_STATUS;
+    let has_profile = binop or(keeps_flags, zen_flags) : bits<1>;
+    let writes_unspecified = unop not(has_profile) : bits<1>;
+    let cf = choose unspecified : bits<1>;
+    let of = choose unspecified : bits<1>;
+    let sf = choose unspecified : bits<1>;
+    let zf = choose unspecified : bits<1>;
+    let af = choose unspecified : bits<1>;
+    let pf = choose unspecified : bits<1>;
+    when writes_unspecified {
+        write reg CF <- cf : bits<1>;
+        write reg OF <- of : bits<1>;
+        write reg SF <- sf : bits<1>;
+        write reg ZF <- zf : bits<1>;
+        write reg AF <- af : bits<1>;
+        write reg PF <- pf : bits<1>;
+    }
+    when zen_flags {
+        let zero = const 0 : bits<1>;
+        let one = const 1 : bits<1>;
+        write reg SF <- zero : bits<1>;
+        write reg ZF <- zero : bits<1>;
+        write reg AF <- one : bits<1>;
+        write reg PF <- zero : bits<1>;
+    }
+}
+
+template div(apx: width, write_flags: width) {
+    expand unary_integer_source(apx) -> (divisor_source);
     static if dst_width_eq(8) {
         let dividend = read reg RAX : bits<16>;
         let divisor_wide = zext(divisor_source) : bits<16>;
@@ -144,7 +358,6 @@ template div() {
         let quotient_overflow = cmp ne(quotient, quotient_wide);
         let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
         fault DE when error;
-        flags { status <- undefined; }
         let remainder_low = trunc(remainder) : bits<8>;
         let remainder_wide = zext(remainder_low) : bits<16>;
         let shift = const 8 : bits<16>;
@@ -171,19 +384,21 @@ template div() {
         let quotient_overflow = cmp ne(quotient, quotient_wide);
         let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
         fault DE when error;
-        flags { status <- undefined; }
         let remainder_low = trunc(remainder) : bits<dst_width>;
         write reg RAX <- quotient_low : bits<dst_width>;
         write reg RDX <- remainder_low : bits<dst_width>;
     }
+    static if write_flags {
+        expand divide_status_flags(apx);
+    }
     finish fallthrough;
 }
 
-program DIV route "DIV" = div();
+program DIV route "DIV" = div(0, 1);
 
 // Same architecturally-unspecified clobber as DIV; see the note above `div()`.
-template idiv() {
-    let divisor_source = read operand 0 : bits<dst_width>;
+template idiv(apx: width, write_flags: width) {
+    expand unary_integer_source(apx) -> (divisor_source);
     static if dst_width_eq(8) {
         let dividend = read reg RAX : bits<16>;
         let divisor = sext(divisor_source) : bits<16>;
@@ -202,14 +417,40 @@ template idiv() {
         let quotient_low = trunc(quotient_arch) : bits<8>;
         let quotient_wide = sext(quotient_low) : bits<16>;
         let quotient_overflow = cmp ne(quotient_arch, quotient_wide);
-        let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
+
+        static if apx {
+            let erratum_enabled = const 0 : bits<1>;
+        } else {
+            let erratum_enabled = choose IDIV8_386EX_OVERFLOW;
+        }
+        let dividend_negative = cmp slt(dividend, zero);
+        let divisor_negative = cmp slt(divisor, zero);
+        let opposite_signs = binop xor(dividend_negative, divisor_negative) : bits<1>;
+        let negated_divisor = unop neg(divisor) : bits<16>;
+        let divisor_magnitude = select(divisor_negative, negated_divisor, divisor);
+        let seven = const 7 : bits<16>;
+        let scaled_divisor = binop shl(divisor, seven) : bits<16>;
+        let residual = binop add(dividend, scaled_divisor) : bits<16>;
+        let negated_residual = unop neg(residual) : bits<16>;
+        let residual_from_dividend_sign = select(dividend_negative, negated_residual, residual);
+        let window_base = const 0x4000 : bits<16>;
+        let window_offset = binop sub(residual_from_dividend_sign, window_base) : bits<16>;
+        let in_window = cmp ult(window_offset, divisor_magnitude);
+        let triggers_erratum = binop and(opposite_signs, in_window) : bits<1>;
+        let bypasses_overflow = binop and(erratum_enabled, triggers_erratum) : bits<1>;
+        let checks_overflow = unop not(bypasses_overflow) : bits<1>;
+        let overflow_fault = binop and(quotient_overflow, checks_overflow) : bits<1>;
+        let error = binop or(divisor_zero, overflow_fault) : bits<1>;
         fault DE when error;
-        flags { status <- undefined; }
-        let remainder_low = trunc(remainder_arch) : bits<8>;
+
+        let erratum_quotient = const 0x80 : bits<8>;
+        let final_quotient = select(bypasses_overflow, erratum_quotient, quotient_low);
+        let final_remainder = select(bypasses_overflow, residual, remainder_arch);
+        let remainder_low = trunc(final_remainder) : bits<8>;
         let remainder_wide = zext(remainder_low) : bits<16>;
         let shift = const 8 : bits<16>;
         let remainder_shifted = binop shl(remainder_wide, shift) : bits<16>;
-        let quotient_zero_extended = zext(quotient_low) : bits<16>;
+        let quotient_zero_extended = zext(final_quotient) : bits<16>;
         let result = binop or(remainder_shifted, quotient_zero_extended) : bits<16>;
         write reg RAX <- result : bits<16>;
     } else {
@@ -238,15 +479,17 @@ template idiv() {
         let quotient_overflow = cmp ne(quotient_arch, quotient_wide);
         let error = binop or(divisor_zero, quotient_overflow) : bits<1>;
         fault DE when error;
-        flags { status <- undefined; }
         let remainder_low = trunc(remainder_arch) : bits<dst_width>;
         write reg RAX <- quotient_low : bits<dst_width>;
         write reg RDX <- remainder_low : bits<dst_width>;
     }
+    static if write_flags {
+        expand divide_status_flags(apx);
+    }
     finish fallthrough;
 }
 
-program IDIV route "IDIV" = idiv();
+program IDIV route "IDIV" = idiv(0, 1);
 
 form MUL_RM8 for MUL {
     decoder "Mul_rm8";

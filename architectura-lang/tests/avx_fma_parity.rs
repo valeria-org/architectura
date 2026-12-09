@@ -115,7 +115,7 @@ fn every_fma_route_fuses_negation_and_folds_mxcsr_status() {
     )
     .unwrap_or_else(|d| panic!("avx_fma.asem must compile:\n{}", d.render()));
 
-    assert_eq!(unit.programs.len(), 80, "60 FMA3 + 20 FMA4 routes");
+    assert_eq!(unit.programs.len(), 140, "120 FMA3 + 20 FMA4 routes");
     for program in &unit.programs {
         let route = &program.route;
         let mut census = Census::default();

@@ -15,10 +15,9 @@ mod harness;
 #[path = "baselines/atomic_bitops_baseline.rs"]
 mod atomic_bitops_baseline;
 
-use architectura_core::Flag;
+use architectura_core::{Flag, SemProgram};
 use harness::{
-    assert_flag_writes_preserved, assert_memory_semantics_preserved, current_atomic,
-    execute_memory, MemoryShape,
+    current_atomic, execute_memory, flag_write_shape, input_vectors, MemoryShape, Shape,
 };
 
 const MEMORY_SHAPE: MemoryShape = MemoryShape {
@@ -43,34 +42,56 @@ const MEMORY_SHAPE: MemoryShape = MemoryShape {
 // memory, and an indivisible RMW and a sequential one reach the same state. It
 // models nothing about ordering, and `fence` remains a boundary.
 
+fn assert_default_bit_test_semantics(name: &'static str, baseline: &'static SemProgram) {
+    let current = current_atomic(name);
+    let observed = [Flag::Carry, Flag::Zero];
+    let shape = Shape {
+        operands: MEMORY_SHAPE.operands,
+        width: MEMORY_SHAPE.width,
+        destination: 0,
+    };
+    for operands in input_vectors(shape, 64) {
+        for memory in [0, 1, u64::MAX, 0x5555_5555_5555_5555] {
+            for flags in [0, 0b11_1111] {
+                let before = execute_memory(
+                    name,
+                    baseline,
+                    MEMORY_SHAPE,
+                    &operands,
+                    memory,
+                    flags,
+                    &observed,
+                );
+                let after = execute_memory(
+                    name,
+                    current,
+                    MEMORY_SHAPE,
+                    &operands,
+                    memory,
+                    flags,
+                    &observed,
+                );
+                assert_eq!(before.completion, after.completion, "{name}: completion");
+                assert_eq!(before.destination, after.destination, "{name}: destination");
+                assert_eq!(before.flags, after.flags, "{name}: CF and ZF");
+            }
+        }
+    }
+}
+
 #[test]
 fn atomic_bts_memory_form_flag_semantics_survive_the_rewrite() {
-    assert_memory_semantics_preserved(
-        "BTS",
-        &atomic_bitops_baseline::ATOMIC_BTS,
-        current_atomic("BTS"),
-        MEMORY_SHAPE,
-    );
+    assert_default_bit_test_semantics("BTS", &atomic_bitops_baseline::ATOMIC_BTS);
 }
 
 #[test]
 fn atomic_btr_memory_form_flag_semantics_survive_the_rewrite() {
-    assert_memory_semantics_preserved(
-        "BTR",
-        &atomic_bitops_baseline::ATOMIC_BTR,
-        current_atomic("BTR"),
-        MEMORY_SHAPE,
-    );
+    assert_default_bit_test_semantics("BTR", &atomic_bitops_baseline::ATOMIC_BTR);
 }
 
 #[test]
 fn atomic_btc_memory_form_flag_semantics_survive_the_rewrite() {
-    assert_memory_semantics_preserved(
-        "BTC",
-        &atomic_bitops_baseline::ATOMIC_BTC,
-        current_atomic("BTC"),
-        MEMORY_SHAPE,
-    );
+    assert_default_bit_test_semantics("BTC", &atomic_bitops_baseline::ATOMIC_BTC);
 }
 
 /// The atomic path must actually run, and must be discriminating.
@@ -150,37 +171,36 @@ fn the_baseline_is_a_distinct_program_from_the_current_one() {
     );
 }
 
-// The memory shape reaches only the memory-operand branch of each program's
-// top-level `static if`; every program here has four branches (register index at
-// 16/32/64 bits, plus the immediate-index form). Concrete execution therefore
-// covers a quarter of what was rewritten. `assert_flag_writes_preserved` walks
-// *into* `StaticIf` bodies, so it pins the flag-write multiset and choice count
-// across all branches at once — which is what catches the one failure mode that
-// neither values nor declared effects can see: a flag that quietly stops being
-// written and so just keeps its prior value.
-#[test]
-fn atomic_bts_writes_the_same_flags_in_every_branch() {
-    assert_flag_writes_preserved(
-        "BTS",
-        &atomic_bitops_baseline::ATOMIC_BTS,
-        current_atomic("BTS"),
+// Every program has four branches, with a register index at 16/32/64 bits
+// or an immediate index. Each branch adds a profile choice and a guarded
+// undefined ZF write to the baseline flag shape.
+fn assert_profile_flag_writes(name: &'static str, baseline: &'static SemProgram) {
+    let (mut expected_writes, before_choices) = flag_write_shape(baseline);
+    let branches = expected_writes["carry"];
+    expected_writes.insert("zero", branches);
+    let (writes, choices) = flag_write_shape(current_atomic(name));
+    assert_eq!(
+        writes, expected_writes,
+        "{name}: flags written by each branch"
+    );
+    assert_eq!(
+        choices,
+        before_choices + 2 * branches,
+        "{name}: profile and undefined ZF choices"
     );
 }
 
 #[test]
-fn atomic_btr_writes_the_same_flags_in_every_branch() {
-    assert_flag_writes_preserved(
-        "BTR",
-        &atomic_bitops_baseline::ATOMIC_BTR,
-        current_atomic("BTR"),
-    );
+fn atomic_bts_profiles_flags_in_every_branch() {
+    assert_profile_flag_writes("BTS", &atomic_bitops_baseline::ATOMIC_BTS);
 }
 
 #[test]
-fn atomic_btc_writes_the_same_flags_in_every_branch() {
-    assert_flag_writes_preserved(
-        "BTC",
-        &atomic_bitops_baseline::ATOMIC_BTC,
-        current_atomic("BTC"),
-    );
+fn atomic_btr_profiles_flags_in_every_branch() {
+    assert_profile_flag_writes("BTR", &atomic_bitops_baseline::ATOMIC_BTR);
+}
+
+#[test]
+fn atomic_btc_profiles_flags_in_every_branch() {
+    assert_profile_flag_writes("BTC", &atomic_bitops_baseline::ATOMIC_BTC);
 }

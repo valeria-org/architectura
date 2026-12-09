@@ -1,0 +1,589 @@
+language asem 1.0;
+module x86.mpx;
+import "registers.asem";
+import "segmentation_arch.asem";
+@allow(fault_after_commit)
+
+// Intel SDM Vol. 1 Appendix E and Vol. 2A, BNDCL, BNDCU/BNDCN, BNDMK,
+// BNDMOV. The machine supplies the effective MPX enable (CPUID, XCR0, and
+// BNDCFGU/BNDCFGS at the current CPL). Disabled instructions have no writes,
+// memory transfers, or faults for admitted encodings.
+fault MPX_RANGE = "#BR" trigger bound_range class fault;
+fault MPX_NONCANONICAL = "#GP" trigger undefined class fault;
+
+fragment bounds_pair(lower: bits<64>, upper: bits<64>) -> (pair) {
+    let pair = const 0 : bits<128>;
+    let pair = vec_insert(pair, lower, 0);
+    let pair = vec_insert(pair, upper, 1);
+}
+
+template bndcheck(lower: width, complement: width) {
+    let enabled = read reg MPX_ENABLED : bits<1>;
+    let bounds = read operand 0 : bits<128>;
+    static if lower {
+        let bound = vec_extract(bounds, 0) : bits<64>;
+    } else {
+        let bound = vec_extract(bounds, 1) : bits<64>;
+    }
+    static if operand_is_memory(1) {
+        // The memory spelling supplies an offset. It does not dereference
+        // the address or incorporate any segment base.
+        let offset = effective_offset operand 1;
+        let candidate = vec_resize unsigned(offset) from(addr_width) lanes(64, 1);
+    } else {
+        let source = read operand 1 : bits<operand_width(1)>;
+        let candidate = vec_resize unsigned(source) from(operand_width(1)) lanes(64, 1);
+    }
+    static if long_mode {
+        static if complement {
+            let limit = unop not(bound) : bits<64>;
+        } else {
+            let limit = snapshot(bound) : bits<64>;
+        }
+    } else {
+        let raw32 = trunc(bound) : bits<32>;
+        static if complement {
+            let raw32 = unop not(raw32) : bits<32>;
+        }
+        let limit = zext(raw32) : bits<64>;
+    }
+    static if lower {
+        let outside = cmp ult(candidate, limit);
+    } else {
+        let outside = cmp ugt(candidate, limit);
+    }
+    let violation = binop and(enabled, outside) : bits<1>;
+    let bounds_fault = const 1 : bits<64>;
+    when violation {
+        write reg BNDSTATUS <- bounds_fault : bits<64>;
+    }
+    // The status is architectural fault state, not a result rolled back at #BR.
+    commit;
+    trap MPX_RANGE payload vector implicit(5) : bits<8> when violation;
+}
+
+template bndmk() {
+    static if operand_is_memory(1) {
+        let enabled = read reg MPX_ENABLED : bits<1>;
+        let base = memory_base operand 1;
+        let offset = effective_offset operand 1;
+        static if long_mode {
+            let limit = snapshot(offset) : bits<64>;
+            expand non_canonical(limit) -> (noncanonical);
+            let invalid = binop and(enabled, noncanonical) : bits<1>;
+            let error_code = const 0 : bits<32>;
+            fault MPX_NONCANONICAL when invalid code error_code;
+            let lower = snapshot(base) : bits<64>;
+            let upper = unop not(limit) : bits<64>;
+        } else {
+            let lower = zext(base) : bits<64>;
+            let limit = vec_resize unsigned(offset) from(addr_width) lanes(32, 1);
+            let inverted = unop not(limit) : bits<32>;
+            let upper = zext(inverted) : bits<64>;
+        }
+        expand bounds_pair(lower, upper) -> (bounds);
+        let in_use = const 1 : bits<1>;
+        when enabled {
+            write decoded operand 0 <- bounds : bits<128> parent bits<128> preserve;
+            write reg BND_IN_USE <- in_use : bits<1>;
+        }
+    }
+    finish fallthrough;
+}
+
+fragment bndmov_addresses(mem: const, field_bits: const, stride: const)
+    -> (lower_address, upper_address) {
+    let address = effective_address operand mem;
+    let lower_address = zext(address) : bits<field_bits>;
+    let displacement = const stride : bits<field_bits>;
+    let upper_address = binop add(lower_address, displacement) : bits<field_bits>;
+}
+
+// A Core i5-9600KF and QEMU 11.1 both retain the lower bound on a fault
+// reading the upper field. The Core i5 also reports BNDREGS in use
+// after the first read succeeds.
+fragment bndmov_load(field_bits: const, stride: const, enabled: bits<1>) {
+    expand bndmov_addresses(1, field_bits, stride) -> (lower_address, upper_address);
+    let lower_raw = load_cond(lower_address, enabled) : bits<field_bits>;
+    let lower = vec_resize unsigned(lower_raw) from(field_bits) lanes(64, 1);
+    let previous = read operand 0 : bits<128>;
+    let partial = vec_insert(previous, lower, 0);
+    let in_use = const 1 : bits<1>;
+    when enabled {
+        write decoded operand 0 <- partial : bits<128> parent bits<128> preserve;
+        write reg BND_IN_USE <- in_use : bits<1>;
+    }
+    commit;
+    let upper_raw = load_cond(upper_address, enabled) : bits<field_bits>;
+    let upper = vec_resize unsigned(upper_raw) from(field_bits) lanes(64, 1);
+    expand bounds_pair(lower, upper) -> (bounds);
+    when enabled {
+        write decoded operand 0 <- bounds : bits<128> parent bits<128> preserve;
+    }
+}
+
+fragment bndmov_store(bounds: bits<128>, field_bits: const, stride: const, enabled: bits<1>) {
+    expand bndmov_addresses(0, field_bits, stride) -> (lower_address, upper_address);
+    let lower_raw = bounds[63:0];
+    let upper_raw = bounds[127:64];
+    let lower = vec_resize unsigned(lower_raw) from(64) lanes(field_bits, 1);
+    let upper = vec_resize unsigned(upper_raw) from(64) lanes(field_bits, 1);
+    store_cond(lower_address, lower, enabled);
+    commit;
+    store_cond(upper_address, upper, enabled);
+}
+
+// The BNDMOV exception table and the SDM's general LOCK rule differ.
+// A Core i5-9600KF and QEMU 11.1 both raised #UD for the locked store with
+// MPX enabled and disabled.
+template bndmov() {
+    transaction progressive;
+    let enabled = read reg MPX_ENABLED : bits<1>;
+    static if operand_is_memory(1) {
+        static if long_mode {
+            expand bndmov_load(64, 8, enabled);
+        } else {
+            expand bndmov_load(32, 4, enabled);
+        }
+    } else {
+        let bounds = read operand 1 : bits<128>;
+        static if operand_is_memory(0) {
+            static if long_mode {
+                expand bndmov_store(bounds, 64, 8, enabled);
+            } else {
+                expand bndmov_store(bounds, 32, 4, enabled);
+            }
+        } else {
+            when enabled {
+                write decoded operand 0 <- bounds : bits<128> parent bits<128> preserve;
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+// The directory lookup receives the unchecked linear MIB slot address. With
+// enable clear it returns zeroes and performs no access. Otherwise it selects
+// BNDCFGU at CPL 3 (BNDCFGS at CPL < 3) and returns the address and contents
+// of the BDE and the linear MIB address truncated to the lookup width.
+// This stage doesn't access the pointer itself, check the BDE valid bit, or
+// perform any bounds-table access. Intel SDM Vol. 1 Appendix E.4.3.
+// BDE32 = (BNDCFGx & ~0xfff) + ((LA >> 12) << 2).
+opaque intrinsic mpx_directory32 {
+    identity: "x86.mpx.directory32";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined, value defined, value defined);
+    registers: (register(CS) : bits<16> read,
+        register(BNDCFGU) : bits<64> read, register(BNDCFGS) : bits<64> read);
+    memory: events {
+        event read {
+            address: output(0);
+            data: ();
+            result: output(1);
+            address_space: data;
+            address_width: exact(32);
+            data_width: exact(32);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (registers, external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// BDE64 = (BNDCFGx & ~0xfff) + (((LA >> 20) & ((1 << (28+MAWA)) - 1)) << 3).
+// MAWA is the configured user adjustment at CPL 3 and zero otherwise.
+opaque intrinsic mpx_directory64 {
+    identity: "x86.mpx.directory64";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined, value defined, value defined);
+    registers: (register(CS) : bits<16> read, register(CR4) : bits<64> read,
+        register(BNDCFGU) : bits<64> read, register(BNDCFGS) : bits<64> read,
+        register(MPX_MAWAU) : bits<5> read);
+    memory: events {
+        event read {
+            address: output(0);
+            data: ();
+            result: output(1);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(1);
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (registers, external, memory, faults, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+fragment mpx_table_address(mib: const, field_bits: const) -> (entry, key, ready) {
+    let enabled = read reg MPX_ENABLED : bits<1>;
+    let index = memory_index operand mib;
+    let scale = const mem_scale(mib) : bits<addr_width>;
+    let scaled = binop mul(index, scale) : bits<addr_width>;
+    let ea = effective_address operand mib;
+    // Strip the scaled index from the ordinary SIB address. The address keeps
+    // the segment of the base. The index itself is the independent raw key.
+    let pointer_slot = binop sub(ea, scaled) : bits<addr_width>;
+    let key = vec_resize unsigned(index) from(addr_width) lanes(field_bits, 1);
+    static if long_mode {
+        opaque (directory, bde, pointer) = mpx_directory64(pointer_slot, enabled) : bits<64>;
+        let bte_index = zext(pointer[19:3]) : bits<64>;
+        let bte_shift = const 5 : bits<64>;
+        let table_mask = const -8 : bits<64>;
+        let status_address = snapshot(directory) : bits<64>;
+    } else {
+        opaque (directory, bde, pointer) = mpx_directory32(pointer_slot, enabled) : bits<32>;
+        let bte_index = zext(pointer[11:2]) : bits<32>;
+        let bte_shift = const 4 : bits<32>;
+        let table_mask = const -4 : bits<32>;
+        let status_address = zext(directory) : bits<64>;
+    }
+    let bde_value = snapshot(bde) : bits<field_bits>;
+    let valid = trunc(bde_value) : bits<1>;
+    let invalid = unop not(valid) : bits<1>;
+    let violation = binop and(enabled, invalid) : bits<1>;
+    let code = const 2 : bits<64>;
+    let status = binop or(status_address, code) : bits<64>;
+    when violation {
+        write reg BNDSTATUS <- status : bits<64>;
+    }
+    commit;
+    fault MPX_RANGE when violation;
+    let ready = binop and(enabled, valid) : bits<1>;
+    let table = binop and(bde_value, table_mask) : bits<field_bits>;
+    let offset = binop shl(bte_index, bte_shift) : bits<field_bits>;
+    let entry = binop add(table, offset) : bits<field_bits>;
+}
+
+fragment mpx_field_address(entry: value, field_bits: const, displacement: const,
+                           ready: bits<1>, write: const) -> (address) {
+    let step = const displacement : bits<field_bits>;
+    let offset = binop add(entry, step) : bits<field_bits>;
+    static if long_mode {
+        let address = vec_resize unsigned(offset) from(field_bits) lanes(64, 1);
+        expand non_canonical(address) -> (noncanonical);
+        let invalid = binop and(ready, noncanonical) : bits<1>;
+        let error_code = const 0 : bits<32>;
+        fault MPX_NONCANONICAL when invalid code error_code;
+    } else {
+        static if write {
+            let address = segment_address ds(offset) : bits<guest_addr_width> data bits<32> access write when ready;
+        } else {
+            let address = segment_address ds(offset) : bits<guest_addr_width> data bits<32> access read when ready;
+        }
+    }
+}
+
+fragment mpx_table_load(field_bits: const, step: const, pointer_offset: const) {
+    expand mpx_table_address(1, field_bits) -> (entry, key, ready);
+    // QEMU reads LB, UB, then the pointer field. Intel permits hardware to
+    // vary access order and partially update the destination on memory faults.
+    expand mpx_field_address(entry, field_bits, 0, ready, 0) -> (lower_address);
+    let lower_raw = load_cond linear(lower_address, ready) : bits<field_bits>;
+    expand mpx_field_address(entry, field_bits, step, ready, 0) -> (upper_address);
+    let upper_raw = load_cond linear(upper_address, ready) : bits<field_bits>;
+    expand mpx_field_address(entry, field_bits, pointer_offset, ready, 0) -> (key_address);
+    let stored_key = load_cond linear(key_address, ready) : bits<field_bits>;
+    let matches = cmp eq(key, stored_key);
+    let lower = vec_resize unsigned(lower_raw) from(field_bits) lanes(64, 1);
+    let upper = vec_resize unsigned(upper_raw) from(field_bits) lanes(64, 1);
+    expand bounds_pair(lower, upper) -> (bounds);
+    let initial = const 0 : bits<128>;
+    let result = select(matches, bounds, initial);
+    let in_use = const 1 : bits<1>;
+    when ready {
+        write decoded operand 0 <- result : bits<128> parent bits<128> preserve;
+        write reg BND_IN_USE <- in_use : bits<1>;
+    }
+}
+
+fragment mpx_table_store(field_bits: const, step: const, pointer_offset: const) {
+    expand mpx_table_address(0, field_bits) -> (entry, key, ready);
+    let bounds = read operand 1 : bits<128>;
+    let lower_raw = bounds[63:0];
+    let upper_raw = bounds[127:64];
+    let lower = vec_resize unsigned(lower_raw) from(64) lanes(field_bits, 1);
+    let upper = vec_resize unsigned(upper_raw) from(64) lanes(field_bits, 1);
+    // Use QEMU's field order and preserve stores completed before a fault.
+    expand mpx_field_address(entry, field_bits, 0, ready, 1) -> (lower_address);
+    store_cond linear(lower_address, lower, ready);
+    commit;
+    expand mpx_field_address(entry, field_bits, step, ready, 1) -> (upper_address);
+    store_cond linear(upper_address, upper, ready);
+    commit;
+    expand mpx_field_address(entry, field_bits, pointer_offset, ready, 1) -> (key_address);
+    store_cond linear(key_address, key, ready);
+}
+
+template bndldx() {
+    static if long_mode {
+        expand mpx_table_load(64, 8, 16);
+    } else {
+        expand mpx_table_load(32, 4, 8);
+    }
+    finish fallthrough;
+}
+
+template bndstx() {
+    transaction progressive;
+    static if long_mode {
+        expand mpx_table_store(64, 8, 16);
+    } else {
+        expand mpx_table_store(32, 4, 8);
+    }
+    finish fallthrough;
+}
+
+program BNDCL route "BNDCL" = bndcheck(1, 0);
+program BNDCU route "BNDCU" = bndcheck(0, 1);
+program BNDCN route "BNDCN" = bndcheck(0, 0);
+program BNDMK route "BNDMK" = bndmk();
+program BNDMOV route "BNDMOV" = bndmov();
+program BNDLDX route "BNDLDX" = bndldx();
+program BNDSTX route "BNDSTX" = bndstx();
+
+// The decoder proved the legacy NOP spelling and its length. In the MPX
+// encoding map, this form has an invalid register or memory address encoding.
+template mpx_invalid() {
+    let enabled = read reg MPX_ENABLED : bits<1>;
+    fault UD when enabled;
+    finish fallthrough;
+}
+
+program MPX_INVALID route "MPX_INVALID" = mpx_invalid();
+
+form BNDCL_BND_RM32 for BNDCL {
+    decoder "Bndcl_bnd_rm32";
+    family legacy;
+    modes(16, 32);
+    features(mpx);
+    lowering trap;
+    operand 0 read reg system : bits<128>;
+    operand 1 address rm gpr : bits<32>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+}
+
+form BNDCL_BND_RM64 for BNDCL {
+    decoder "Bndcl_bnd_rm64";
+    family legacy;
+    modes(64);
+    features(mpx);
+    lowering trap;
+    operand 0 read reg system : bits<128>;
+    operand 1 address rm gpr : bits<64>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+}
+
+form BNDCU_BND_RM32 for BNDCU {
+    decoder "Bndcu_bnd_rm32";
+    family legacy;
+    modes(16, 32);
+    features(mpx);
+    lowering trap;
+    operand 0 read reg system : bits<128>;
+    operand 1 address rm gpr : bits<32>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+}
+
+form BNDCU_BND_RM64 for BNDCU {
+    decoder "Bndcu_bnd_rm64";
+    family legacy;
+    modes(64);
+    features(mpx);
+    lowering trap;
+    operand 0 read reg system : bits<128>;
+    operand 1 address rm gpr : bits<64>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+}
+
+form BNDCN_BND_RM32 for BNDCN {
+    decoder "Bndcn_bnd_rm32";
+    family legacy;
+    modes(16, 32);
+    features(mpx);
+    lowering trap;
+    operand 0 read reg system : bits<128>;
+    operand 1 address rm gpr : bits<32>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+}
+
+form BNDCN_BND_RM64 for BNDCN {
+    decoder "Bndcn_bnd_rm64";
+    family legacy;
+    modes(64);
+    features(mpx);
+    lowering trap;
+    operand 0 read reg system : bits<128>;
+    operand 1 address rm gpr : bits<64>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+}
+
+form BNDMK_BND_M32 for BNDMK {
+    decoder "Bndmk_bnd_m32";
+    family legacy;
+    modes(16, 32);
+    features(mpx);
+    lowering address_compute;
+    operand 0 write reg system : bits<128>;
+    operand 1 address mem any : bits<32>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BND_IN_USE" state write : bits<1>;
+}
+
+form BNDMK_BND_M64 for BNDMK {
+    decoder "Bndmk_bnd_m64";
+    family legacy;
+    modes(64);
+    features(mpx);
+    lowering address_compute;
+    operand 0 write reg system : bits<128>;
+    operand 1 address mem any : bits<64>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "BND_IN_USE" state write : bits<1>;
+}
+
+form BNDMOV_BND_BNDM64 for BNDMOV {
+    decoder "Bndmov_bnd_bndm64";
+    family legacy;
+    modes(16, 32);
+    features(mpx);
+    prefix lock forbidden;
+    lowering native;
+    operand 0 read_write reg system : bits<128>;
+    operand 1 read rm system : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BND_IN_USE" state write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form BNDMOV_BNDM64_BND for BNDMOV {
+    decoder "Bndmov_bndm64_bnd";
+    family legacy;
+    modes(16, 32);
+    features(mpx);
+    prefix lock forbidden;
+    lowering native;
+    operand 0 write rm system : bits<128>;
+    operand 1 read reg system : bits<128>;
+    alternative operand 0 mem any : bits<64>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+
+form BNDMOV_BND_BNDM128 for BNDMOV {
+    decoder "Bndmov_bnd_bndm128";
+    family legacy;
+    modes(64);
+    features(mpx);
+    prefix lock forbidden;
+    lowering native;
+    operand 0 read_write reg system : bits<128>;
+    operand 1 read rm system : bits<128>;
+    alternative operand 1 mem any : bits<128>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BND_IN_USE" state write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+
+form BNDMOV_BNDM128_BND for BNDMOV {
+    decoder "Bndmov_bndm128_bnd";
+    family legacy;
+    modes(64);
+    features(mpx);
+    prefix lock forbidden;
+    lowering native;
+    operand 0 write rm system : bits<128>;
+    operand 1 read reg system : bits<128>;
+    alternative operand 0 mem any : bits<128>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    memory operand 0 write may_fault may_alias nonatomic;
+}
+
+form BNDLDX_BND_MIB for BNDLDX {
+    decoder "Bndldx_bnd_mib";
+    family legacy;
+    modes(16, 32, 64);
+    features(mpx);
+    prefix lock forbidden;
+    lowering system_state;
+    operand 0 write reg system : bits<128>;
+    operand 1 address mem any : bits<64>;
+    alternative operand 1 mem any : bits<32>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+    implicit "BND_IN_USE" state write : bits<1>;
+    implicit "BNDCFGU" reg read system : bits<64>;
+    implicit "BNDCFGS" reg read system : bits<64>;
+    implicit "BOUNDS_DIRECTORY" memory read;
+    implicit "BOUNDS_TABLE" memory read;
+    memory implicit "BOUNDS_DIRECTORY" read may_fault may_alias nonatomic;
+    memory implicit "BOUNDS_TABLE" read may_fault may_alias nonatomic;
+}
+
+form BNDSTX_MIB_BND for BNDSTX {
+    decoder "Bndstx_mib_bnd";
+    family legacy;
+    modes(16, 32, 64);
+    features(mpx);
+    prefix lock forbidden;
+    lowering system_state;
+    operand 0 address mem any : bits<64>;
+    alternative operand 0 mem any : bits<32>;
+    operand 1 read reg system : bits<128>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
+    implicit "BNDCFGU" reg read system : bits<64>;
+    implicit "BNDCFGS" reg read system : bits<64>;
+    implicit "BOUNDS_DIRECTORY" memory read;
+    implicit "BOUNDS_TABLE" memory write;
+    memory implicit "BOUNDS_DIRECTORY" read may_fault may_alias nonatomic;
+    memory implicit "BOUNDS_TABLE" write may_fault may_alias nonatomic;
+}

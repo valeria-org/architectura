@@ -79,11 +79,10 @@ pub fn owns(mnemonic: &str) -> bool {
 ///   (`segmented`) the `.seg` route, which selects the real-address or
 ///   protected-mode format at run time; else `.real` in real-address decode
 ///   mode and `.prot` elsewhere.
-/// - 64-bit mode admits only the 64-bit address size with 64-bit base/index
-///   registers (a `67` image's bytes past 4 GiB are not modelled per field);
-///   FXSAVE checks only the registers, as it always has. 32-bit and
-///   real-address mode admit every address size, and only the non-REX
-///   FXSAVE/FXRSTOR.
+/// - 64-bit mode admits both address sizes. The programs require that a
+///   32-bit effective offset and its complete image fit below 4 GiB before
+///   adding any segment base. 32-bit and real-address mode admit both of
+///   their address sizes and only the non-REX FXSAVE/FXRSTOR.
 /// - The saves refuse LOCK.
 #[must_use]
 pub fn state_image_route(
@@ -99,10 +98,22 @@ pub fn state_image_route(
         return None;
     };
     let long = mode == crate::x86::LONG64;
-    let wide_registers =
-        memory.base.is_none_or(|r| r.bits == 64) && memory.index.is_none_or(|(r, _)| r.bits == 64);
-    let address_64 = insn.required_address_bits().unwrap_or(64) == 64;
     let legacy = mode == crate::x86::PROT32 || mode == crate::x86::REAL16;
+    if !long && !legacy {
+        return None;
+    }
+    let addr32 = long
+        && (architectura_core::memory_address_size(&memory, 64) == 32
+            || insn.required_address_bits() == Some(32)
+            // EIP-relative and displacement-only addressing can lack a base
+            // and index in the normalized operand. Inspect only the prefixes.
+            || insn.encoding().is_some_and(|encoding| {
+                encoding
+                    .as_bytes()
+                    .iter()
+                    .take_while(|&&byte| super::is_x86_prefix(byte, true) || byte == 0x9b)
+                    .any(|&byte| byte == 0x67)
+            }));
     let saves = matches!(
         mnemonic,
         "FNSTENV" | "FSTENV" | "FNSAVE" | "FSAVE" | "FXSAVE" | "FXSAVE64"
@@ -111,18 +122,16 @@ pub fn state_image_route(
         return None;
     }
     if matches!(mnemonic, "FXSAVE" | "FXSAVE64" | "FXRSTOR" | "FXRSTOR64") {
-        let restore = mnemonic.starts_with("FXRSTOR");
-        let admitted = memory.size_bits == 4096
-            && if long {
-                wide_registers && (address_64 || !restore)
-            } else {
-                legacy && !mnemonic.ends_with("64")
-            };
-        return admitted.then_some(match mnemonic {
-            "FXSAVE" => "FXSAVE",
-            "FXSAVE64" => "FXSAVE64",
-            "FXRSTOR" => "FXRSTOR",
-            _ => "FXRSTOR64",
+        let admitted = memory.size_bits == 4096 && (long || !mnemonic.ends_with("64"));
+        return admitted.then_some(match (mnemonic, addr32) {
+            ("FXSAVE", false) => "FXSAVE",
+            ("FXSAVE64", false) => "FXSAVE64",
+            ("FXRSTOR", false) => "FXRSTOR",
+            ("FXRSTOR64", false) => "FXRSTOR64",
+            ("FXSAVE", true) => "FXSAVE.addr32",
+            ("FXSAVE64", true) => "FXSAVE64.addr32",
+            ("FXRSTOR", true) => "FXRSTOR.addr32",
+            _ => "FXRSTOR64.addr32",
         });
     }
     let (registers, route) = match mnemonic {
@@ -139,14 +148,9 @@ pub fn state_image_route(
         (false, 224) | (true, 864) => true,
         _ => return None,
     };
-    if !(if long {
-        address_64 && wide_registers
-    } else {
-        legacy
-    }) {
-        return None;
-    }
-    let layout = if segmented {
+    let layout = if addr32 {
+        "addr32"
+    } else if segmented {
         "seg"
     } else if mode == crate::x86::REAL16 {
         "real"
@@ -197,6 +201,18 @@ const STATE_IMAGE_ROUTES: &[(&str, &str, &str)] = &[
     ("FRSTOR.m108", "prot", "FRSTOR.m108.prot"),
     ("FRSTOR.m108", "real", "FRSTOR.m108.real"),
     ("FRSTOR.m108", "seg", "FRSTOR.m108.seg"),
+    ("FNSTENV.m14", "addr32", "FNSTENV.m14.addr32"),
+    ("FNSTENV.m28", "addr32", "FNSTENV.m28.addr32"),
+    ("FSTENV.m14", "addr32", "FSTENV.m14.addr32"),
+    ("FSTENV.m28", "addr32", "FSTENV.m28.addr32"),
+    ("FNSAVE.m94", "addr32", "FNSAVE.m94.addr32"),
+    ("FNSAVE.m108", "addr32", "FNSAVE.m108.addr32"),
+    ("FSAVE.m94", "addr32", "FSAVE.m94.addr32"),
+    ("FSAVE.m108", "addr32", "FSAVE.m108.addr32"),
+    ("FLDENV.m14", "addr32", "FLDENV.m14.addr32"),
+    ("FLDENV.m28", "addr32", "FLDENV.m28.addr32"),
+    ("FRSTOR.m94", "addr32", "FRSTOR.m94.addr32"),
+    ("FRSTOR.m108", "addr32", "FRSTOR.m108.addr32"),
 ];
 
 /// The canonical route of state-image row `mnemonic`: FXSAVE/FXSAVE64 and
@@ -256,7 +272,7 @@ pub(crate) fn lift_state_image<E: IrEmitter>(
     }
     let program =
         state_image_program(route).expect("every selected state-image route is generated");
-    architectura_core::run_program_with_limits(program, ctx, insn, entry, limits)
+    super::run_x86_program_with_limits(program, ctx, insn, entry, limits)
 }
 
 #[cfg(any(feature = "x86", test))]

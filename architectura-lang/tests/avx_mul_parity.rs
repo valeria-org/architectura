@@ -12,6 +12,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -76,11 +78,12 @@ fn expected_avx_mul(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn avx_mul_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_mul.asem"))
-        .expect("read avx_mul.asem");
-    let generated = architectura_lang::compile_to_rust("avx_mul.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_mul.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_mul.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_mul.asem");
+    let name = "avx_mul.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -89,15 +92,17 @@ fn avx_mul_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_three_slot_masked_vec_mul_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_mul.asem"))
-        .expect("read avx_mul.asem");
-    let unit = architectura_lang::compile("avx_mul.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_mul.asem must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_mul.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_mul.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
-    for (route, elem_bits, log2_lanes) in
-        [("VPMULLW", 16, 4), ("VPMULLD", 32, 5), ("VPMULLQ", 64, 6)]
-    {
+    for (route, elem_bits, log2_lanes) in [
+        ("VPMULLW", 16, 4),
+        ("VPMULLW.evex", 16, 4),
+        ("VPMULLD", 32, 5),
+        ("VPMULLD.evex", 32, 5),
+        ("VPMULLQ", 64, 6),
+    ] {
         let program = unit
             .programs
             .iter()
@@ -109,5 +114,5 @@ fn each_route_is_the_exact_three_slot_masked_vec_mul_structure() {
             "{route} is not the expected AVX multiply-low stream"
         );
     }
-    assert_eq!(unit.programs.len(), 3);
+    assert_eq!(unit.programs.len(), 5);
 }

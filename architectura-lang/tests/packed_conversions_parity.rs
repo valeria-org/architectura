@@ -1,6 +1,6 @@
 //! Migration parity for the exactly representable packed conversion routes.
 //!
-//! These expected streams mirror the sixteen packed conversion routes in the
+//! These expected streams mirror the packed conversion arithmetic in the
 //! handwritten `sse_cvt!`/`avx_cvt!` macros, including the MXCSR/embedded static
 //! branches and the widening/narrowing destination shape. The EVEX lane-by-lane
 //! shapes are shared with the unsigned-dword and wide units through `common`.
@@ -478,5 +478,6 @@ fn decoded_results_match_the_handwritten_programs() {
         crate::x86_parity::compare(route, program.program.clone().leak_static(), &expected);
     }
 
-    assert_eq!(unit.programs.len(), 16);
+    // The EVEX routes share the conversion arithmetic but check AVX-512 state.
+    assert_eq!(unit.programs.len(), 24);
 }

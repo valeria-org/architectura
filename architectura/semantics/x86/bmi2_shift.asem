@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.bmi2_shift;
+import "apx_activation.asem";
 
 // BMI2 flagless shift/rotate family: RORX, SARX, SHRX, SHLX.
 //
@@ -16,7 +17,14 @@ module x86.bmi2_shift;
 // archsem-x86/src/generated/bmi2_shift_programs.rs.
 
 // dst <- Op(operand1, operand2 & (dst_width - 1)) at the destination width.
-template shift_to_dest<Op: binop>() {
+template shift_to_dest<Op: binop>(apx: width) {
+    static if apx {
+        expand require_apx();
+        static if operand_is_memory(1) {
+            let active = const 1 : bits<1>;
+            expand check_apx_memory_operand(1, active);
+        }
+    }
     let src    = read operand 1 : bits<dst_width>;
     let count  = read operand 2 : bits<dst_width>;
     let mask   = const sub(dst_width, 1) : bits<dst_width>;
@@ -26,10 +34,15 @@ template shift_to_dest<Op: binop>() {
     finish fallthrough;
 }
 
-program RORX route "RORX" = shift_to_dest<ror>();
-program SARX route "SARX" = shift_to_dest<ashr>();
-program SHRX route "SHRX" = shift_to_dest<lshr>();
-program SHLX route "SHLX" = shift_to_dest<shl>();
+program RORX route "RORX" = shift_to_dest<ror>(0);
+program SARX route "SARX" = shift_to_dest<ashr>(0);
+program SHRX route "SHRX" = shift_to_dest<lshr>(0);
+program SHLX route "SHLX" = shift_to_dest<shl>(0);
+
+program APX_RORX route "APX_RORX" = shift_to_dest<ror>(1);
+program APX_SARX route "APX_SARX" = shift_to_dest<ashr>(1);
+program APX_SHRX route "APX_SHRX" = shift_to_dest<lshr>(1);
+program APX_SHLX route "APX_SHLX" = shift_to_dest<shl>(1);
 
 form RORX_R32_RM32_IMM8 for RORX {
     decoder "VEX_Rorx_r32_rm32_imm8";

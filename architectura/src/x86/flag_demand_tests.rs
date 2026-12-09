@@ -163,7 +163,9 @@ fn written_flags(actions: &[SemanticAction]) -> Vec<Flag> {
     actions
         .iter()
         .filter_map(|action| match action {
-            SemanticAction::WriteReg { reg, .. } => X86_MANIFEST.flag_model.flag_of(*reg),
+            SemanticAction::WriteReg { reg, .. } | SemanticAction::WriteRegCond { reg, .. } => {
+                X86_MANIFEST.flag_model.flag_of(*reg)
+            }
             _ => None,
         })
         .collect()
@@ -218,6 +220,7 @@ fn writes_register(actions: &[SemanticAction], cid: u32) -> bool {
 fn flag_value(actions: &[SemanticAction], flag: Flag) -> Option<ValueRef> {
     actions.iter().rev().find_map(|action| match action {
         SemanticAction::WriteReg { reg, value, .. }
+        | SemanticAction::WriteRegCond { reg, value, .. }
             if X86_MANIFEST.flag_model.flag_of(*reg) == Some(flag) =>
         {
             Some(value.clone())
@@ -540,15 +543,14 @@ fn undefined_flags_choose_a_value_only_when_demanded() {
         expr(&full, &flag_value(&full, Flag::AuxCarry).unwrap())
     );
 
-    // DIV leaves all six status flags undefined through an authored program
-    // (`Choice` then `WriteFlag` per flag). Demand suppresses the writes, and
-    // the interpreter's dead-slot elimination skips the `Choice` micro-ops
-    // that fed only the suppressed writes; the divide's fault stays.
+    // DIV has one profile choice and one unspecified value per demanded flag.
+    // Demand removes unused conditional writes and their data choices. The
+    // remaining writes share the profile choice and the divide's fault stays.
     let full = lift(DIV_RBX, FlagDemand::ALL);
-    assert_eq!(choices(&full), 6);
+    assert_eq!(choices(&full), 7);
     assert_eq!(written_flags(&full).len(), 6);
     let only_zero = lift(DIV_RBX, FlagDemand::only(Flag::Zero));
-    assert_eq!(choices(&only_zero), 1);
+    assert_eq!(choices(&only_zero), 2);
     assert_eq!(written_flags(&only_zero), vec![Flag::Zero]);
     assert!(faults(&only_zero) >= 1);
     assert_eq!(faults(&only_zero), faults(&full));

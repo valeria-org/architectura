@@ -6,6 +6,7 @@ import "mxcsr.asem";
 // width for both the source read and the result. Every form here is EVEX with a
 // `{1toN}` memory source, so each template dispatches on `has_broadcast`.
 template fp32_to_u32_round() {
+    expand avx_require_state(1);
     let src = read vector operand 1 : lanes(32, shr(operand_width(0), 5));
     let result = const 0 : bits<operand_width(0)>;
     let raised = const 0 : bits<32>;
@@ -32,6 +33,7 @@ template fp32_to_u32_round() {
 // One exact toward-zero conversion per lane, so each lane's status can be
 // gated by its write-mask bit.
 template fp32_to_u32_trunc() {
+    expand avx_require_state(1);
     let src = read vector operand 1 : lanes(32, shr(operand_width(0), 5));
     let result = const 0 : bits<operand_width(0)>;
     let raised = const 0 : bits<32>;
@@ -57,6 +59,7 @@ template fp32_to_u32_trunc() {
 // exactly as `vpmov_narrow` in avx_narrow_moves.asem does; lanes at or above KL
 // keep the seed's zero.
 template fp64_to_u32_round() {
+    expand avx_require_state(1);
     let src = read vector operand 1 : lanes(64, shr(operand_vector_width(1), 6));
     let result = const 0 : bits<operand_width(0)>;
     static if has_write_mask {
@@ -101,6 +104,7 @@ template fp64_to_u32_round() {
 // One exact conversion per lane, then the hand-applied mask over the low KL
 // lanes of a zero-seeded full-width result (see `fp64_to_u32_round`).
 template fp64_to_u32_trunc() {
+    expand avx_require_state(1);
     let src = read vector operand 1 : lanes(64, shr(operand_vector_width(1), 6));
     let result = const 0 : bits<operand_width(0)>;
     let raised = const 0 : bits<32>;
@@ -137,6 +141,7 @@ template fp64_to_u32_trunc() {
 }
 
 template u32_to_fp32_round() {
+    expand avx_require_state(1);
     let src = read vector operand 1 : lanes(32, shr(operand_width(0), 5));
     let result = const 0 : bits<operand_width(0)>;
     let raised = const 0 : bits<32>;
@@ -155,17 +160,15 @@ template u32_to_fp32_round() {
         }
         let result = vec_insert(result, converted, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
+// Every unsigned dword is exactly representable in binary64. The 512-bit
+// register encoding accepts embedded rounding without using its rounding mode.
 template u32_to_fp64() {
+    expand avx_require_state(1);
     let src = read vector operand 1 : lanes(32, shr(operand_width(0), 6));
     let result = const 0 : bits<operand_width(0)>;
     static for lane in 0 .. shr(operand_width(0), 6) {
@@ -194,10 +197,15 @@ form VCVTPS2UDQ_XMM_K1Z_XMMM128 for VCVTPS2UDQ {
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTPS2UDQ_YMM_K1Z_YMMM256 for VCVTPS2UDQ {
     decoder "EVEX_Vcvtps2udq_ymm_k1z_ymmm256b32";
@@ -209,10 +217,15 @@ form VCVTPS2UDQ_YMM_K1Z_YMMM256 for VCVTPS2UDQ {
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTPS2UDQ_ZMM_K1Z_ZMMM512_ER for VCVTPS2UDQ {
     decoder "EVEX_Vcvtps2udq_zmm_k1z_zmmm512b32_er";
@@ -225,10 +238,15 @@ form VCVTPS2UDQ_ZMM_K1Z_ZMMM512_ER for VCVTPS2UDQ {
     mask operand 0 : bits<64> zeroing optional;
     rounding(nearest, down, up, zero);
     evex_b broadcast operand 1 bits<32> register rounding optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTTPS2UDQ_XMM_K1Z_XMMM128 for VCVTTPS2UDQ {
     decoder "EVEX_Vcvttps2udq_xmm_k1z_xmmm128b32";
@@ -240,10 +258,15 @@ form VCVTTPS2UDQ_XMM_K1Z_XMMM128 for VCVTTPS2UDQ {
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTTPS2UDQ_YMM_K1Z_YMMM256 for VCVTTPS2UDQ {
     decoder "EVEX_Vcvttps2udq_ymm_k1z_ymmm256b32";
@@ -255,10 +278,15 @@ form VCVTTPS2UDQ_YMM_K1Z_YMMM256 for VCVTTPS2UDQ {
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTTPS2UDQ_ZMM_K1Z_ZMMM512_SAE for VCVTTPS2UDQ {
     decoder "EVEX_Vcvttps2udq_zmm_k1z_zmmm512b32_sae";
@@ -271,10 +299,15 @@ form VCVTTPS2UDQ_ZMM_K1Z_ZMMM512_SAE for VCVTTPS2UDQ {
     mask operand 0 : bits<64> zeroing optional;
     sae optional;
     evex_b broadcast operand 1 bits<32> register sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTPD2UDQ_XMM_K1Z_XMMM128 for VCVTPD2UDQ {
     decoder "EVEX_Vcvtpd2udq_xmm_k1z_xmmm128b64";
@@ -286,10 +319,15 @@ form VCVTPD2UDQ_XMM_K1Z_XMMM128 for VCVTPD2UDQ {
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTPD2UDQ_XMM_K1Z_YMMM256 for VCVTPD2UDQ {
     decoder "EVEX_Vcvtpd2udq_xmm_k1z_ymmm256b64";
@@ -301,10 +339,15 @@ form VCVTPD2UDQ_XMM_K1Z_YMMM256 for VCVTPD2UDQ {
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTPD2UDQ_YMM_K1Z_ZMMM512_ER for VCVTPD2UDQ {
     decoder "EVEX_Vcvtpd2udq_ymm_k1z_zmmm512b64_er";
@@ -317,10 +360,15 @@ form VCVTPD2UDQ_YMM_K1Z_ZMMM512_ER for VCVTPD2UDQ {
     mask operand 0 : bits<64> zeroing optional;
     rounding(nearest, down, up, zero);
     evex_b broadcast operand 1 bits<64> register rounding optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTTPD2UDQ_XMM_K1Z_XMMM128 for VCVTTPD2UDQ {
     decoder "EVEX_Vcvttpd2udq_xmm_k1z_xmmm128b64";
@@ -332,10 +380,15 @@ form VCVTTPD2UDQ_XMM_K1Z_XMMM128 for VCVTTPD2UDQ {
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTTPD2UDQ_XMM_K1Z_YMMM256 for VCVTTPD2UDQ {
     decoder "EVEX_Vcvttpd2udq_xmm_k1z_ymmm256b64";
@@ -347,10 +400,15 @@ form VCVTTPD2UDQ_XMM_K1Z_YMMM256 for VCVTTPD2UDQ {
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<64> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTTPD2UDQ_YMM_K1Z_ZMMM512_SAE for VCVTTPD2UDQ {
     decoder "EVEX_Vcvttpd2udq_ymm_k1z_zmmm512b64_sae";
@@ -363,10 +421,15 @@ form VCVTTPD2UDQ_YMM_K1Z_ZMMM512_SAE for VCVTTPD2UDQ {
     mask operand 0 : bits<64> zeroing optional;
     sae optional;
     evex_b broadcast operand 1 bits<64> register sae optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the rounding direction is fixed at truncation, so RC is not read,
     // but the sticky exception flags accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTUDQ2PS_XMM_K1Z_XMMM128 for VCVTUDQ2PS {
     decoder "EVEX_Vcvtudq2ps_xmm_k1z_xmmm128b32";
@@ -378,9 +441,15 @@ form VCVTUDQ2PS_XMM_K1Z_XMMM128 for VCVTUDQ2PS {
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTUDQ2PS_YMM_K1Z_YMMM256 for VCVTUDQ2PS {
     decoder "EVEX_Vcvtudq2ps_ymm_k1z_ymmm256b32";
@@ -392,9 +461,15 @@ form VCVTUDQ2PS_YMM_K1Z_YMMM256 for VCVTUDQ2PS {
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTUDQ2PS_ZMM_K1Z_ZMMM512_ER for VCVTUDQ2PS {
     decoder "EVEX_Vcvtudq2ps_zmm_k1z_zmmm512b32_er";
@@ -407,9 +482,15 @@ form VCVTUDQ2PS_ZMM_K1Z_ZMMM512_ER for VCVTUDQ2PS {
     mask operand 0 : bits<64> zeroing optional;
     rounding(nearest, down, up, zero);
     evex_b broadcast operand 1 bits<32> register rounding optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTUDQ2PD_XMM_K1Z_XMMM64 for VCVTUDQ2PD {
     decoder "EVEX_Vcvtudq2pd_xmm_k1z_xmmm64b32";
@@ -422,6 +503,12 @@ form VCVTUDQ2PD_XMM_K1Z_XMMM64 for VCVTUDQ2PD {
     alternative operand 1 mem any : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTUDQ2PD_YMM_K1Z_XMMM128 for VCVTUDQ2PD {
     decoder "EVEX_Vcvtudq2pd_ymm_k1z_xmmm128b32";
@@ -435,6 +522,12 @@ form VCVTUDQ2PD_YMM_K1Z_XMMM128 for VCVTUDQ2PD {
     alternative operand 1 mem any : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 1 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCVTUDQ2PD_ZMM_K1Z_YMMM256_ER for VCVTUDQ2PD {
     decoder "EVEX_Vcvtudq2pd_zmm_k1z_ymmm256b32_er";
@@ -449,4 +542,10 @@ form VCVTUDQ2PD_ZMM_K1Z_YMMM256_ER for VCVTUDQ2PD {
     mask operand 0 : bits<64> zeroing optional;
     rounding(nearest, down, up, zero);
     evex_b broadcast operand 1 bits<32> register rounding optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

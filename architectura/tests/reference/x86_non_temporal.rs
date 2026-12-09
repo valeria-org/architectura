@@ -96,6 +96,18 @@ fn lift_only(bytes: &[u8], expect_mnemonic: &str) -> Result<(), String> {
     );
 
     let mut environment = ConcreteEnvironment::new();
+    for (cid, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 9) | (1 << 18)),
+        (regmap::XCR0, 0xe7),
+    ] {
+        environment
+            .set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     environment
         .set_register(
             regmap::gpr(regmap::RBX, 64),

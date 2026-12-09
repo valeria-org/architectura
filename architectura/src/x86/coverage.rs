@@ -34,46 +34,35 @@ const IMPLICITLY_LOCKED: &[&str] = &["CMPccXADD"];
 // bits of CR0 behind the CR4.UMIP #GP(0) check at CPL > 0 (the CPL derived from
 // CS.RPL, CR0.PE and EFLAGS.VM), and the decoder already makes SLDT/STR #UD in
 // the real-address/virtual-8086 lift mode, so their claim is exact outright.
-// LDMXCSR models its complete CPU-mask validation and state update. The CPU/OS
-// activation policy (#UD/#NM) is external machine configuration.
+// LDMXCSR models the OS enable checks, CPU-mask validation and state update.
 // STMXCSR/VSTMXCSR publish the modeled MXCSR (bits 31:18 and 16 stored as 0,
 // AMD's MM bit 17 under the CPU mask). Its status half is complete: every
 // admitted floating-point route binds the IEEE status it raises and folds it
 // into MXCSR (an unbound status keeps an FP route Partial, hence refused, and
-// FP opaque boundaries declare their own MXCSR effects), so the stored image is
-// exact; the same activation boundary is the only residual.
-const EXACT_VALUE_UNMODELED_PRIVILEGE: &[&str] = &["LDMXCSR", "VLDMXCSR", "STMXCSR", "VSTMXCSR"];
+// FP opaque boundaries declare their own MXCSR effects). CPUID feature
+// availability and alignment-check delivery are residual fault facets.
+const MXCSR_TRANSFERS: &[&str] = &["LDMXCSR", "VLDMXCSR", "STMXCSR", "VSTMXCSR"];
 
 // CET IBT markers (`cet_ibt.asem`). The x86 manifest models no IBT tracker, so
 // relative to the modelled state ENDBR32/64 are an exact fall-through in every
 // mode and privilege. The tracker they reset (IA32_{U,S}_CET.TRACKER/SUPPRESS)
 // and the #CP(ENDBRANCH) it drives are the named residual: architectural state
 // that the neutral machine does not carry.
-const EXACT_VALUE_UNMODELED_STATE: &[&str] = &["ENDBR32", "ENDBR64"];
-
-// MOV from a debug register (`system_state.asem`) models the CPL #GP(0) and
-// the DR7.GD #DB, then copies the register exactly (DR8-DR15 decode as #UD).
-// DR4 and DR5 are the residual: with CR4.DE clear they alias DR6 and DR7, and
-// with it set the access is #UD, but the route reads their own cells.
-const EXACT_VALUE_UNMODELED_DEBUG_ALIAS: &[&str] = &["MOV_FROM_DR"];
-
-// AVX512ER (`avx512_knights.asem`) computes Intel's reference routines exactly
-// in integer arithmetic and folds the reference status word into MXCSR, so the
-// sticky IEEE status is modeled — but with no floating-point micro-op in the
-// program the `floating_point` arm below cannot see it. The residual is the
-// same as for every MXCSR-folding route: unmasked-exception `#XM` delivery.
-const INTEGER_MODELED_MXCSR_STATUS: &[&str] = &[
-    "VEXP2PS",
-    "VEXP2PD",
-    "VRCP28PS",
-    "VRCP28PD",
-    "VRCP28SS",
-    "VRCP28SD",
-    "VRSQRT28PS",
-    "VRSQRT28PD",
-    "VRSQRT28SS",
-    "VRSQRT28SD",
+const EXACT_VALUE_UNMODELED_STATE: &[&str] = &[
+    "ENDBR32",
+    "ENDBR64",
+    // The configuration instructions and TILEZERO model the tile state.
+    // Intel TSX abort arbitration remains an execution-environment effect.
+    "LDTILECFG",
+    "STTILECFG",
+    "TILERELEASE",
+    "TILEZERO",
 ];
+
+// MOV from a debug register (`system_state.asem`) models the privilege,
+// alias and general-detect checks. The #DB delivery state (DR6.BD and
+// DR7.GD) is still a residual.
+const EXACT_VALUE_UNMODELED_DEBUG_DELIVERY: &[&str] = &["MOV_FROM_DR"];
 
 /// True when a resolved program models the instruction relation but composes
 /// it with a narrower typed opaque subrelation. Export tooling checks this
@@ -152,9 +141,11 @@ fn locked_rmw_ops(ops: &[MicroOpRef<'_>]) -> Option<bool> {
             MicroOpRef::AtomicCmpxchg {
                 event,
                 failure_ordering,
+                writeback_on_failure,
                 ..
             } => {
                 if !locked_event(event)
+                    || !writeback_on_failure
                     || !matches!(
                         failure_ordering,
                         architectura_core::CompareExchangeFailureOrderingSource::Explicit(
@@ -226,7 +217,7 @@ pub fn audited_fidelity_for_form(entry: &SemEntry, atomicity_exact: bool) -> Sem
     // `x87_projection::state_image_route`), with the implementation-defined
     // image bytes, FCS/FDS deprecation and FXRSTOR64 FDP canonicalization as
     // declared choices (8902, 8908, 8909, 8910) and pending-#MF delivery for
-    // the waiting forms. CPU/OS activation, flat-model segment limits and
+    // the waiting forms. FXSR availability, flat-model segment limits and
     // memory-fault priority remain the external fault facet.
     if crate::x86::x87_projection::owns(entry.mnemonic) {
         return reviewed_claim(
@@ -298,11 +289,8 @@ pub fn audited_fidelity_for_form(entry: &SemEntry, atomicity_exact: bool) -> Sem
             } else {
                 FidelityReasons::MISSING_FAULT_DETAIL
             };
-            // Sticky IEEE status folded into MXCSR is the value relation.
-            // Unmasked `#XM` is the remaining fault facet, named the same way
-            // LDMXCSR names its activation policy: Exact dataflow plus a
-            // residual fault reason, which checked lifting admits. An unbound
-            // status stays Partial.
+            // Checked lifting admits the value relation with bound status.
+            // A fixed program claim can refine this family's fault detail.
             let label = if features.floating_point_status_unmodeled {
                 CoverageLabel::Partial
             } else {
@@ -319,10 +307,7 @@ pub fn audited_fidelity_for_form(entry: &SemEntry, atomicity_exact: bool) -> Sem
         }
     }
 
-    if (EXACT_VALUE_UNMODELED_PRIVILEGE.contains(&entry.mnemonic)
-        || INTEGER_MODELED_MXCSR_STATUS.contains(&entry.mnemonic))
-        && program.is_some()
-    {
+    if MXCSR_TRANSFERS.contains(&entry.mnemonic) && program.is_some() {
         return reviewed_claim(
             CoverageLabel::Faithful,
             FidelityReasons::MISSING_FAULT_DETAIL,
@@ -338,11 +323,21 @@ pub fn audited_fidelity_for_form(entry: &SemEntry, atomicity_exact: bool) -> Sem
         );
     }
 
-    if EXACT_VALUE_UNMODELED_DEBUG_ALIAS.contains(&entry.mnemonic) && program.is_some() {
+    if EXACT_VALUE_UNMODELED_DEBUG_DELIVERY.contains(&entry.mnemonic) && program.is_some() {
         return reviewed_claim(
             CoverageLabel::Faithful,
             FidelityReasons::MISSING_ARCHITECTURAL_STATE
                 .union(FidelityReasons::MISSING_FAULT_DETAIL),
+            features,
+        );
+    }
+
+    if entry.mnemonic == "WRPKRU" && program.is_some() {
+        // Intel orders PKRU-dependent accesses and AMD orders all data
+        // accesses. The state transfer alone does not model either guarantee.
+        return reviewed_claim(
+            CoverageLabel::Faithful,
+            FidelityReasons::MISSING_ORDERING_DETAIL,
             features,
         );
     }
@@ -411,13 +406,21 @@ mod tests {
 
     #[test]
     fn stateful_or_fault_sensitive_rows_do_not_collapse_to_exact_noops() {
-        for mnemonic in [
-            "BNDMK", "BNDCL", "BNDCU", "BNDCN", "BNDMOV", "BNDLDX", "BNDSTX", "PAUSE",
-        ] {
+        for mnemonic in ["BNDLDX", "BNDSTX", "PAUSE"] {
             assert_eq!(entry(mnemonic).pattern, Pattern::Opaque, "{mnemonic}");
             assert_eq!(
                 audited_fidelity(entry(mnemonic)).coverage,
                 SemanticCoverage::OpaqueDataflow,
+                "{mnemonic}"
+            );
+        }
+        for mnemonic in ["BNDMK", "BNDCL", "BNDCU", "BNDCN", "BNDMOV"] {
+            let program = crate::x86::programs::program_for(mnemonic)
+                .expect("MPX operations must reach the authored bounds relation");
+            assert_ne!(program.ops.len(), 1, "{mnemonic} is not a NOP");
+            assert_eq!(
+                audited_fidelity(entry(mnemonic)).coverage,
+                SemanticCoverage::Exact,
                 "{mnemonic}"
             );
         }
@@ -687,12 +690,11 @@ mod tests {
 
     #[test]
     fn selected_system_boundaries_have_authored_operand_contracts() {
-        // SLDT/STR/SMSW deliberately left this list: their value relation is now
-        // modeled outright, and `descriptor_store_reads_are_exact_selector_dataflow`
-        // is their review gate instead.
+        // Named register transfers are covered by
+        // `named_system_register_transfers_are_exact_dataflow` below.
         const SYSTEM_MNEMONICS: &[&str] = &[
             "INVLPG", "TLBSYNC", "LGDT", "LIDT", "SGDT", "SIDT", "LLDT", "LTR", "LMSW", "RDMSR",
-            "WRMSR", "RDPMC", "XGETBV", "XSETBV", "WRMSRNS", "LKGS", "RDPKRU", "WRPKRU",
+            "WRMSR", "RDPMC", "XGETBV", "XSETBV", "WRMSRNS", "LKGS",
         ];
 
         for mnemonic in SYSTEM_MNEMONICS {
@@ -708,40 +710,22 @@ mod tests {
                 "{mnemonic}"
             );
         }
-
-        for mnemonic in ["RDFSBASE", "RDGSBASE"] {
-            let program =
-                crate::x86::programs::program_for(mnemonic).expect("segment-base program");
-            assert!(
-                program_coverage_features(program).opaque_boundary,
-                "{mnemonic}"
-            );
-            assert_eq!(
-                audited_fidelity(entry(mnemonic)).coverage,
-                SemanticCoverage::OpaqueDataflow,
-                "{mnemonic}"
-            );
-        }
-        for mnemonic in ["WRFSBASE", "WRGSBASE"] {
-            assert!(
-                crate::x86::programs::program_for(mnemonic).is_some(),
-                "{mnemonic}"
-            );
-            assert_eq!(
-                audited_fidelity(entry(mnemonic)).coverage,
-                SemanticCoverage::OpaqueDataflow,
-                "{mnemonic}"
-            );
-        }
     }
 
-    /// SLDT/STR/SMSW copy an architectural register into the destination. The
-    /// route must stay exact dataflow with no opaque boundary — an opaque value
-    /// would erase the selector/CR0 provenance callers test — and with the
-    /// CR4.UMIP privilege check modeled it has no residual.
+    /// The register transfers expose their named state and checked faults.
     #[test]
-    fn descriptor_store_reads_are_exact_selector_dataflow() {
-        for mnemonic in ["SLDT", "STR", "SMSW"] {
+    fn named_system_register_transfers_are_exact_dataflow() {
+        for (mnemonic, reasons) in [
+            ("SLDT", FidelityReasons::NONE),
+            ("STR", FidelityReasons::NONE),
+            ("SMSW", FidelityReasons::NONE),
+            ("RDFSBASE", FidelityReasons::NONE),
+            ("RDGSBASE", FidelityReasons::NONE),
+            ("WRFSBASE", FidelityReasons::NONE),
+            ("WRGSBASE", FidelityReasons::NONE),
+            ("RDPKRU", FidelityReasons::NONE),
+            ("WRPKRU", FidelityReasons::MISSING_ORDERING_DETAIL),
+        ] {
             let program = crate::x86::programs::program_for(mnemonic)
                 .unwrap_or_else(|| panic!("{mnemonic} lost its authored program"));
             assert!(
@@ -750,13 +734,13 @@ mod tests {
             );
             let fidelity = audited_fidelity(entry(mnemonic));
             assert_eq!(fidelity.coverage, SemanticCoverage::Exact, "{mnemonic}");
-            assert_eq!(fidelity.reasons, FidelityReasons::NONE, "{mnemonic}");
+            assert_eq!(fidelity.reasons, reasons, "{mnemonic}");
             assert!(admitted_for_lift(fidelity), "{mnemonic}");
         }
     }
 
-    /// MOV from CR/DR is exact dataflow behind its privilege checks (DR4/DR5
-    /// aliasing is the named debug-register residual); MOV to CR/DR crosses the
+    /// MOV from CR/DR is exact dataflow behind its privilege checks (#DB
+    /// delivery state is the named debug-register residual); MOV to CR/DR crosses the
     /// opaque system-state boundary.
     #[test]
     fn system_register_moves_are_privilege_checked_rows() {
@@ -837,20 +821,18 @@ mod tests {
             .reasons
             .contains(FidelityReasons::APPROXIMATE_NUMERIC_RESULT));
 
-        // VRCP14/VRSQRT14 and AVX512ER are exact transcriptions of Intel's
-        // reference implementation now, not approximation opaques. VRCP14 and
-        // VRSQRT14 raise nothing; AVX512ER folds its status into MXCSR and keeps
-        // unmasked `#XM` delivery as the residual.
-        for (mnemonic, residual) in [
-            ("VRCP14PS", FidelityReasons::NONE),
-            ("VRSQRT14SD", FidelityReasons::NONE),
-            ("VRCP28PS", FidelityReasons::MISSING_FAULT_DETAIL),
-            ("VRSQRT28SD", FidelityReasons::MISSING_FAULT_DETAIL),
-            ("VEXP2PD", FidelityReasons::MISSING_FAULT_DETAIL),
+        // Intel's reference calculations have explicit value semantics.
+        // AVX512ER also writes status and delivers unmasked exceptions.
+        for mnemonic in [
+            "VRCP14PS",
+            "VRSQRT14SD",
+            "VRCP28PS",
+            "VRSQRT28SD",
+            "VEXP2PD",
         ] {
             let exact = audited_fidelity(entry(mnemonic));
             assert_eq!(exact.coverage, SemanticCoverage::Exact, "{mnemonic}");
-            assert_eq!(exact.reasons, residual, "{mnemonic}");
+            assert_eq!(exact.reasons, FidelityReasons::NONE, "{mnemonic}");
             assert!(admitted_for_lift(exact), "{mnemonic}");
         }
 

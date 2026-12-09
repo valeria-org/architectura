@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.avx_align;
+import "avx_activation.asem";
 
 // Exact AVX-512 VALIGND/VALIGNQ streams from the `valign!` macro in
 // archsem-x86/src/programs.rs.  The r/m source is read into slot 0, the vvvv
@@ -12,6 +13,8 @@ module x86.avx_align;
 // masked once here and the masked value drives every index below; using the raw
 // imm8 would make e.g. VALIGND zmm, imm8=16 return src1 instead of src2.
 template valign(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
+    // Type E4NF still reads the memory source when all lanes are inactive.
     let src2 = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let src1 = read operand 1 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -85,6 +88,12 @@ static for (prog, dec, bcst) in [
             operand 3 read imm any : bits<8>;
             mask operand 0 : bits<64> zeroing optional;
             evex_b broadcast operand 2 bits<bcst> optional;
+            upper_lanes operand 0 parent bits<512> zero;
+            memory operand 2 read may_fault may_alias nonatomic;
+            implicit "CR0" reg read system : bits<64>;
+            implicit "CR4" reg read system : bits<64>;
+            implicit "XCR0" reg read system : bits<64>;
+            implicit "RFLAGS_CONTROL" reg read system : bits<64>;
         }
     }
 }

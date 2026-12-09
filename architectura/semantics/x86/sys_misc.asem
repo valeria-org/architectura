@@ -1,9 +1,13 @@
 language asem 1.0;
 module x86.sys_misc;
+import "apx_activation.asem";
 import "registers.asem";
 import "choices.asem";
+import "direct_store_address.asem";
+import "privilege.asem";
 
 fault DEBUG_TRAP = "#DB" trigger breakpoint class trap;
+fault ENQUEUE_RESERVED_HEADER = "#GP" trigger undefined class fault;
 
 // Remaining system and vendor-extension instructions: SERIALIZE, CLZERO,
 // ENQCMD/ENQCMDS, PTWRITE, INT1, HRESET, PCOMMIT, MCOMMIT, RDPRU, AMD LWP,
@@ -58,7 +62,7 @@ opaque intrinsic enqcmd_store {
             class: device;
             volatility: volatile;
             ordering: unordered;
-            atomicity: unknown;
+            atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }
     };
@@ -80,7 +84,7 @@ opaque intrinsic enqcmd_store {
     };
 }
 
-// The enqueue store of ENQCMDS (CPL 0, else #GP).
+// The enqueue store of ENQCMDS. The DSL checks CPL before reading the command.
 opaque intrinsic enqcmds_store {
     identity: "x86.enqcmds";
     revision: 0;
@@ -100,7 +104,7 @@ opaque intrinsic enqcmds_store {
             class: device;
             volatility: volatile;
             ordering: unordered;
-            atomicity: unknown;
+            atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }
     };
@@ -463,16 +467,33 @@ opaque intrinsic jmpe_transition {
     };
 }
 
-// ERETS (FRED, CPL 0): returns through the FRED stack frame at RSP, restoring
-// RIP, CS, RFLAGS, RSP and SS from it (and SSP under supervisor shadow
-// stacks). Outputs: the return RIP and the restored RSP.
+// ERETS (FRED, CPL 0) validates the saved CS and SS selectors against the
+// current selectors and restores RIP, RFLAGS, RSP and the stack level.
+// The service restores SSP under supervisor shadow stacks. With supervisor
+// IBT enabled and unsuppressed, saved CS bit 18 can arm its tracker after
+// frame validation (Intel FRED §6.1.3).
 opaque intrinsic erets_frame {
     identity: "x86.erets";
     revision: 0;
     reason: external_environment;
     inputs: (address);
     outputs: (control_target unknown, value unknown);
-    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(SS) : bits<16> conservative_clobber, register(SSP) : bits<64> conservative_clobber);
+    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber,
+                register(RFLAGS_CONTROL) : bits<64> conservative_clobber,
+                register(CS) : bits<16> read, register(SS) : bits<16> read,
+                register(SSP) : bits<64> conservative_clobber,
+                register(CR4) : bits<64> read, register(IA32_S_CET) : bits<64> read,
+                register(IA32_S_CET) : bits<64> conservative_clobber,
+                register(IA32_FRED_CONFIG) : bits<64> conservative_clobber,
+                register(IA32_PL0_SSP) : bits<64> read,
+                register(IA32_FRED_SSP1) : bits<64> read,
+                register(IA32_FRED_SSP2) : bits<64> read,
+                register(IA32_FRED_SSP3) : bits<64> read,
+                register(MAX_LINEAR_ADDRESS_BITS) : bits<8> read,
+                register(SHSTK_ENABLED) : bits<1> conservative_clobber,
+                register(STI_BLOCKED) : bits<1> conservative_clobber,
+                register(SINGLE_STEP_PENDING) : bits<1> conservative_clobber,
+                register(NMI_BLOCKED) : bits<1> conservative_clobber);
     memory: events {
         event read {
             address: input(0);
@@ -512,7 +533,21 @@ opaque intrinsic eretu_frame {
     reason: external_environment;
     inputs: (address);
     outputs: (control_target unknown, value unknown);
-    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(SS) : bits<16> conservative_clobber, register(SSP) : bits<64> conservative_clobber, register(GS_BASE) : bits<64> conservative_clobber, register(KERNEL_GS_BASE) : bits<64> conservative_clobber);
+    registers: (all_flags conservative_clobber, flag(DF) conservative_clobber,
+                register(RFLAGS_CONTROL) : bits<64> conservative_clobber,
+                register(CS) : bits<16> conservative_clobber,
+                register(SS) : bits<16> conservative_clobber,
+                register(SSP) : bits<64> conservative_clobber,
+                register(GS_BASE) : bits<64> conservative_clobber,
+                register(KERNEL_GS_BASE) : bits<64> conservative_clobber,
+                register(CR4) : bits<64> read,
+                register(IA32_S_CET) : bits<64> read, register(IA32_U_CET) : bits<64> read,
+                register(IA32_FRED_CONFIG) : bits<64> read,
+                register(IA32_PL0_SSP) : bits<64> read, register(IA32_PL3_SSP) : bits<64> read,
+                register(SHSTK_ENABLED) : bits<1> conservative_clobber,
+                register(STI_BLOCKED) : bits<1> conservative_clobber,
+                register(SINGLE_STEP_PENDING) : bits<1> conservative_clobber,
+                register(NMI_BLOCKED) : bits<1> conservative_clobber);
     memory: events {
         event read {
             address: input(0);
@@ -556,10 +591,11 @@ template serialize() {
 // address in rAX (address size; DS, overridable). The line is the CLFLUSH line
 // of CPUID Fn0000_0001_EBX[15:8] (in 8-byte units): a power of two from 8 to
 // 1024 bytes. Its log2 minus 3 is the declared implementation-defined machine
-// choice key 9250, so the zeroed span is exactly the line containing rAX, its
-// base aligned down to the line size. The stores are ordinary weakly-ordered
-// stores, each of which can fault like any write.
-template clzero() {
+// choice key 9250. Align the rAX offset before applying the segment base,
+// as in Bochs CLZERO. Use one guarded store at the selected line width so
+// the segment check covers the entire line before any data is written.
+// The data transfer leaves weak ordering and write combining unspecified.
+template clzero() @fidelity(exact, reasons(missing_ordering_detail)) {
     let address = read reg RAX : bits<addr_width>;
     let line_code = choose CLZERO_LINE_CODE;
     let line_code_wide = zext(line_code) : bits<addr_width>;
@@ -573,25 +609,32 @@ template clzero() {
     let line_bytes = binop shl(one, line_shift) : bits<addr_width>;
     let line_mask = unop neg(line_bytes) : bits<addr_width>;
     let line_base = binop and(address, line_mask) : bits<addr_width>;
-    let zero = const 0 : bits<64>;
-    static for chunk in 0 .. 128 {
-        let offset = const mul(chunk, 8) : bits<addr_width>;
-        let in_line = cmp ult(offset, line_bytes);
-        let target = binop add(line_base, offset) : bits<addr_width>;
-        store_cond(target, zero, in_line);
+    static for code in 0 .. 8 {
+        let selected = cmp eq(line_code, (const code : bits<3>));
+        let zero = const 0 : bits<shl(64, code)>;
+        store_cond(line_base, zero, selected);
     }
     finish fallthrough;
 }
 
+// APX rev. 9 Table 4.11 checks the memory source for canonicality and
+// specifies no #AC. The 64-byte source need not be aligned.
 // ENQCMD r, m512: the 64-byte command is an ordinary load of the source; its
 // low doubleword is replaced by IA32_PASID[19:0] with bits 31:20 cleared
 // (`(SRC & ~FFFFFFFFH) | (IA32_PASID & FFFFFH)`), and the result is the
 // enqueue store to the address in the register operand (address size, ES).
 // ZF reports the device's retry response; every other flag is cleared.
-template enqcmd() {
-    let destination = read operand 0 : bits<operand_width(0)>;
-    let command = read operand 1 : bits<512>;
+template enqcmd(apx: width) {
+    static if apx {
+        expand require_apx();
+    }
+    // The SDM prose starts with the source load. Its pseudocode begins with
+    // PASID.Valid, leaving simultaneous source/PASID fault priority unclear.
+    expand read_direct_store_source() -> (command);
     opaque (pasid) = ia32_pasid_state() : bits<32>;
+    let reserved = command[31:0];
+    let nonzero = cmp ne(reserved, (const 0 : bits<32>));
+    fault ENQUEUE_RESERVED_HEADER when nonzero code (const 0 : bits<32>);
     let pasid_mask = const 1048575 : bits<32>;
     let pasid_field = binop and(pasid, pasid_mask) : bits<32>;
     let dword_shift = const 32 : bits<512>;
@@ -599,6 +642,7 @@ template enqcmd() {
     let upper_in_place = binop shl(upper, dword_shift) : bits<512>;
     let pasid_wide = zext(pasid_field) : bits<512>;
     let written = binop or(upper_in_place, pasid_wide) : bits<512>;
+    expand resolve_direct_store_destination() -> (destination);
     opaque (retry) = enqcmd_store(destination, written) : bits<1>;
     flags {
         zero      <- retry;
@@ -611,10 +655,18 @@ template enqcmd() {
     finish fallthrough;
 }
 
-// ENQCMDS: the command is written unchanged (`DEST := SRC`).
-template enqcmds() {
-    let destination = read operand 0 : bits<operand_width(0)>;
-    let command = read operand 1 : bits<512>;
+// ENQCMDS preserves the source's PASID and privilege bit. Bits 30:20 are
+// reserved even when the device would reject the command.
+template enqcmds(apx: width) {
+    static if apx {
+        expand require_apx();
+    }
+    expand require_ring0();
+    expand read_direct_store_source() -> (command);
+    let reserved = command[30:20];
+    let nonzero = cmp ne(reserved, (const 0 : bits<11>));
+    fault ENQUEUE_RESERVED_HEADER when nonzero code (const 0 : bits<32>);
+    expand resolve_direct_store_destination() -> (destination);
     opaque (retry) = enqcmds_store(destination, command) : bits<1>;
     flags {
         zero      <- retry;
@@ -725,8 +777,10 @@ template eretu() {
 
 program SERIALIZE route "SERIALIZE" = serialize();
 program CLZERO route "CLZERO" = clzero();
-program ENQCMD route "ENQCMD" = enqcmd();
-program ENQCMDS route "ENQCMDS" = enqcmds();
+program ENQCMD route "ENQCMD" = enqcmd(0);
+program ENQCMDS route "ENQCMDS" = enqcmds(0);
+program APX_ENQCMD route "APX_ENQCMD" = enqcmd(1);
+program APX_ENQCMDS route "APX_ENQCMDS" = enqcmds(1);
 program PTWRITE route "PTWRITE" = ptwrite();
 program INT1 route "INT1" = int1();
 program HRESET route "HRESET" = hreset();
@@ -1160,9 +1214,11 @@ form ERETS for ERETS {
     lowering control_transfer;
     implicit "RSP" reg read_write gpr : bits<64>;
     implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
-    implicit "CS" reg read_write segment : bits<16>;
-    implicit "SS" reg read_write segment : bits<16>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "SS" reg read segment : bits<16>;
     implicit "SSP" reg read_write system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "IA32_S_CET" reg read_write system : bits<64>;
     implicit "DF" flag read_write : bits<1>;
     implicit "ZF" flag read_write : bits<1>;
     implicit "CF" flag read_write : bits<1>;

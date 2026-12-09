@@ -169,12 +169,12 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn avx_align_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_align.asem"))
-        .expect("read avx_align.asem");
-    let generated = architectura_lang::compile_to_rust("avx_align.asem", &source).unwrap_or_else(
-        |diagnostics| panic!("avx_align.asem must compile:\n{}", diagnostics.render()),
-    );
+    let path = repo_root().join("architectura/semantics/x86/avx_align.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_align.asem");
+    let loader = architectura_lang::FileLoader::new("avx_align.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_align.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_align.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -184,13 +184,9 @@ fn avx_align_asem_reproduces_checked_in_module() {
 
 #[test]
 fn valign_routes_preserve_the_ten_slot_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_align.asem"))
-        .expect("read avx_align.asem");
-    let unit =
-        architectura_lang::compile("avx_align.asem", &source).unwrap_or_else(|diagnostics| {
-            panic!("avx_align.asem must compile:\n{}", diagnostics.render())
-        });
+    let path = repo_root().join("architectura/semantics/x86/avx_align.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_align.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, log2_lanes) in [("VALIGND", 32, 5), ("VALIGNQ", 64, 6)] {
         let program = unit

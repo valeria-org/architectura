@@ -21,9 +21,13 @@ const ROUTES: &[&str] = &[
     "AESIMC",
     "AESKEYGENASSIST",
     "VAESDEC",
+    "VAESDEC.evex",
     "VAESDECLAST",
+    "VAESDECLAST.evex",
     "VAESENC",
+    "VAESENC.evex",
     "VAESENCLAST",
+    "VAESENCLAST.evex",
     "VAESIMC",
     "VAESKEYGENASSIST",
     "CRC32",
@@ -93,7 +97,7 @@ fn every_requested_route_matches_the_checked_in_generated_program() {
                 _ => None,
             })
             .collect();
-        let expected_read_operands: &[u8] = match *route {
+        let expected_read_operands: &[u8] = match route.trim_end_matches(".evex") {
             "AESENC" | "AESENCLAST" | "AESDEC" | "AESDECLAST" => &[0, 1],
             "AESKEYGENASSIST" => &[1],
             "VAESENC" | "VAESENCLAST" | "VAESDEC" | "VAESDECLAST" => &[1, 2],

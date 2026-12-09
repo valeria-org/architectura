@@ -1,13 +1,7 @@
 //! Migration parity for the plain whole-register vector move family.
 //!
-//! These programs were hand-written in `archsem-x86/src/programs.rs` (the
-//! `vecmove!` macro). They are now generated from
-//! `architectura/semantics/x86/plain_moves.asem`; dispatch integration and removal of the
-//! hand-written definitions are performed by the main migration agent.
-//!
-//! Two gates:
-//!  1. the checked-in generated module is exactly reproducible from source, and
-//!  2. every route has the exact one-read/one-write micro-op structure.
+//! The DSL compiles with real activation checks. With vector state enabled,
+//! every route retains the one-read and one-write move body.
 
 use std::path::PathBuf;
 
@@ -48,11 +42,12 @@ const ROUTES: &[&str] = &[
 
 #[test]
 fn plain_moves_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/plain_moves.asem"))
-        .expect("read plain_moves.asem");
-    let generated = architectura_lang::compile_to_rust("plain_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("plain_moves.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/plain_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read plain_moves.asem");
+    let loader = architectura_lang::FileLoader::new("plain_moves.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("plain_moves.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("plain_moves.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -62,11 +57,9 @@ fn plain_moves_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_plain_move_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/plain_moves.asem"))
-        .expect("read plain_moves.asem");
-    let unit = architectura_lang::compile("plain_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/plain_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read plain_moves.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
     let expected = plain_move();
 
     for route in ROUTES {

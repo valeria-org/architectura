@@ -13,6 +13,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -362,12 +364,12 @@ fn assert_route(
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_rotate_funnel.asem"))
-            .expect("read avx_rotate_funnel.asem");
-    let generated = architectura_lang::compile_to_rust("avx_rotate_funnel.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_rotate_funnel.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_rotate_funnel.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_rotate_funnel.asem");
+    let name = "avx_rotate_funnel.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -377,12 +379,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn every_route_is_the_exact_explicit_rotate_or_funnel_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_rotate_funnel.asem"))
-            .expect("read avx_rotate_funnel.asem");
-    let unit = architectura_lang::compile("avx_rotate_funnel.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_rotate_funnel.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_rotate_funnel.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_rotate_funnel.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     let routes = [
         "VPROLD", "VPRORD", "VPROLQ", "VPRORQ", "VPROLVD", "VPRORVD", "VPROLVQ", "VPRORVQ",

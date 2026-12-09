@@ -9,13 +9,14 @@ use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
 use architectura_core::vm::{
-    AtomicEventSpec, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef,
+    AtomicEventSpec, EffectSpecRef, ImmExprRef, MicroOpRef, RegRef, SemProgramRef,
 };
 use architectura_core::{
     ArithKind, AtomicAccess, AtomicDomain, AtomicInterleaving, AtomicOp, AtomicScope, AtomicUnit,
-    BinOp, MemoryOrdering, MemoryOrderingSource, ReservationAction,
+    BinOp, ChoiceDomainRef, ChoiceKey, ChoiceKind, ChoiceScope, ChoiceTemplateRef, MemoryOrdering,
+    MemoryOrderingSource, RegisterId, ReservationAction,
 };
-use architectura_lang::RouteKind;
+use architectura_lang::{FileLoader, RegisterEnv, RouteKind};
 
 const X86_ATOMIC_EVENT: AtomicEventSpec = AtomicEventSpec::new(
     0,
@@ -38,7 +39,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn expected_binary(op: AtomicOp) -> String {
-    let ops = [
+    let mut ops = vec![
         MicroOpRef::EffAddr { dst: 0, op: 0 },
         MicroOpRef::ReadOp {
             dst: 1,
@@ -65,9 +66,36 @@ fn expected_binary(op: AtomicOp) -> String {
             b: 1,
             w: ImmExprRef::DstWidth,
         },
-        MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(4, &ops)))
+    let mut slots = 4;
+    if matches!(op, AtomicOp::And | AtomicOp::Or | AtomicOp::Xor) {
+        ops.extend([
+            MicroOpRef::Choice {
+                dst: 4,
+                w: ImmExprRef::Lit(1),
+                request: ChoiceTemplateRef {
+                    kind: ChoiceKind::ImplementationDefined,
+                    scope: ChoiceScope::MachineProfile,
+                    correlation: Some(ChoiceKey(8733)),
+                    domain: ChoiceDomainRef::Any,
+                },
+            },
+            MicroOpRef::Const {
+                dst: 5,
+                val: ImmExprRef::Lit(0),
+                w: ImmExprRef::Lit(1),
+            },
+            MicroOpRef::WriteRegCond {
+                reg: RegRef::Named(RegisterId::flag(3, 0)),
+                src: 5,
+                cond: 4,
+                w: ImmExprRef::Lit(1),
+            },
+        ]);
+        slots = 6;
+    }
+    ops.push(MicroOpRef::Return(EffectSpecRef::FallThrough));
+    format!("{}", display_sem_program(&SemProgramRef::new(slots, &ops)))
 }
 
 fn expected_not() -> String {
@@ -222,11 +250,14 @@ fn assert_rmw(
 
 #[test]
 fn atomic_alu_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/atomic_alu.asem"))
-        .expect("read atomic_alu.asem");
-    let generated = architectura_lang::compile_to_rust("atomic_alu.asem", &source)
-        .unwrap_or_else(|d| panic!("atomic_alu.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/atomic_alu.asem");
+    let source = std::fs::read_to_string(&path).expect("read atomic_alu.asem");
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "atomic_alu.asem",
+        &source,
+        &FileLoader::new("atomic_alu.asem", &path),
+    )
+    .unwrap_or_else(|d| panic!("atomic_alu.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -236,18 +267,22 @@ fn atomic_alu_asem_reproduces_checked_in_module() {
 
 #[test]
 fn atomic_alu_routes_match_handwritten_streams_and_event_contract() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/atomic_alu.asem"))
-        .expect("read atomic_alu.asem");
-    let unit = architectura_lang::compile("atomic_alu.asem", &source)
-        .unwrap_or_else(|d| panic!("atomic_alu.asem must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/atomic_alu.asem");
+    let source = std::fs::read_to_string(&path).expect("read atomic_alu.asem");
+    let unit = architectura_lang::compile_with_loader(
+        "atomic_alu.asem",
+        &source,
+        &RegisterEnv::new(),
+        &FileLoader::new("atomic_alu.asem", &path),
+    )
+    .unwrap_or_else(|d| panic!("atomic_alu.asem must compile and verify:\n{}", d.render()));
 
     let expected = [
         ("ADD", AtomicOp::Add, 4, 2, expected_binary(AtomicOp::Add)),
         ("SUB", AtomicOp::Sub, 4, 2, expected_binary(AtomicOp::Sub)),
-        ("AND", AtomicOp::And, 4, 2, expected_binary(AtomicOp::And)),
-        ("OR", AtomicOp::Or, 4, 2, expected_binary(AtomicOp::Or)),
-        ("XOR", AtomicOp::Xor, 4, 2, expected_binary(AtomicOp::Xor)),
+        ("AND", AtomicOp::And, 6, 2, expected_binary(AtomicOp::And)),
+        ("OR", AtomicOp::Or, 6, 2, expected_binary(AtomicOp::Or)),
+        ("XOR", AtomicOp::Xor, 6, 2, expected_binary(AtomicOp::Xor)),
         ("NOT", AtomicOp::Not, 3, 2, expected_not()),
         ("NEG", AtomicOp::Neg, 4, 2, expected_neg()),
         (

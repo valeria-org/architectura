@@ -1,11 +1,14 @@
 language asem 1.0;
 module x86.blend_sse;
+import "avx_activation.asem";
 
 // Immediate SIMD blends. These templates reproduce the former blend_sse! and
 // blend_avx! streams from archsem-x86/src/programs.rs exactly, including the
 // seven allocated slots and the per-lane immediate selection.
 
 template blend_sse(elem_bits: width, lanes: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src1 = read operand 0 : bits<128>;
     let src2 = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -21,6 +24,7 @@ template blend_sse(elem_bits: width, lanes: width) {
 }
 
 template blend_avx(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -36,6 +40,7 @@ template blend_avx(elem_bits: width, log2_lanes: width) {
 }
 
 template blend_avx_word() {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -67,6 +72,11 @@ form PBLENDW_XMM_XMMM128_IMM8 for PBLENDW {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form BLENDPS_XMM_XMMM128_IMM8 for BLENDPS {
     decoder "Blendps_xmm_xmmm128_imm8";
@@ -77,6 +87,11 @@ form BLENDPS_XMM_XMMM128_IMM8 for BLENDPS {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form BLENDPD_XMM_XMMM128_IMM8 for BLENDPD {
     decoder "Blendpd_xmm_xmmm128_imm8";
@@ -87,6 +102,11 @@ form BLENDPD_XMM_XMMM128_IMM8 for BLENDPD {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VPBLENDD_XMM_XMM_XMMM128_IMM8 for VPBLENDD {
     decoder "VEX_Vpblendd_xmm_xmm_xmmm128_imm8";
@@ -98,6 +118,12 @@ form VPBLENDD_XMM_XMM_XMMM128_IMM8 for VPBLENDD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPBLENDD_YMM_YMM_YMMM256_IMM8 for VPBLENDD {
     decoder "VEX_Vpblendd_ymm_ymm_ymmm256_imm8";
@@ -109,6 +135,12 @@ form VPBLENDD_YMM_YMM_YMMM256_IMM8 for VPBLENDD {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDPS_XMM_XMM_XMMM128_IMM8 for VBLENDPS {
     decoder "VEX_Vblendps_xmm_xmm_xmmm128_imm8";
@@ -120,6 +152,12 @@ form VBLENDPS_XMM_XMM_XMMM128_IMM8 for VBLENDPS {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDPS_YMM_YMM_YMMM256_IMM8 for VBLENDPS {
     decoder "VEX_Vblendps_ymm_ymm_ymmm256_imm8";
@@ -131,6 +169,12 @@ form VBLENDPS_YMM_YMM_YMMM256_IMM8 for VBLENDPS {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDPD_XMM_XMM_XMMM128_IMM8 for VBLENDPD {
     decoder "VEX_Vblendpd_xmm_xmm_xmmm128_imm8";
@@ -142,6 +186,12 @@ form VBLENDPD_XMM_XMM_XMMM128_IMM8 for VBLENDPD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDPD_YMM_YMM_YMMM256_IMM8 for VBLENDPD {
     decoder "VEX_Vblendpd_ymm_ymm_ymmm256_imm8";
@@ -153,6 +203,12 @@ form VBLENDPD_YMM_YMM_YMMM256_IMM8 for VBLENDPD {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPBLENDW_XMM_XMM_XMMM128_IMM8 for VPBLENDW {
     decoder "VEX_Vpblendw_xmm_xmm_xmmm128_imm8";
@@ -164,6 +220,12 @@ form VPBLENDW_XMM_XMM_XMMM128_IMM8 for VPBLENDW {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPBLENDW_YMM_YMM_YMMM256_IMM8 for VPBLENDW {
     decoder "VEX_Vpblendw_ymm_ymm_ymmm256_imm8";
@@ -175,4 +237,10 @@ form VPBLENDW_YMM_YMM_YMMM256_IMM8 for VPBLENDW {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

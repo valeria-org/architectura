@@ -502,6 +502,61 @@ opaque intrinsic rsm_state {
     };
 }
 
+fault RSM_UNAVAILABLE = "#UD" trigger undefined class fault;
+
+// Bits 0–3 describe SMM, active VMX, VMX non-root, and the effective SVM
+// instruction intercept (including guest mode).
+opaque intrinsic rsm_context {
+    identity: "x86.rsm.context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Intercepts exit without reading SMRAM (VMX reason 17 or SVM code 0x73).
+// Otherwise the service validates and restores the hidden SMRAM save map,
+// including interrupt-blocking state, and handles shutdown if that map is
+// invalid. The output is the full destination IP on any successful transfer,
+// regardless of the address size of the instruction running in SMM.
+opaque intrinsic rsm_effect {
+    identity: "x86.rsm.effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags, registers, memory, faults, control);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 // A 32-bit status in EAX, committed as a 32-bit GPR result.
 fragment write_status_eax(status: value) {
     static if long_mode {
@@ -632,6 +687,26 @@ template rsm() {
     jump indirect(target) mode dynamic;
 }
 
+template rsm_arch() {
+    opaque (state) = rsm_context() : bits<4>;
+    let in_smm = snapshot(state[0:0]) : bits<1>;
+    let vmx = snapshot(state[1:1]) : bits<1>;
+    let nonroot = snapshot(state[2:2]) : bits<1>;
+    let svm_exit = snapshot(state[3:3]) : bits<1>;
+    let outside_smm = unop not(in_smm) : bits<1>;
+    let vmx_root = binop andnot(vmx, nonroot) : bits<1>;
+    let unavailable = binop or(outside_smm, vmx_root) : bits<1>;
+    // SVM can intercept a guest RSM outside SMM. VMX first requires SMM.
+    let undefined = binop andnot(unavailable, svm_exit) : bits<1>;
+    fault RSM_UNAVAILABLE when undefined;
+
+    let vmx_exit = binop and(in_smm, nonroot) : bits<1>;
+    let address = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (target) = rsm_effect(vmx_exit, svm_exit, address, length) : bits<64>;
+    jump indirect(target) mode dynamic;
+}
+
 program ENCLS route "ENCLS" = encls();
 program ENCLU route "ENCLU" = enclu();
 program ENCLV route "ENCLV" = enclv();
@@ -649,6 +724,7 @@ program RMPQUERY route "RMPQUERY" = rmpquery();
 program PCONFIG route "PCONFIG" = pconfig();
 program PBNDKB route "PBNDKB" = pbndkb();
 program RSM route "RSM" = rsm();
+program RSM_ARCH route "RSM.arch" = rsm_arch();
 
 // SGX leaf instructions: EAX selects the leaf, RBX/RCX/RDX (address width) carry
 // its parameters. ENCLS/ENCLV conservatively clobber exactly those four GPRs and

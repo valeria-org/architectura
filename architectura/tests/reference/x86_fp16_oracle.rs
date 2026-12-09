@@ -10,10 +10,8 @@
 //! rounding points, NaN-preserving negation, the compare predicate table and
 //! MXCSR status folding — rather than the arithmetic itself.
 //!
-//! The same oracle answers the `{er}` SCALEF primitives (`x86.vscalef{ph,ps,pd}.er`)
-//! for finite operands whose `2^floor(src2)` is representable, rounding by the
-//! `rounding_control` selector the program hands it; the `{er}` tests pin the
-//! expected bits per rounding mode by hand.
+//! The SCALEF `{er}` cases check the expected bits for each rounding mode
+//! against the lifted DSL.
 
 use architectura::reference::softfloat::{
     fused_multiply_add, FloatFormat, FmaSigns, FpControl, NanPropagation, Rounding, SubnormalPolicy,
@@ -40,13 +38,12 @@ const MXCSR_DEFAULT: u64 = 0x1f80;
 const MXCSR_IE: u64 = 1 << 0;
 const MXCSR_PE: u64 = 1 << 5;
 
-/// Each EVEX `{er}` rounding control, the oracle rounding it names, and the
-/// `embedded_rounding` selector a program hands an opaque primitive for it.
-const EMBEDDED_ROUNDINGS: [(RoundingControl, Rounding, u64); 4] = [
-    (RoundingControl::RoundToNearest, Rounding::NearestEven, 0),
-    (RoundingControl::RoundDown, Rounding::TowardNegative, 1),
-    (RoundingControl::RoundUp, Rounding::TowardPositive, 2),
-    (RoundingControl::RoundTowardZero, Rounding::TowardZero, 3),
+/// Each EVEX `{er}` rounding control and the oracle rounding it names.
+const EMBEDDED_ROUNDINGS: [(RoundingControl, Rounding); 4] = [
+    (RoundingControl::RoundToNearest, Rounding::NearestEven),
+    (RoundingControl::RoundDown, Rounding::TowardNegative),
+    (RoundingControl::RoundUp, Rounding::TowardPositive),
+    (RoundingControl::RoundTowardZero, Rounding::TowardZero),
 ];
 
 // ───────────────────────────── oracle ─────────────────────────────
@@ -156,8 +153,6 @@ fn k(index: u32) -> RegisterDesc {
 #[derive(Default)]
 struct Binary16Oracle {
     concrete: ConcreteEnvironment,
-    /// `(identity, rounding selector)` of every `{er}` SCALEF primitive call.
-    scalef_calls: Vec<(String, u64)>,
 }
 
 impl Binary16Oracle {
@@ -223,59 +218,7 @@ impl OpaqueEnvironment for Binary16Oracle {
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<Vec<BitVector>, EnvironmentError> {
-        let identity = invocation.descriptor.identity.name.as_str();
-        let element = match identity {
-            "x86.vscalefph.er" => 16,
-            "x86.vscalefps.er" => 32,
-            "x86.vscalefpd.er" => 64,
-            _ => return self.concrete.invoke_opaque(invocation),
-        };
-        let format = match element {
-            16 => FloatFormat::BINARY16,
-            32 => FloatFormat::BINARY32,
-            _ => FloatFormat::BINARY64,
-        };
-        let refuse = |detail: &str| EnvironmentError::unsupported("scalef oracle", detail);
-        let [source, scale, selector] = invocation.arguments else {
-            return Err(refuse("expects (src1, src2, rounding_control)"));
-        };
-        let round = match selector.low_u64() {
-            0 => Rounding::NearestEven,
-            1 => Rounding::TowardNegative,
-            2 => Rounding::TowardPositive,
-            3 => Rounding::TowardZero,
-            _ => {
-                return Err(refuse(
-                    "the {er} path must carry a static rounding selector",
-                ))
-            }
-        };
-        self.scalef_calls
-            .push((identity.to_owned(), selector.low_u64()));
-        let lanes = source.bits() / element;
-        let mut result = vec![0u64; usize::from(source.bits()).div_ceil(64)];
-        for lane in 0..lanes {
-            let exponent = float_value(lane_bits(scale, element, lane), element)
-                .filter(|value| value.is_finite())
-                .ok_or_else(|| refuse("finite scale operands only"))?
-                .floor();
-            let factor = power_of_two(element, exponent)
-                .ok_or_else(|| refuse("2^floor(src2) must be representable"))?;
-            // The product is never an exact zero here, so the addend's sign
-            // cannot show through.
-            let (value, _) = fused_multiply_add(
-                format,
-                lane_bits(source, element, lane),
-                factor,
-                1 << (element - 1),
-                FmaSigns::ADD,
-                control(round),
-            );
-            set_lane_bits(&mut result, element, lane, value);
-        }
-        BitVector::from_limbs(source.bits(), &result)
-            .map(|value| vec![value])
-            .map_err(|error| EnvironmentError::failure("scalef oracle", error.to_string()))
+        self.concrete.invoke_opaque(invocation)
     }
 }
 
@@ -292,38 +235,6 @@ fn lane_bits(value: &BitVector, element: u16, lane: u16) -> u64 {
 fn set_lane_bits(limbs: &mut [u64], element: u16, lane: u16, value: u64) {
     let offset = usize::from(element) * usize::from(lane);
     limbs[offset / 64] |= value << (offset % 64);
-}
-
-/// The value of a binary16/32/64 encoding.
-fn float_value(bits: u64, element: u16) -> Option<f64> {
-    match element {
-        16 => Some(decode16(bits).3),
-        32 => Some(f64::from(f32::from_bits(bits as u32))),
-        64 => Some(f64::from_bits(bits)),
-        _ => None,
-    }
-}
-
-/// The binary16/32/64 encoding of `2^exponent`, when it is representable as a
-/// normal or subnormal.
-fn power_of_two(element: u16, exponent: f64) -> Option<u64> {
-    let (fraction_bits, bias) = match element {
-        16 => (10i64, 15i64),
-        32 => (23, 127),
-        64 => (52, 1023),
-        _ => return None,
-    };
-    let biased = exponent as i64 + bias;
-    let max_biased = (1i64 << (i64::from(element) - fraction_bits - 1)) - 2;
-    if biased > max_biased {
-        None
-    } else if biased >= 1 {
-        Some((biased as u64) << fraction_bits)
-    } else if biased > -fraction_bits {
-        Some(1 << (fraction_bits + biased - 1))
-    } else {
-        None
-    }
 }
 
 impl FloatingPointEnvironment for Binary16Oracle {
@@ -762,7 +673,7 @@ fn fp16_scalar_er_arithmetic_rounds_by_the_encoded_rc() {
     ];
     for (code, a, b, op) in cases {
         let mut outcomes = Vec::new();
-        for (rc, round, _) in EMBEDDED_ROUNDINGS {
+        for (rc, round) in EMBEDDED_ROUNDINGS {
             let bytes = encode_er(code, [Register::XMM1, Register::XMM2, Register::XMM3], rc);
             let src1 = [
                 a as u16, 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777,
@@ -806,7 +717,7 @@ fn fp16_scalar_er_arithmetic_rounds_by_the_encoded_rc() {
 fn vfmadd213sh_er_rounds_once_by_the_encoded_rc() {
     let (dest, src2, src3) = (0x3c01, 0x3c01, 0x1001);
     let mut outcomes = Vec::new();
-    for (rc, round, _) in EMBEDDED_ROUNDINGS {
+    for (rc, round) in EMBEDDED_ROUNDINGS {
         let bytes = encode_er(
             Code::EVEX_Vfmadd213sh_xmm_k1z_xmm_xmmm16_er,
             [Register::XMM1, Register::XMM2, Register::XMM3],
@@ -855,7 +766,7 @@ fn vaddph_zmm_er_rounds_every_lane_by_the_encoded_rc() {
     let src2: Vec<u64> = (0..32)
         .map(|lane| if lane % 4 < 2 { 0x1001 } else { 0x9001 })
         .collect();
-    for (rc, round, _) in EMBEDDED_ROUNDINGS {
+    for (rc, round) in EMBEDDED_ROUNDINGS {
         let bytes = encode_er(
             Code::EVEX_Vaddph_zmm_k1z_zmm_zmmm512b16_er,
             [Register::ZMM1, Register::ZMM2, Register::ZMM3],
@@ -889,7 +800,6 @@ fn vaddph_zmm_er_rounds_every_lane_by_the_encoded_rc() {
 /// under `[RN, RD, RU, RZ]`.
 struct ScalefCase {
     element: u16,
-    identity: &'static str,
     scale: u64,
     sources: [u64; 4],
     expected: [[u64; 4]; 4],
@@ -900,7 +810,6 @@ fn scalef_cases() -> [ScalefCase; 3] {
         // 2^-20 = 16 binary16 subnormal steps: 16.75, -16.75, 16.5, -16.5.
         ScalefCase {
             element: 16,
-            identity: "x86.vscalefph.er",
             scale: 0xcd00, // -20.0
             sources: [0x3c30, 0xbc30, 0x3c20, 0xbc20],
             expected: [
@@ -913,7 +822,6 @@ fn scalef_cases() -> [ScalefCase; 3] {
         // 2^-140 = 512 binary32 subnormal steps: 512.75, -512.75, 512.5, -512.5.
         ScalefCase {
             element: 32,
-            identity: "x86.vscalefps.er",
             scale: u64::from((-140.0f32).to_bits()),
             sources: [0x3f80_3000, 0xbf80_3000, 0x3f80_2000, 0xbf80_2000],
             expected: [
@@ -926,7 +834,6 @@ fn scalef_cases() -> [ScalefCase; 3] {
         // 2^-1060 = 2^14 binary64 subnormal steps: ±(2^14 + 0.75), ±(2^14 + 0.5).
         ScalefCase {
             element: 64,
-            identity: "x86.vscalefpd.er",
             scale: (-1060.0f64).to_bits(),
             sources: [
                 0x3ff0_0030_0000_0000,
@@ -956,8 +863,6 @@ fn scalef_cases() -> [ScalefCase; 3] {
 
 /// VSCALEF{SH,SS,SD} and VSCALEF{PH,PS,PD} zmm with `{er}`: the result is
 /// rounded by the encoded RC in every lane, and nothing reaches MXCSR.
-/// The FP16 forms still hand the selector to an opaque primitive; FP32/64
-/// compute the result directly in the DSL.
 #[test]
 fn vscalef_er_rounds_by_the_encoded_rc() {
     for case in scalef_cases() {
@@ -975,7 +880,7 @@ fn vscalef_er_rounds_by_the_encoded_rc() {
                 Code::EVEX_Vscalefpd_zmm_k1z_zmm_zmmm512b64_er,
             ),
         };
-        for (mode, (rc, _, selector)) in EMBEDDED_ROUNDINGS.into_iter().enumerate() {
+        for (mode, (rc, _)) in EMBEDDED_ROUNDINGS.into_iter().enumerate() {
             // Scalar: lane 0 per source value; SRC1's upper lanes pass through.
             for (index, source) in case.sources.iter().enumerate() {
                 let bytes = encode_er(scalar, [Register::XMM1, Register::XMM2, Register::XMM3], rc);
@@ -1006,14 +911,6 @@ fn vscalef_er_rounds_by_the_encoded_rc() {
                     read(&mut environment, mxcsr_register()).low_u64(),
                     MXCSR_DEFAULT
                 );
-                if case.element == 16 {
-                    assert_eq!(
-                        environment.scalef_calls,
-                        [(case.identity.to_owned(), selector)]
-                    );
-                } else {
-                    assert!(environment.scalef_calls.is_empty());
-                }
             }
             // Packed zmm: lane i scales sources[i % 4].
             let lanes = usize::from(512 / case.element);
@@ -1041,14 +938,6 @@ fn vscalef_er_rounds_by_the_encoded_rc() {
                 read(&mut environment, mxcsr_register()).low_u64(),
                 MXCSR_DEFAULT
             );
-            if case.element == 16 {
-                assert_eq!(
-                    environment.scalef_calls,
-                    [(case.identity.to_owned(), selector)]
-                );
-            } else {
-                assert!(environment.scalef_calls.is_empty());
-            }
         }
     }
 }

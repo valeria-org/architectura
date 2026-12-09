@@ -2,6 +2,23 @@ language asem 1.0;
 module x86.mxcsr;
 import "choices.asem";
 import "registers.asem";
+import "avx_activation.asem";
+
+// Intel SDM Vol. 2A, type 5 exceptions. VEX forms use the XSAVE enables.
+fragment mxcsr_require_enabled(vex: const) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+    }
+}
+
+// XGETBV(1), XSAVEC and XSAVES include noninitial MXCSR when SSE is selected.
+fragment xstate_mxcsr_noninitial(sse_selected: bits<1>) -> (noninitial_sse) {
+    let mxcsr = read reg MXCSR : bits<32>;
+    let noninitial = cmp ne(mxcsr, (const 0x1f80 : bits<32>));
+    let noninitial_sse = binop and(sse_selected, noninitial) : bits<1>;
+}
 
 // MXCSR <- m32, preserving the address/load/write order, with the reserved-bit
 // check ahead of the architectural write.
@@ -13,11 +30,10 @@ import "registers.asem";
 // misaligned-SSE mode (MXCSR.MM): CPUs with CPUID MisAlignSse report it in
 // MXCSR_MASK (0x0002FFFF) and accept it; Intel reserves it (mask bit clear),
 // so it is admitted exactly when the capability mask admits it. The
-// legacy-SSE alignment guard reads it as its waiver. CPU/OS activation faults
-// (#UD/#NM) remain the named environmental boundary in the coverage audit.
-template load_mxcsr() {
-    let addr = effective_address operand 0;
-    let value = load(addr) : bits<32>;
+// legacy-SSE alignment guard reads it as its waiver.
+template load_mxcsr(vex: width) {
+    expand mxcsr_require_enabled(vex);
+    let value = read operand 0 : bits<32>;
     let cpu_mask = read reg MXCSR_MASK : bits<32>;
     let low_mask = const 196607 : bits<32>;
     let valid_mask = binop and(cpu_mask, low_mask) : bits<32>;
@@ -31,20 +47,10 @@ template load_mxcsr() {
     finish fallthrough;
 }
 
-// m32 <- MXCSR, preserving the exact address/read/store slot order.
-//
-// stmxcsr.pdf: "The reserved bits in the MXCSR register are stored as 0s." The
-// stored image is therefore not the raw register: bits 31:16 are masked off
-// on the way out. LDMXCSR faults on those bits, but it is not the only writer —
-// FXRSTOR/XRSTOR load MXCSR from a memory image, and the architectural reset
-// value is not this model's to assume — so the guarantee has to be expressed
-// here rather than inferred from what else may have written the register.
-//
-// Bit 6 (DAZ) is validated against the explicit CPU mask by `load_mxcsr`.
-// Bit 17 (AMD MXCSR.MM) is a defined bit exactly where the CPU mask admits it,
-// so it is stored under that same capability mask and as 0 elsewhere.
-template store_mxcsr() {
-    let addr = effective_address operand 0;
+// m32 <- MXCSR. Reserved bits store as zero. AMD MXCSR.MM, bit 17, is
+// defined only when the CPU mask advertises it.
+template store_mxcsr(vex: width) {
+    expand mxcsr_require_enabled(vex);
     let value = read reg MXCSR : bits<32>;
     let cpu_mask = read reg MXCSR_MASK : bits<32>;
     let mm_bit = const 131072 : bits<32>;
@@ -52,14 +58,14 @@ template store_mxcsr() {
     let low_mask = const 65535 : bits<32>;
     let defined_mask = binop or(low_mask, mm_admitted) : bits<32>;
     let stored = binop and(value, defined_mask) : bits<32>;
-    store(addr, stored);
+    write operand 0 <- stored;
     finish fallthrough;
 }
 
-program LDMXCSR  route "LDMXCSR"  = load_mxcsr();
-program VLDMXCSR route "VLDMXCSR" = load_mxcsr();
-program STMXCSR  route "STMXCSR"  = store_mxcsr();
-program VSTMXCSR route "VSTMXCSR" = store_mxcsr();
+program LDMXCSR  route "LDMXCSR"  = load_mxcsr(0);
+program VLDMXCSR route "VLDMXCSR" = load_mxcsr(1);
+program STMXCSR  route "STMXCSR"  = store_mxcsr(0);
+program VSTMXCSR route "VSTMXCSR" = store_mxcsr(1);
 
 form LDMXCSR_M32 for LDMXCSR {
     decoder "Ldmxcsr_m32";
@@ -68,6 +74,8 @@ form LDMXCSR_M32 for LDMXCSR {
     features(sse);
     lowering mxcsr_load;
     operand 0 read mem any : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg write system : bits<32>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
 }
@@ -78,6 +86,9 @@ form VLDMXCSR_M32 for VLDMXCSR {
     features(avx);
     lowering mxcsr_load;
     operand 0 read mem any : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
     implicit "MXCSR" reg write system : bits<32>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
 }
@@ -88,6 +99,8 @@ form STMXCSR_M32 for STMXCSR {
     features(sse);
     lowering mxcsr_store;
     operand 0 write mem any : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read system : bits<32>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
 }
@@ -98,6 +111,9 @@ form VSTMXCSR_M32 for VSTMXCSR {
     features(avx);
     lowering mxcsr_store;
     operand 0 write mem any : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
     implicit "MXCSR" reg read system : bits<32>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
 }
@@ -142,36 +158,40 @@ fault SIMD_FP_EXCEPTION = "#XM" trigger floating_point class fault;
 fault SIMD_FP_EXCEPTION_DISABLED = "#UD" trigger undefined class fault;
 
 // Intel SDM Vol. 1 §11.5.3.2 and AMD APM Vol. 4 §3.2. The caller passes
-// the union from active lanes, after applying each operation's exception
-// rules. An unmasked pre-computation exception prevents post-computation
-// status from becoming visible. Publish the sticky flags before delivering
-// the exception, then let the caller write its destination only on success.
+// the union from active lanes in MXCSR bit order and skips this under SAE.
+// An unmasked pre-computation exception prevents post-computation status
+// from becoming visible. Publish the sticky flags before delivering the
+// exception, then let the caller write its destination only on success.
+fragment commit_mxcsr_flags(flags: value) {
+    let control = read reg MXCSR : bits<32>;
+    let mask_offset = const 7 : bits<32>;
+    let masks = binop lshr(control, mask_offset) : bits<32>;
+    let unmasked = binop andnot(flags, masks) : bits<32>;
+    let pre_mask = const 7 : bits<32>;
+    let pre_flags = binop and(flags, pre_mask) : bits<32>;
+    let pre_unmasked = binop and(unmasked, pre_mask) : bits<32>;
+    let no_flags = const 0 : bits<32>;
+    let pre_fault = cmp ne(pre_unmasked, no_flags);
+    let any_fault = cmp ne(unmasked, no_flags);
+    let reported = select(pre_fault, pre_flags, flags);
+    let updated = binop or(control, reported) : bits<32>;
+    let cr4 = read reg CR4 : bits<64>;
+    let xm_bit = const 10 : bits<64>;
+    let cr4_xm = binop lshr(cr4, xm_bit) : bits<64>;
+    let enable_xm = trunc(cr4_xm) : bits<1>;
+    let raise_xm = binop and(any_fault, enable_xm) : bits<1>;
+    let raise_ud = binop andnot(any_fault, enable_xm) : bits<1>;
+    write reg MXCSR <- updated : bits<32>;
+    commit;
+    fault SIMD_FP_EXCEPTION when raise_xm;
+    fault SIMD_FP_EXCEPTION_DISABLED when raise_ud;
+}
+
 fragment complete_mxcsr_status(raised: value) {
     static if suppresses_all_exceptions {
     } else {
         expand mxcsr_status_bits(raised) -> (flags);
-        let control = read reg MXCSR : bits<32>;
-        let mask_offset = const 7 : bits<32>;
-        let masks = binop lshr(control, mask_offset) : bits<32>;
-        let unmasked = binop andnot(flags, masks) : bits<32>;
-        let pre_mask = const 7 : bits<32>;
-        let pre_flags = binop and(flags, pre_mask) : bits<32>;
-        let pre_unmasked = binop and(unmasked, pre_mask) : bits<32>;
-        let no_flags = const 0 : bits<32>;
-        let pre_fault = cmp ne(pre_unmasked, no_flags);
-        let any_fault = cmp ne(unmasked, no_flags);
-        let reported = select(pre_fault, pre_flags, flags);
-        let updated = binop or(control, reported) : bits<32>;
-        let cr4 = read reg CR4 : bits<64>;
-        let xm_bit = const 10 : bits<64>;
-        let cr4_xm = binop lshr(cr4, xm_bit) : bits<64>;
-        let enable_xm = trunc(cr4_xm) : bits<1>;
-        let raise_xm = binop and(any_fault, enable_xm) : bits<1>;
-        let raise_ud = binop andnot(any_fault, enable_xm) : bits<1>;
-        write reg MXCSR <- updated : bits<32>;
-        commit;
-        fault SIMD_FP_EXCEPTION when raise_xm;
-        fault SIMD_FP_EXCEPTION_DISABLED when raise_ud;
+        expand commit_mxcsr_flags(flags);
     }
 }
 
@@ -180,6 +200,18 @@ fragment complete_fp_to_integer_status(raised: value) {
     let conversion_flags = const 17 : bits<32>;
     let raised = binop and(raised, conversion_flags) : bits<32>;
     expand complete_mxcsr_status(raised);
+}
+
+// For unmasked overflow, Precision describes the rounded significand with
+// an unbounded exponent. The neutral status already includes Precision for
+// the masked overflow response.
+fragment simd_overflow_precision(status: value, overflow_masked: value, exact_significand: value) -> (corrected) {
+    let overflow = status[2:2];
+    let overflow_fault = binop andnot(overflow, overflow_masked) : bits<1>;
+    let clear_precision = binop and(overflow_fault, exact_significand) : bits<1>;
+    let precision = const 16 : bits<32>;
+    let without_precision = binop andnot(status, precision) : bits<32>;
+    let corrected = select(clear_precision, without_precision, status);
 }
 
 fragment simd_underflow_control() -> (underflow_masked, flush_subnormals) {

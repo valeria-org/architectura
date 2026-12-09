@@ -1,34 +1,161 @@
 language asem 1.0;
 module x86.cet_ibt;
 import "nop_family.asem";
+import "privilege.asem";
 
-// CET indirect-branch tracking markers ENDBR32 (F3 0F 1E FB) and ENDBR64
-// (F3 0F 1E FA). Source: Intel SDM Vol. 2A, "ENDBR32"/"ENDBR64", and Vol. 1,
-// ch. 18 "Control-flow Enforcement Technology".
-//
-// The SDM operation is
-//
-//     IF EndbranchEnabled(CPL) and the mode matches (ENDBR64: IA32_EFER.LMA = 1
-//        and CS.L = 1; ENDBR32: otherwise)
-//         IA32_{U,S}_CET.TRACKER  := IDLE   (U at CPL 3, S below)
-//         IA32_{U,S}_CET.SUPPRESS := 0
-//
-// with no flags affected and no exceptions in any mode. When IBT is disabled
-// at the current privilege, or the marker does not match the mode, the
-// instruction is a NOP.
-//
-// archsem models no IBT state: there is no TRACKER/SUPPRESS cell in the x86
-// manifest, and no indirect JMP/CALL moves a tracker to WAIT_FOR_ENDBRANCH.
-// Relative to the modelled state ENDBR therefore has no effect in any mode or
-// privilege, and the exact relation is a plain fall-through. What is left out
-// is the tracker itself: the TRACKER/SUPPRESS update above, and the #CP
-// (ENDBRANCH) raised when an indirect branch lands on anything else while IBT
-// is enabled. That fault belongs to the branch target, not to ENDBR, and
-// needs the same unmodelled tracker. The audit names it as the residual
-// missing architectural state rather than inventing a host-specific value.
+fault CET_IBT_MISSING_ENDBR = "#CP" trigger undefined class fault;
 
+// Intel SDM Vol. 1 §18.3 and Vol. 2A ENDBR32/ENDBR64. CPL 3 uses
+// IA32_U_CET; CPL 0–2 use IA32_S_CET. The guest supplies both registers.
+// The enable check excludes real-address and virtual-8086 modes, which
+// use 16-bit defaults. See Bochs cpu/cet.cc for the same state transitions.
+fragment cet_ibt_control_for(cpl: bits<16>) -> (user, control, cr4) {
+    let ring3 = const 3 : bits<16>;
+    let user = cmp eq(cpl, ring3);
+    let user_control = read reg IA32_U_CET : bits<64>;
+    let supervisor_control = read reg IA32_S_CET : bits<64>;
+    let control = select(user, user_control, supervisor_control);
+    let cr4 = read reg CR4 : bits<64>;
+}
+
+fragment cet_ibt_active() -> (user, control, enabled, cr4) {
+    let (cpl) = current_privilege();
+    let (user, control, cr4) = cet_ibt_control_for(cpl);
+    let enabled_control = binop and(cr4[CR4.CET], control[IA32_U_CET.ENDBR_EN]) : bits<1>;
+    static if mode16 {
+        let cr0 = read reg CR0 : bits<64>;
+        let flags = read reg RFLAGS_CONTROL : bits<64>;
+        let protected_mode = binop andnot(cr0[CR0.PE], flags[RFLAGS_CONTROL.VM]) : bits<1>;
+        let enabled = binop and(enabled_control, protected_mode) : bits<1>;
+    } else {
+        let enabled = snapshot(enabled_control) : bits<1>;
+    }
+}
+
+fragment cet_ibt_write_control(user: bits<1>, value: bits<64>, changed: bits<1>) {
+    let write_user = binop and(changed, user) : bits<1>;
+    let write_supervisor = binop andnot(changed, user) : bits<1>;
+    when write_user {
+        write reg IA32_U_CET <- value : bits<64>;
+    }
+    when write_supervisor {
+        write reg IA32_S_CET <- value : bits<64>;
+    }
+}
+
+// Use at completion of a successful near indirect CALL/JMP. The decoder
+// qualifies the 3E prefix by mode and prefix order, and NO_TRACK_EN controls
+// whether that prefix exempts this branch from entering WAIT_FOR_ENDBRANCH.
+fragment cet_ibt_arm_near(notrack: const) {
+    let (user, control, enabled, cr4) = cet_ibt_active();
+    let prefix = const notrack : bits<1>;
+    let exempt = binop and(prefix, control[IA32_U_CET.NO_TRACK_EN]) : bits<1>;
+    let track = binop andnot(enabled, control[IA32_U_CET.SUPPRESS]) : bits<1>;
+    let arm = binop andnot(track, exempt) : bits<1>;
+    let next = with control[IA32_U_CET.TRACKER] = (const 1 : bits<1>);
+    expand cet_ibt_write_control(user, next, arm);
+}
+
+// For successful protected-mode or IA-32e transfers which arm the target
+// privilege's tracker and clear its suppression, even if it was suppressed.
+fragment cet_ibt_arm_destination(cpl: bits<16>, transferred: bits<1>) {
+    let (user, control, cr4) = cet_ibt_control_for(cpl);
+    let enabled = binop and(cr4[CR4.CET], control[IA32_U_CET.ENDBR_EN]) : bits<1>;
+    let arm = binop and(transferred, enabled) : bits<1>;
+    let next = with control[IA32_U_CET.TRACKER] = (const 1 : bits<1>);
+    let next = with next[IA32_U_CET.SUPPRESS] = (const 0 : bits<1>);
+    expand cet_ibt_write_control(user, next, arm);
+}
+
+fragment cet_ibt_reset_active() {
+    let (user, control, enabled, cr4) = cet_ibt_active();
+    let next = with control[IA32_U_CET.TRACKER] = (const 0 : bits<1>);
+    let next = with next[IA32_U_CET.SUPPRESS] = (const 0 : bits<1>);
+    expand cet_ibt_write_control(user, next, enabled);
+}
+
+fragment cet_ibt_clear_endbr(marker64: const) {
+    static if long_mode {
+        static if marker64 {
+            expand cet_ibt_reset_active();
+        }
+    } else {
+        static if marker64 {
+        } else {
+            expand cet_ibt_reset_active();
+        }
+    }
+}
+
+// Intel SDM Vol. 1 §18.3.6 and Bochs cpu/cet.cc. The index width is
+// selected by the code mode and LA57, while the bitmap address width depends
+// on EFER.LMA. In particular, compatibility code indexes by low 32 bits of
+// LIP while accessing the bitmap with a 64-bit address. The guest-linear
+// memory access handles address preprocessing and paging at current CPL.
+fragment cet_ibt_legacy_page(control: bits<64>, cr4: bits<64>, lookup: bits<1>) -> (allowed) {
+    let lip = const insn_addr : bits<64>;
+    static if long_mode {
+        let la57 = cr4[12:12];
+        let index48 = zext(lip[47:15]) : bits<64>;
+        let index57 = zext(lip[56:15]) : bits<64>;
+        let index = select(la57, index57, index48);
+    } else {
+        let index = zext(lip[31:15]) : bits<64>;
+    }
+    let align = const 0xfffffffffffff000 : bits<64>;
+    let base = binop and(control, align) : bits<64>;
+    let address = binop add(base, index) : bits<64>;
+    static if long_mode {
+        let byte = load_cond linear(address, lookup) : bits<8>;
+    } else {
+        let ia32e = read reg EFER_LMA : bits<1>;
+        let legacy_lookup = binop andnot(lookup, ia32e) : bits<1>;
+        let compatibility_lookup = binop and(lookup, ia32e) : bits<1>;
+        let legacy_address = trunc(address) : bits<32>;
+        let legacy_byte = load_cond linear(legacy_address, legacy_lookup) : bits<8>;
+        let compatibility_byte = load_cond linear(address, compatibility_lookup) : bits<8>;
+        let byte = select(ia32e, compatibility_byte, legacy_byte);
+    }
+    let bit_index = zext(lip[14:12]) : bits<8>;
+    let shifted = binop lshr(byte, bit_index) : bits<8>;
+    let allowed = binop and(lookup, shifted[0:0]) : bits<1>;
+}
+
+// The instruction boundary calls this only for an ordinary target without
+// a mode-matching ENDBR. Fetch, target classification and higher-priority
+// boundary events precede the check. Use the already-linear, non-enclave
+// target address. A denied target or bitmap fault leaves the tracker waiting.
+fragment cet_ibt_check_target() {
+    let (user, control, enabled, cr4) = cet_ibt_active();
+    let waiting = binop and(enabled, control[IA32_U_CET.TRACKER]) : bits<1>;
+    let legacy = control[IA32_U_CET.LEG_IW_EN];
+    let lookup = binop and(waiting, legacy) : bits<1>;
+    let (allowed) = cet_ibt_legacy_page(control, cr4, lookup);
+    let missing = binop andnot(waiting, allowed) : bits<1>;
+    let endbranch = const 3 : bits<32>;
+    fault CET_IBT_MISSING_ENDBR when missing code endbranch;
+    let suppress = unop not(control[IA32_U_CET.SUPPRESS_DIS]) : bits<1>;
+    let next = with control[IA32_U_CET.TRACKER] = (const 0 : bits<1>);
+    let next = with next[IA32_U_CET.SUPPRESS] = suppress;
+    expand cet_ibt_write_control(user, next, allowed);
+}
+
+template endbr_ibt(marker64: width) {
+    expand cet_ibt_clear_endbr(marker64);
+    finish fallthrough;
+}
+
+template target_check() @fidelity(exact, error_codes) {
+    expand cet_ibt_check_target();
+    finish fallthrough;
+}
+
+// Default ENDBR routes preserve the fall-through without IBT state.
 program ENDBR32 route "ENDBR32" = no_effect();
 program ENDBR64 route "ENDBR64" = no_effect();
+program ENDBR32_IBT route "ENDBR32.ibt" = endbr_ibt(0);
+program ENDBR64_IBT route "ENDBR64.ibt" = endbr_ibt(1);
+program CET_IBT_TARGET_CHECK route "CET_IBT.target_check" = target_check();
 
 form ENDBR32 for ENDBR32 {
     decoder "Endbr32";

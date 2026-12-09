@@ -1,4 +1,4 @@
-//! Generated-module sync for the x86 BMI1 bit-extraction family (BEXTR, BZHI).
+//! Generated-module sync for the x86 bit-extraction family (BEXTR, BZHI).
 //!
 //! This file used to also pin each program's exact micro-op stream against the
 //! handwritten `SemProgram` it was ported from. That check retired when the flag
@@ -24,12 +24,14 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn bit_extract_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/bit_extract.asem"))
-        .expect("read bit_extract.asem");
-    let generated = architectura_lang::compile_to_rust("bit_extract.asem", &source).unwrap_or_else(
-        |diagnostics| panic!("bit_extract.asem must compile:\n{}", diagnostics.render()),
-    );
+    let path = repo_root().join("architectura/semantics/x86/bit_extract.asem");
+    let source = std::fs::read_to_string(&path).expect("read bit_extract.asem");
+    let loader = architectura_lang::FileLoader::new("bit_extract.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("bit_extract.asem", &source, &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!("bit_extract.asem must compile:\n{}", diagnostics.render())
+            });
 
     assert!(
         !generated.trim().is_empty(),
@@ -39,13 +41,18 @@ fn bit_extract_asem_reproduces_checked_in_module() {
 
 #[test]
 fn bit_extract_still_defines_exactly_two_programs() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/bit_extract.asem"))
-        .expect("read bit_extract.asem");
-    let unit =
-        architectura_lang::compile("bit_extract.asem", &source).unwrap_or_else(|diagnostics| {
-            panic!("bit_extract.asem must compile:\n{}", diagnostics.render())
-        });
+    let path = repo_root().join("architectura/semantics/x86/bit_extract.asem");
+    let source = std::fs::read_to_string(&path).expect("read bit_extract.asem");
+    let loader = architectura_lang::FileLoader::new("bit_extract.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "bit_extract.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| {
+        panic!("bit_extract.asem must compile:\n{}", diagnostics.render())
+    });
 
     let mut routes: Vec<&str> = unit
         .programs

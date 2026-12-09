@@ -52,8 +52,9 @@ fn fsin_stays_opaque_until_math_expansion() {
     assert!(compact_has_unary_opaque);
     assert!(expanded.ops.iter().any(|op| matches!(
         op,
-        architectura_core::vm::MicroOpRef::FpUnary {
+        architectura_core::vm::MicroOpRef::FpUnaryEx {
             op: FpUnOp::Sin,
+            status: Some(_),
             ..
         }
     )));

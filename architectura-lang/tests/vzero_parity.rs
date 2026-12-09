@@ -12,6 +12,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef, SemProgramRef};
 use architectura_core::{BuildPred, RegisterId};
 
+mod common;
+
 const VEC_BASE: u32 = 0x100;
 const LEGACY_AVX_VECTOR_REGS: u32 = 16;
 /// `ymm0-7` are written in every mode; the rest only in 64-bit mode.
@@ -83,13 +85,7 @@ fn each_program_is_the_exact_ordered_zero_stream() {
     let root = repo_root();
     let path = root.join("architectura/semantics/x86/vzero.asem");
     let source = std::fs::read_to_string(&path).unwrap();
-    let unit = architectura_lang::compile_with_loader(
-        "vzero.asem",
-        &source,
-        &architectura_lang::RegisterEnv::new(),
-        &architectura_lang::FileLoader::new("vzero.asem", &path),
-    )
-    .unwrap_or_else(|d| panic!("vzero.asem must compile:\n{}", d.render()));
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, width, upper) in [("VZEROUPPER", 384, true), ("VZEROALL", 512, false)] {
         let program = unit

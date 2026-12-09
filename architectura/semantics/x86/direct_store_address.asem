@@ -1,0 +1,32 @@
+language asem 1.0;
+module x86.direct_store_address;
+import "segmentation_arch.asem";
+
+fault DIRECT_STORE_UNALIGNED = "#GP" trigger alignment class fault;
+
+// MOVDIR64B and enqueue read an ordinary 64-byte block at any alignment.
+fragment read_direct_store_source() -> (data) {
+    static if long_mode {
+        expand long_linear_operand(1) -> (address);
+        let active = const 1 : bits<1>;
+        expand require_canonical_operand(1, address, active, 63);
+    }
+    let data = read operand 1 : bits<512>;
+}
+
+// MOVDIR64B, ENQCMD and ENQCMDS use the address-sized register offset
+// relative to ES. A segment override affects only the source operand.
+fragment resolve_direct_store_destination() -> (linear) {
+    let offset = read operand 0 : bits<operand_width(0)>;
+    let linear = segment_address es(offset) : bits<guest_addr_width> data bits<512> access write;
+    let error = const 0 : bits<32>;
+    static if long_mode {
+        let address = zext(linear) : bits<64>;
+        expand non_canonical(address) -> (noncanonical);
+        fault GP when noncanonical code error;
+    }
+    let low = trunc(linear) : bits<8>;
+    let within_line = binop and(low, (const 63 : bits<8>)) : bits<8>;
+    let unaligned = cmp ne(within_line, (const 0 : bits<8>));
+    fault DIRECT_STORE_UNALIGNED when unaligned code error;
+}

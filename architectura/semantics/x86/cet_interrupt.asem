@@ -1,0 +1,161 @@
+language asem 1.0;
+module x86.cet_interrupt;
+import "cet_far.asem";
+
+// Each IST entry is an ordinary qword in a system table, fetched as an
+// implicit supervisor access even if the interrupted program is at CPL 3.
+// The service owns the linear address checks and page permissions. A false
+// predicate performs no access and returns zero.
+opaque intrinsic cet_interrupt_read_ist_entry_if {
+    identity: "x86.shadow_stack.interrupt_ist_entry_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(64);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(1);
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// This phase belongs after the normal TSS stack-pointer fetch and before
+// the normal stack frame. The caller only uses it for IA-32e gates.
+fragment cet_interrupt_read_ist(destination_cpl: bits<8>, ist: bits<3>,
+                                transfer: bits<1>) -> (ist_ssp) {
+    let (active) = cet_far_shadow_active(destination_cpl, transfer);
+    let have_ist = cmp ne(ist, (const 0 : bits<3>));
+    let fetch = binop and(active, have_ist) : bits<1>;
+    let table = read reg IA32_INTERRUPT_SSP_TABLE_ADDR : bits<64>;
+    let index = zext(ist) : bits<64>;
+    let offset = binop shl(index, (const 3 : bits<64>)) : bits<64>;
+    let address = binop add(table, offset) : bits<64>;
+    opaque (ist_ssp) = cet_interrupt_read_ist_entry_if(address, fetch) : bits<64>;
+}
+
+// Intel SDM Vol. 2A INT n and Vol. 1 §18.2.3. As with far CALL,
+// acquire the token before publishing a frame. A later fault can leave the
+// destination token prematurely busy while architectural SSP stays old.
+fragment cet_interrupt_enter(source_cpl: bits<8>, destination_cpl: bits<8>,
+                             old_ss_dpl: bits<8>, old_cs: bits<16>, old_lip: bits<64>,
+                             source_vm86: bits<1>, ia32e: bits<1>, ist: bits<3>,
+                             ist_ssp: bits<64>, transfer: bits<1>)
+                             -> (next_ssp, load_shadow, saved_pl3_ssp, save_pl3) {
+    let (source_active) = cet_far_shadow_active(source_cpl, transfer);
+    let same_cpl = cmp eq(source_cpl, destination_cpl);
+    let from_user = cmp eq(source_cpl, (const 3 : bits<8>));
+    let cross_cpl = unop not(same_cpl) : bits<1>;
+    let user_exit = binop and(from_user, cross_cpl) : bits<1>;
+    let save_candidate = binop and(source_active, user_exit) : bits<1>;
+    let save_pl3 = binop andnot(save_candidate, source_vm86) : bits<1>;
+    let old_ssp = read reg SSP : bits<64>;
+    static if long_mode {
+        let (saved_pl3_ssp) = cet_canonicalize_cpuid_ssp(old_ssp);
+    } else {
+        let (canonical_pl3_ssp) = cet_canonicalize_cpuid_ssp(old_ssp);
+        let saved_pl3_ssp = select(ia32e, canonical_pl3_ssp, old_ssp);
+    }
+
+    let have_ist = cmp ne(ist, (const 0 : bits<3>));
+    let use_ist = binop and(ia32e, have_ist) : bits<1>;
+    let switch = binop or(cross_cpl, use_ist) : bits<1>;
+    let unchanged_stack = binop andnot(transfer, switch) : bits<1>;
+    // A same-CPL entry with no IST uses the current shadow stack.
+    expand cet_far_call_same(destination_cpl, old_cs, old_lip, ia32e, unchanged_stack)
+        -> (same_ssp, same_shadow);
+
+    let switched_stack = binop and(transfer, switch) : bits<1>;
+    let (acquire) = cet_far_shadow_active(destination_cpl, switched_stack);
+    let load_shadow = binop or(same_shadow, acquire) : bits<1>;
+    let (privilege_ssp) = cet_far_supervisor_ssp(destination_cpl);
+    let token = select(use_ist, ist_ssp, privilege_ssp);
+    let supervisor_source = cmp ne(old_ss_dpl, (const 3 : bits<8>));
+    let frame_needed = binop or(same_cpl, supervisor_source) : bits<1>;
+    let frame_allowed = binop andnot(frame_needed, source_vm86) : bits<1>;
+    let push_frame = binop and(acquire, frame_allowed) : bits<1>;
+    let frame_bottom = binop sub(token, (const 24 : bits<64>)) : bits<64>;
+    let separate_regions = cmp ne(token[63:5], frame_bottom[63:5]);
+    let frame_crosses_region = binop and(frame_allowed, separate_regions) : bits<1>;
+    let unaligned = cmp ne(token[2:0], (const 0 : bits<3>));
+    let invalid = binop or(unaligned, frame_crosses_region) : bits<1>;
+    let bad = binop and(acquire, invalid) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault CET_FAR_SHADOW_STACK when bad code error;
+    expand cet_far_check_low_ssp(token, ia32e, acquire);
+    let busy = binop or(token, (const 1 : bits<64>)) : bits<64>;
+    opaque (observed) = cet_far_shadow_token_exchange_if(token, token, busy, destination_cpl, ia32e, acquire) : bits<64>;
+    let mismatch = cmp ne(observed, token);
+    let bad_token = binop and(acquire, mismatch) : bits<1>;
+    fault CET_FAR_SHADOW_STACK when bad_token code error;
+    expand cet_far_write_frame(token, old_ssp, old_cs, old_lip, destination_cpl, ia32e, push_frame)
+        -> (frame_ssp);
+    let switched_ssp = select(push_frame, frame_ssp, token);
+    let next_ssp = select(switch, switched_ssp, same_ssp);
+}
+
+// IRET back to the same CPL, including CPL 3, restores a shadow frame. An
+// outer return to protected user code uses PL3_SSP instead. VM86 restores
+// neither, but still verifies the active supervisor SSP and frees its token.
+fragment cet_interrupt_iret(level: bits<8>, destination: bits<8>, cs: bits<16>,
+                            lip: bits<64>, ia32e: bits<1>, to64: bits<1>,
+                            to_vm86: bits<1>, transfer: bits<1>)
+                            -> (next_ssp, load_shadow, token_addr, release_token) {
+    let (source_active) = cet_far_shadow_active(level, transfer);
+    let (destination_active) = cet_far_shadow_active(destination, transfer);
+    let load_shadow = binop andnot(destination_active, to_vm86) : bits<1>;
+    let outer = cmp ne(level, destination);
+    let user = cmp eq(destination, (const 3 : bits<8>));
+    let outer_user = binop and(outer, user) : bits<1>;
+    let skip_frame = binop or(outer_user, to_vm86) : bits<1>;
+    let read_frame = binop andnot(source_active, skip_frame) : bits<1>;
+    let old_ssp = read reg SSP : bits<64>;
+    expand cet_far_check_frame_alignment(old_ssp, source_active);
+    expand cet_far_read_frame(old_ssp, cs, lip, read_frame) -> (previous, after);
+
+    let pl3_ssp = read reg IA32_PL3_SSP : bits<64>;
+    let next_ssp = select(outer_user, pl3_ssp, previous);
+    let restore_pl3 = binop and(load_shadow, outer_user) : bits<1>;
+    let pl3_misaligned = cmp ne(pl3_ssp[1:0], (const 0 : bits<2>));
+    let bad_pl3 = binop and(restore_pl3, pl3_misaligned) : bits<1>;
+    let error = const 2 : bits<32>;
+    fault CET_FAR_RETURN_MISMATCH when bad_pl3 code error;
+    expand cet_far_check_restored_ssp(next_ssp, to64, load_shadow);
+
+    // IA-32e same-CPL IRET attempts release when the restored pointer differs
+    // from the post-frame SSP. Legacy same-CPL IRET never releases a token.
+    let different_stack = cmp ne(previous, after);
+    let possible_ist = binop and(ia32e, different_stack) : bits<1>;
+    let same_cpl_release = binop and(read_frame, possible_ist) : bits<1>;
+    let privilege_release = binop or(outer, to_vm86) : bits<1>;
+    let should_release = binop or(privilege_release, same_cpl_release) : bits<1>;
+    let release_token = binop and(source_active, should_release) : bits<1>;
+    let token_addr = select(read_frame, after, old_ssp);
+}

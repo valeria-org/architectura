@@ -3,8 +3,69 @@ module x86.timestamp;
 import "privilege.asem";
 import "registers.asem";
 
+fault TIMESTAMP_GUEST_VC = "#VC" trigger software class fault;
+
+// Selector 0/1/2 denotes RDTSC/RDTSCP/RDPID. State bits 0..4 denote
+// VMX non-root, enable RDTSCP, RDTSC exiting, TSC offsetting and TSC
+// scaling. Bits 5..8 denote an SVM guest, its selected intercept,
+// encrypted state and effective ReflectVC. Bit 9 indicates an enclave
+// in which timestamp reads are unavailable.
+// The remaining outputs are the effective TSC multiplier and offset.
+// For SVM use a multiplier of 1<<32 without scaling, or use the protected
+// VMSA values when Secure TSC is active.
+opaque intrinsic timestamp_context {
+    identity: "x86.timestamp.context";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: (value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// An admitted RDTSC or RDTSCP samples the unscaled TSC. RDTSCP waits
+// for earlier instructions and loads before sampling TSC and TSC_AUX.
+// A nonzero exit reason restores host state and returns the host IP
+// without sampling. The second predicate denotes reflected SVM #VC.
+// A disabled read with zero exit reason has no effect.
+opaque intrinsic timestamp_effect {
+    identity: "x86.timestamp.effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, state_selector, predicate, address, value);
+    outputs: (value unknown, value unknown, control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 // RDTSC/RDTSCP are #GP(0) at CPL > 0 while CR4.TSD is set (virtual-8086 mode
-// counts as CPL 3); the check precedes every other effect.
+// counts as CPL 3). The flat routes check it before sampling.
 
 // RDTSC observes one architectural 64-bit timestamp and splits it into EDX:EAX.
 template rdtsc() {
@@ -37,16 +98,108 @@ template rdtscp() {
 }
 
 // RDPID reads IA32_TSC_AUX and writes the operand-selected GPR.
-template rdpid() {
+fragment read_processor_id() {
     let aux   = choose environment : bits<32>;
     let value = zext(aux) : bits<dst_width>;
     write operand 0 <- value;
+}
+
+template rdpid() {
+    expand read_processor_id();
+    finish fallthrough;
+}
+
+fragment timestamp_vmx_disabled(state: bits<64>) -> (unavailable) {
+    let vmx = state[0:0];
+    let enabled = state[1:1];
+    let unavailable = binop andnot(vmx, enabled) : bits<1>;
+}
+
+fragment virtual_timestamp(tsc: bits<64>, state: bits<64>, multiplier: bits<64>, offset: bits<64>) -> (value) {
+    let vmx_offset = binop and(state[0:0], state[3:3]) : bits<1>;
+    let vmx_scale = binop and(vmx_offset, state[4:4]) : bits<1>;
+    let svm = state[5:5];
+    let scaling = binop or(vmx_scale, svm) : bits<1>;
+    let offset_active = binop or(vmx_offset, svm) : bits<1>;
+    // Intel uses a 16.48 multiplier, AMD an 8.32 ratio. Both add the
+    // offset after scaling and keep the low 64 bits of the sum.
+    let product = binop mul_wide_u(tsc, multiplier) : bits<64>;
+    let scaled = select(vmx_scale, product[111:48], product[95:32]);
+    let base = select(scaling, scaled, tsc);
+    let guest_offset = select(offset_active, offset, (const 0 : bits<64>));
+    let value = binop add(base, guest_offset) : bits<64>;
+}
+
+template read_timestamp_arch(ordered: width) {
+    let selector = const ordered : bits<8>;
+    opaque (state, multiplier, offset) = timestamp_context(selector) : bits<64>;
+    static if ordered {
+        expand timestamp_vmx_disabled(state) -> (vmx_disabled);
+        let unavailable = binop or(vmx_disabled, state[9:9]) : bits<1>;
+        let vmx_reason = const 51 : bits<32>;
+        let svm_reason = const 0x87 : bits<32>;
+    } else {
+        let unavailable = state[9:9];
+        let vmx_reason = const 16 : bits<32>;
+        let svm_reason = const 0x6E : bits<32>;
+    }
+    fault UD when unavailable;
+    expand outside_ring0() -> (unprivileged);
+    let cr4 = read reg CR4 : bits<64>;
+    let denied = binop and(unprivileged, cr4[4:4]) : bits<1>;
+    let gp = binop andnot(denied, unavailable) : bits<1>;
+    fault PRIVILEGE_VIOLATION when gp code (const 0 : bits<32>);
+    let failed = binop or(unavailable, gp) : bits<1>;
+    let vmx_intercept = binop and(state[0:0], state[2:2]) : bits<1>;
+    let vmx_exit = binop andnot(vmx_intercept, failed) : bits<1>;
+    let svm_selected = binop and(state[5:5], state[6:6]) : bits<1>;
+    let svm_intercept = binop andnot(svm_selected, failed) : bits<1>;
+    let encrypted_intercept = binop and(svm_intercept, state[7:7]) : bits<1>;
+    let reflected = binop and(encrypted_intercept, state[8:8]) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, state[8:8]) : bits<1>;
+    fault TIMESTAMP_GUEST_VC when guest_vc code svm_reason;
+    let svm_exit = binop andnot(svm_intercept, guest_vc) : bits<1>;
+    let intercepted = binop or(vmx_exit, svm_exit) : bits<1>;
+    let blocked = binop or(failed, guest_vc) : bits<1>;
+    let blocked = binop or(blocked, intercepted) : bits<1>;
+    let completed = unop not(blocked) : bits<1>;
+    let reason = select(vmx_exit, vmx_reason, (const 0 : bits<32>));
+    let reason = select(svm_exit, svm_reason, reason);
+    let ip = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (tsc, aux, host_ip) = timestamp_effect(selector, completed, reason, reflected, ip, length) : bits<64>;
+    expand virtual_timestamp(tsc, state, multiplier, offset) -> (value);
+    let low = value[31:0];
+    let high = value[63:32];
+    when completed {
+        write reg RAX <- low : bits<32>;
+        write reg RDX <- high : bits<32>;
+    }
+    static if ordered {
+        let aux = trunc(aux) : bits<32>;
+        when completed {
+            write reg RCX <- aux : bits<32>;
+        }
+    }
+    branch intercepted to indirect(host_ip) mode dynamic;
+}
+
+template rdpid_arch() {
+    let selector = const 2 : bits<8>;
+    opaque (state, unused_multiplier, unused_offset) = timestamp_context(selector) : bits<64>;
+    expand timestamp_vmx_disabled(state) -> (unavailable);
+    fault UD when unavailable;
+    expand read_processor_id();
     finish fallthrough;
 }
 
 program RDTSC route "RDTSC" = rdtsc();
 program RDTSCP route "RDTSCP" = rdtscp();
 program RDPID route "RDPID" = rdpid();
+
+program RDTSC_ARCH route "RDTSC.arch" = read_timestamp_arch(0);
+program RDTSCP_ARCH route "RDTSCP.arch" = read_timestamp_arch(1);
+program RDPID_ARCH route "RDPID.arch" = rdpid_arch();
 
 form RDTSC_LEGACY for RDTSC {
     decoder "Rdtsc";

@@ -102,11 +102,25 @@ fn vector_memory_routes_keep_vsib_progress_and_lane_width_metadata() {
         .find(|program| program.route == "VPGATHERDD")
         .expect("VPGATHERDD present");
     let gather_text = format!("{}", display_sem_program(&gather.program.as_program()));
-    assert!(gather_text.contains("MemBase { dst: 0, op: 1 }"));
-    assert!(gather_text.contains("MemIndex { dst: 1, op: 1 }"));
+    for kind in ["MemBase", "MemIndex"] {
+        assert!(gather_text
+            .lines()
+            .any(|line| { line.contains(kind) && line.contains("op: 1 }") }));
+    }
     assert!(gather_text.contains("LoadCond"));
     assert!(gather_text.contains("Commit"));
     assert!(gather_text.contains("CanonicalPrefix"));
+    // A masked-off lane must not publish the destination or clear its upper bits.
+    assert!(gather_text.lines().any(|line| {
+        line.contains("WriteRegCond")
+            && line.contains("operand: 0")
+            && line.contains("extension: Preserve")
+    }));
+    assert!(gather_text.lines().any(|line| {
+        line.contains("WriteRegCond")
+            && line.contains("operand: 0")
+            && line.contains("extension: ZeroExtend")
+    }));
 
     let asymmetric_gather = unit
         .programs

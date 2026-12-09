@@ -965,9 +965,16 @@ form PCMPESTRI_XMM_XMMM128_IMM8 for PCMPESTRI {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RCX" reg write gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form PCMPESTRM_XMM_XMMM128_IMM8 for PCMPESTRM {
     decoder "Pcmpestrm_xmm_xmmm128_imm8";
@@ -978,9 +985,16 @@ form PCMPESTRM_XMM_XMMM128_IMM8 for PCMPESTRM {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
     implicit "VEC0" reg write vector : bits<128>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form PCMPISTRI_XMM_XMMM128_IMM8 for PCMPISTRI {
     decoder "Pcmpistri_xmm_xmmm128_imm8";
@@ -991,7 +1005,14 @@ form PCMPISTRI_XMM_XMMM128_IMM8 for PCMPISTRI {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RCX" reg write gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form PCMPISTRM_XMM_XMMM128_IMM8 for PCMPISTRM {
     decoder "Pcmpistrm_xmm_xmmm128_imm8";
@@ -1002,7 +1023,14 @@ form PCMPISTRM_XMM_XMMM128_IMM8 for PCMPISTRM {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "VEC0" reg write vector : bits<128>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 
 form VPCMPESTRI_XMM_XMMM128_IMM8 for VPCMPESTRI {
@@ -1014,9 +1042,16 @@ form VPCMPESTRI_XMM_XMMM128_IMM8 for VPCMPESTRI {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RCX" reg write gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<32>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 // pcmpestrm.pdf: "Note: In VEX.128 encoded versions, bits (MAXVL-1:128) of XMM0
 // are zeroed." The program writes the mask to XMM0[127:0] and zeroes the upper
@@ -1030,10 +1065,17 @@ form VPCMPESTRM_XMM_XMMM128_IMM8 for VPCMPESTRM {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
     implicit "VEC0" reg write vector : bits<128>;
     implicit "VEC0_UPPER" reg write vector : bits<384>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form VPCMPISTRI_XMM_XMMM128_IMM8 for VPCMPISTRI {
     decoder "VEX_Vpcmpistri_xmm_xmmm128_imm8";
@@ -1044,7 +1086,14 @@ form VPCMPISTRI_XMM_XMMM128_IMM8 for VPCMPISTRI {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RCX" reg write gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 // Same XMM0 upper-lane note as VPCMPESTRM above.
 form VPCMPISTRM_XMM_XMMM128_IMM8 for VPCMPISTRM {
@@ -1056,8 +1105,15 @@ form VPCMPISTRM_XMM_XMMM128_IMM8 for VPCMPISTRM {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "VEC0" reg write vector : bits<128>;
     implicit "VEC0_UPPER" reg write vector : bits<384>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 
 form PCMPESTRI64_XMM_XMMM128_IMM8 for PCMPESTRI64 {
@@ -1069,9 +1125,16 @@ form PCMPESTRI64_XMM_XMMM128_IMM8 for PCMPESTRI64 {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<64>;
     implicit "RCX" reg write gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form PCMPESTRM64_XMM_XMMM128_IMM8 for PCMPESTRM64 {
     decoder "Pcmpestrm64_xmm_xmmm128_imm8";
@@ -1082,9 +1145,16 @@ form PCMPESTRM64_XMM_XMMM128_IMM8 for PCMPESTRM64 {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<64>;
     implicit "VEC0" reg write vector : bits<128>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form VPCMPESTRI64_XMM_XMMM128_IMM8 for VPCMPESTRI64 {
     decoder "VEX_Vpcmpestri64_xmm_xmmm128_imm8";
@@ -1095,9 +1165,16 @@ form VPCMPESTRI64_XMM_XMMM128_IMM8 for VPCMPESTRI64 {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<64>;
     implicit "RCX" reg write gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }
 form VPCMPESTRM64_XMM_XMMM128_IMM8 for VPCMPESTRM64 {
     decoder "VEX_Vpcmpestrm64_xmm_xmmm128_imm8";
@@ -1108,8 +1185,15 @@ form VPCMPESTRM64_XMM_XMMM128_IMM8 for VPCMPESTRM64 {
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
     implicit "RAX" reg read gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<64>;
     implicit "VEC0" reg write vector : bits<128>;
     implicit "VEC0_UPPER" reg write vector : bits<384>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
 }

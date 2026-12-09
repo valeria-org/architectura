@@ -113,12 +113,8 @@ void x86_control() {
 
 void failures() {
     archsem::Lifter lifter(archsem::Arch::X86_64);
-    archsem::Result<archsem::Fragment> rdmsrlist = lifter.try_lift(
-        std::array<std::uint8_t, 4>{0xf2, 0x0f, 0x01, 0xc6}, 0);
-    CHECK(!rdmsrlist);
-    CHECK(rdmsrlist.status == archsem::Status::Unsupported);
-    CHECK(!rdmsrlist.message.empty());
-    CHECK(!rdmsrlist.value.has_value());
+    archsem::Fragment rdmsrlist = lifter.lift({0xf2, 0x0f, 0x01, 0xc6}, 0);
+    CHECK(rdmsrlist.control().kind() == archsem::ControlKind::Repeat);
 
     bool threw = false;
     try {
@@ -186,12 +182,12 @@ void function_cfg() {
     CHECK(branches == 1);
     CHECK(returns == 1);
 
-    // An unsupported instruction stops discovery; keep_partial returns the
-    // snapshot anyway.
-    const std::uint8_t bad[] = {0x90, 0xf2, 0x0f, 0x01, 0xc6};  // nop; rdmsrlist
+    // A truncated opcode stops discovery after the NOP. keep_partial returns
+    // the snapshot of the decoded prefix.
+    const std::uint8_t bad[] = {0x90, 0x0f};
     archsem::Result<archsem::Function> partial =
         lifter.try_lift_function(bad, 0x2000, 0x2000, /*keep_partial=*/true);
-    CHECK(partial.status == archsem::Status::Unsupported);
+    CHECK(partial.status == archsem::Status::DecodeFailed);
     CHECK(partial.value.has_value() && !partial.value->complete());
 }
 

@@ -33,9 +33,9 @@ use crate::{ast::RouteKind, lower::CompiledUnit};
 /// artifact schema because this is a unit-level container, not a single program.
 pub const ASEMC_FORMAT: &str = "archsem.asemc";
 
-/// Container revision. Bumped only on an incompatible framing change; the
-/// per-program payloads carry their own `archsem-core` schema version.
-pub const ASEMC_VERSION: u32 = 5;
+/// Container revision. Version 6 introduces compare-exchange failure writeback
+/// in its program bodies, which older readers would otherwise silently ignore.
+pub const ASEMC_VERSION: u32 = 6;
 
 /// One compiled program inside a package.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -629,7 +629,7 @@ struct archsem_optimize_options {
 typedef struct archsem_node {
     uint32_t kind;       /* ARCHSEM_NODE_* */
     uint32_t op;         /* kind-specific operation constant, see above */
-    const char *op_name; /* the operation's name ("Add", "Zext", "#GP"), or NULL */
+    const char *op_name; /* operation name or NULL; "writeback_on_failure" for that CMPXCHG policy */
     uint16_t bits;
     uint16_t reserved;
     uint32_t lane;

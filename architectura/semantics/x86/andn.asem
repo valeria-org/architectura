@@ -1,33 +1,47 @@
 language asem 1.0;
 module x86.andn;
+import "apx_activation.asem";
+import "bmi_flags.asem";
 
-// BMI1 ANDN: `dst = ~src1 & src2`.
-//
-// ANDN defines only ZF/SF from the result, clears CF/OF, and leaves AF/PF
-// unspecified. The binding/effect order mirrors the handwritten 9-slot
-// SemProgram that this source replaces.
-
-template andn() {
+// BMI1 ANDN sets ZF/SF from the result and clears CF/OF.
+template andn(apx: width, nf: width) {
+    static if apx {
+        expand require_apx();
+        static if operand_is_memory(2) {
+            let active = const 1 : bits<1>;
+            expand check_apx_memory_operand(2, active);
+        }
+    }
     let src1 = read operand 1 : bits<dst_width>;
     let src2 = read operand 2 : bits<dst_width>;
     let result = binop andnot(src2, src1) : bits<dst_width>;
     write operand 0 <- result;
-    // ANDN clears CF/OF, sets ZF/SF from the result, and leaves AF/PF
-    // unspecified — this is x86's logic-op rule, but with PF undefined
-    // instead of derived from the result, so it does not match the
-    // canonical `logic` recipe and lowers to the derived-bit sequence.
-    flags over(result: result, a: src1, b: src2) : bits<dst_width> {
-        carry     <- 0;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
+    static if nf {
+    } else {
+        static if apx {
+            let auxiliary = choose unspecified : bits<1>;
+            let parity_value = choose unspecified : bits<1>;
+        } else {
+            expand bmi_logic_undefined_flags(result) -> (auxiliary, parity_value);
+        }
+        flags over(result: result, a: src1, b: src2) : bits<dst_width> {
+            carry     <- 0;
+            zero      <- zf;
+            sign      <- sf;
+            overflow  <- 0;
+            aux_carry <- auxiliary;
+            parity    <- parity_value;
+        }
     }
     finish fallthrough;
 }
 
-program ANDN route "ANDN" = andn();
+program ANDN route "ANDN" = andn(0, 0);
+
+// Intel APX rev. 9 §6.8 and Table 4.5. VVVVV supplies the inverted source,
+// while ModRM.r/m supplies the second source.
+program APX_ANDN route "APX_ANDN" = andn(1, 0);
+program APX_ANDN_NF route "APX_ANDN_NF" = andn(1, 1);
 
 form ANDN_R32_R32_RM32 for ANDN {
     decoder "VEX_Andn_r32_r32_rm32";

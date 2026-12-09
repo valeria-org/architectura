@@ -2,7 +2,8 @@ language asem 1.0;
 module x86.vbroadcastss;
 import "vector_broadcast.asem";
 
-template vbroadcastss() {
+template vbroadcastss(evex: width) {
+    expand avx_require_state(evex);
     expand read_explicit_broadcast(32, 32, 5, 1) -> (source);
     let vector = vec_broadcast(source) lanes(32, shr(operand_width(0), 5));
     // VEX encodings carry no write mask and keep the plain full-width write;
@@ -15,9 +16,15 @@ template vbroadcastss() {
     finish fallthrough;
 }
 
-program VBROADCASTSS route "VBROADCASTSS" = vbroadcastss();
+program VBROADCASTSS route "VBROADCASTSS" = vbroadcastss(0);
+program VBROADCASTSS_EVEX route "VBROADCASTSS.evex" = vbroadcastss(1);
 
 form VBROADCASTSS_XMM_M32 for VBROADCASTSS {
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
     decoder "VEX_Vbroadcastss_xmm_m32";
     family vex;
     modes(32, 64);
@@ -27,6 +34,11 @@ form VBROADCASTSS_XMM_M32 for VBROADCASTSS {
     operand 1 read mem any : bits<32>;
 }
 form VBROADCASTSS_YMM_M32 for VBROADCASTSS {
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
     decoder "VEX_Vbroadcastss_ymm_m32";
     family vex;
     modes(32, 64);
@@ -36,6 +48,11 @@ form VBROADCASTSS_YMM_M32 for VBROADCASTSS {
     operand 1 read mem any : bits<32>;
 }
 form VBROADCASTSS_XMM_XMM for VBROADCASTSS {
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
     decoder "VEX_Vbroadcastss_xmm_xmm";
     family vex;
     modes(32, 64);
@@ -45,6 +62,11 @@ form VBROADCASTSS_XMM_XMM for VBROADCASTSS {
     operand 1 read reg vector : bits<32>;
 }
 form VBROADCASTSS_YMM_XMM for VBROADCASTSS {
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
     decoder "VEX_Vbroadcastss_ymm_xmm";
     family vex;
     modes(32, 64);
@@ -55,7 +77,12 @@ form VBROADCASTSS_YMM_XMM for VBROADCASTSS {
 }
 
 // EVEX/legacy/VEX realizations completing decoder-identity coverage.
-form EVEX_VBROADCASTSS_XMM_K1Z_XMMM32 for VBROADCASTSS {
+form EVEX_VBROADCASTSS_XMM_K1Z_XMMM32 for VBROADCASTSS_EVEX {
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
     decoder "EVEX_Vbroadcastss_xmm_k1z_xmmm32";
     family evex;
     modes(32, 64);
@@ -66,7 +93,12 @@ form EVEX_VBROADCASTSS_XMM_K1Z_XMMM32 for VBROADCASTSS {
     mask operand 0 : bits<64> zeroing optional;
     memory operand 1 read may_fault may_alias nonatomic;
 }
-form EVEX_VBROADCASTSS_YMM_K1Z_XMMM32 for VBROADCASTSS {
+form EVEX_VBROADCASTSS_YMM_K1Z_XMMM32 for VBROADCASTSS_EVEX {
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
     decoder "EVEX_Vbroadcastss_ymm_k1z_xmmm32";
     family evex;
     modes(32, 64);
@@ -77,7 +109,12 @@ form EVEX_VBROADCASTSS_YMM_K1Z_XMMM32 for VBROADCASTSS {
     mask operand 0 : bits<64> zeroing optional;
     memory operand 1 read may_fault may_alias nonatomic;
 }
-form EVEX_VBROADCASTSS_ZMM_K1Z_XMMM32 for VBROADCASTSS {
+form EVEX_VBROADCASTSS_ZMM_K1Z_XMMM32 for VBROADCASTSS_EVEX {
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
     decoder "EVEX_Vbroadcastss_zmm_k1z_xmmm32";
     family evex;
     modes(32, 64);

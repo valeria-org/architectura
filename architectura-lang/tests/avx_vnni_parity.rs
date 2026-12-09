@@ -14,6 +14,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -404,11 +406,12 @@ fn expected_sat_program(body: &'static [MicroOpRef<'static>], broadcast: bool) -
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_vnni.asem"))
-        .expect("read avx_vnni.asem");
-    let generated = architectura_lang::compile_to_rust("avx_vnni.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_vnni.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_vnni.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_vnni.asem");
+    let name = "avx_vnni.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -417,16 +420,20 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn each_route_preserves_the_exact_dot_product_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_vnni.asem"))
-        .expect("read avx_vnni.asem");
-    let unit = architectura_lang::compile("avx_vnni.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_vnni.asem must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_vnni.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_vnni.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, expected, products) in [
         ("VPDPWSSD", expected_word(BinOp::Add), 2),
+        ("VPDPWSSD.evex", expected_word(BinOp::Add), 2),
         (
             "VPDPBUSD",
+            expected_bytes(Extension::Unsigned, Extension::Signed, BinOp::Add, true),
+            4,
+        ),
+        (
+            "VPDPBUSD.evex",
             expected_bytes(Extension::Unsigned, Extension::Signed, BinOp::Add, true),
             4,
         ),
@@ -486,7 +493,23 @@ fn each_route_preserves_the_exact_dot_product_stream() {
             2,
         ),
         (
+            "VPDPWSSDS.evex",
+            expected_sat_program(
+                expected_sat_body(2, 16, 2, Extension::Signed, Extension::Signed),
+                true,
+            ),
+            2,
+        ),
+        (
             "VPDPBUSDS",
+            expected_sat_program(
+                expected_sat_body(4, 8, 4, Extension::Unsigned, Extension::Signed),
+                true,
+            ),
+            4,
+        ),
+        (
+            "VPDPBUSDS.evex",
             expected_sat_program(
                 expected_sat_body(4, 8, 4, Extension::Unsigned, Extension::Signed),
                 true,
@@ -538,11 +561,15 @@ fn each_route_preserves_the_exact_dot_product_stream() {
             "VPDPBSUD",
             "VPDPBSUDS",
             "VPDPBUSD",
+            "VPDPBUSD.evex",
             "VPDPBUSDS",
+            "VPDPBUSDS.evex",
             "VPDPBUUD",
             "VPDPBUUDS",
             "VPDPWSSD",
+            "VPDPWSSD.evex",
             "VPDPWSSDS",
+            "VPDPWSSDS.evex",
             "VPDPWSUD",
             "VPDPWSUDS",
             "VPDPWUSD",

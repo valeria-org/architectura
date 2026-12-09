@@ -1,21 +1,20 @@
 language asem 1.0;
 module x86.execution_hints;
+import "privilege.asem";
 
-// HLT stops instruction execution and places the processor in the HALT state
-// until an enabled interrupt, NMI, SMI, INIT or reset resumes it (Intel SDM
-// Vol. 2A, HLT). Nothing it does is architectural dataflow: the halt itself is
-// a volatile effect on the environment, and the instruction's control edge is
-// a stop. The descriptor is the conservative legacy effect contract the route
-// always carried (unknown memory and fault behaviour, no register effects).
+// Intel SDM Vol. 2A and AMD APM Vol. 3, HLT. Successful execution halts the
+// logical processor without a memory access. An eligible wake event can
+// resume it, with interrupt delivery saving the following instruction address.
+// Wake and virtualization events belong to the execution environment.
 opaque intrinsic halt_effect {
     identity: "x86.hlt";
     revision: 0;
-    reason: legacy_adapter;
+    reason: external_environment;
     inputs: ();
     outputs: ();
     registers: ();
-    memory: unknown;
-    faults: unknown;
+    memory: none;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -23,14 +22,17 @@ opaque intrinsic halt_effect {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, memory, faults, ordering);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: ();
-        reasons: (opaque_primitive, legacy_fallback);
+        reasons: (opaque_primitive);
     };
 }
 
 pattern HLT {
+    expand outside_ring0() -> (outside);
+    let error = const 0 : bits<32>;
+    fault PRIVILEGE_VIOLATION when outside code error;
     opaque () = halt_effect() : bits<1>;
     stop halt;
 }
@@ -39,24 +41,25 @@ form HLT for HLT {
     decoder "Hlt";
     family legacy;
     modes(16, 32, 64);
+    prefix lock forbidden;
     lowering system;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
-// PAUSE is a spin-loop hint (Intel SDM Vol. 2B, PAUSE): architecturally it
-// behaves like NOP, but a source-form-preserving recompiler must retain the
-// hint rather than lower it to an ordinary NOP. `@preserve_form` makes the row
-// a form-preservation boundary: an adapter that cannot keep the decoded form
-// rejects it. The descriptor is the conservative generic opaque contract
-// (`pattern_opaque("PAUSE")`) the row has always lifted to.
+// Intel SDM Vol. 2B and AMD APM Vol. 3, PAUSE. Preserve the decoded spin-loop
+// hint and its implementation-dependent delay. Ordinary execution preserves
+// registers, flags and memory and proceeds to the next instruction.
 opaque intrinsic pause_form {
     identity: "PAUSE";
     revision: 0;
-    reason: pattern_opaque;
+    reason: external_environment;
     inputs: ();
     outputs: ();
-    registers: (all_architectural_state conservative_clobber);
-    memory: unknown;
-    faults: unknown;
+    registers: ();
+    memory: none;
+    faults: none;
     control: fall_through;
     choices: ();
     volatile: true;
@@ -64,10 +67,10 @@ opaque intrinsic pause_form {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, memory, faults, ordering, registers, flags);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: (none);
-        reasons: (opaque_primitive, unsupported_form, missing_architectural_state);
+        reasons: (opaque_primitive);
     };
 }
 
@@ -80,5 +83,6 @@ form PAUSE for PAUSE {
     decoder "Pause";
     family legacy;
     modes(16, 32, 64);
+    prefix lock forbidden;
     lowering system;
 }

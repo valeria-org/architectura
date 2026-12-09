@@ -6,8 +6,8 @@ use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{
     ApproximationDirection, ChoiceKinds, DeterminismClass, FidelityReasons, ObservableFacets,
     OpaqueControlBehavior, OpaqueFaultBehavior, OpaqueInputRole, OpaqueMemoryBehavior,
-    OpaqueOutputRole, OpaqueOutputState, OpaqueReasonCode, ResourceLimits, SemanticCoverage,
-    ValidationEvidence,
+    OpaqueOutputRole, OpaqueOutputState, OpaqueReasonCode, OpaqueRegisterEffectKind,
+    OpaqueRegisterTarget, ResourceLimits, SemanticCoverage, ValidationEvidence,
 };
 
 fn repo_root() -> PathBuf {
@@ -96,6 +96,7 @@ fn after_checks<'o, 'a>(
         !ops[..start].iter().any(|op| matches!(
             op,
             MicroOpRef::WriteReg { .. }
+                | MicroOpRef::WriteRegCond { .. }
                 | MicroOpRef::WriteOp { .. }
                 | MicroOpRef::OpaqueIntrinsic { .. }
         )),
@@ -133,7 +134,7 @@ struct DescriptorShape<'a> {
     width: ImmExprRef<'a>,
     input_bits: &'a [u16],
     output_bits: &'a [u16],
-    identity: &'a str,
+    identity: (&'a str, u32),
     input_roles: &'a [OpaqueInputRole],
 }
 
@@ -167,8 +168,8 @@ fn assert_descriptor(
     let materialized = descriptor
         .materialize_with_limits(input_bits, output_bits, &ResourceLimits::STANDARD)
         .expect("system-state opaque descriptor must validate");
-    assert_eq!(materialized.identity.name, identity);
-    assert_eq!(materialized.identity.revision, 0);
+    assert_eq!(materialized.identity.name, identity.0);
+    assert_eq!(materialized.identity.revision, identity.1);
     assert_eq!(materialized.reason, OpaqueReasonCode::ExternalEnvironment);
     assert_eq!(
         materialized
@@ -190,7 +191,27 @@ fn assert_descriptor(
             .map(|bits| (bits, OpaqueOutputRole::Value, OpaqueOutputState::Unknown))
             .collect::<Vec<_>>()
     );
-    assert!(materialized.registers.is_empty());
+    let mut facets = ObservableFacets::EXTERNAL
+        .union(ObservableFacets::ORDERING)
+        .union(ObservableFacets::FAULTS);
+    let base_effect = match identity.0 {
+        "x86.rdmsr" => Some(OpaqueRegisterEffectKind::Read),
+        "x86.wrmsr" => Some(OpaqueRegisterEffectKind::ConservativeClobber),
+        _ => None,
+    };
+    if let Some(base_effect) = base_effect {
+        assert_eq!(materialized.registers.len(), 3);
+        for (effect, cid) in materialized.registers.iter().zip([576, 577, 578]) {
+            assert_eq!(effect.effect, base_effect);
+            assert!(
+                matches!(effect.target, OpaqueRegisterTarget::Slice(register)
+                if register.id.cid == cid && register.bits == 64)
+            );
+        }
+        facets = facets.union(ObservableFacets::REGISTERS);
+    } else {
+        assert!(materialized.registers.is_empty());
+    }
     assert!(matches!(materialized.memory, OpaqueMemoryBehavior::None));
     assert!(matches!(materialized.faults, OpaqueFaultBehavior::Unknown));
     assert_eq!(materialized.control, OpaqueControlBehavior::FallThrough);
@@ -202,12 +223,7 @@ fn assert_descriptor(
     );
     assert_eq!(materialized.fidelity.determinism, DeterminismClass::Unknown);
     assert_eq!(materialized.fidelity.choice_kinds, ChoiceKinds::NONE);
-    assert_eq!(
-        materialized.fidelity.facets,
-        ObservableFacets::EXTERNAL
-            .union(ObservableFacets::ORDERING)
-            .union(ObservableFacets::FAULTS)
-    );
+    assert_eq!(materialized.fidelity.facets, facets);
     assert_eq!(
         materialized.fidelity.approximation,
         ApproximationDirection::Unknown
@@ -251,7 +267,13 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
     .unwrap_or_else(|diagnostics| {
         panic!("system_state.asem must compile:\n{}", diagnostics.render())
     });
-    assert_eq!(unit.programs.len(), 20);
+    assert_eq!(unit.programs.len(), 28);
+    for (name, symbol) in [
+        ("XSETBV.arch", "XSETBV_ARCH"),
+        ("XSETBV.arch.mpx", "XSETBV_ARCH_MPX"),
+    ] {
+        assert_eq!(route(&unit, name).symbol, symbol);
+    }
 
     for (name, identity, input_roles) in [
         ("INVLPG", "x86.invlpg", vec![OpaqueInputRole::Address]),
@@ -287,7 +309,7 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
                         width: ImmExprRef::Lit(1),
                         input_bits: &[64],
                         output_bits: &[],
-                        identity,
+                        identity: (identity, 0),
                         input_roles: &input_roles,
                     },
                 );
@@ -303,7 +325,7 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
                         width: ImmExprRef::Lit(1),
                         input_bits: &[64, 64],
                         output_bits: &[],
-                        identity,
+                        identity: (identity, 0),
                         input_roles: &input_roles,
                     },
                 );
@@ -318,7 +340,7 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
                         width: ImmExprRef::Lit(1),
                         input_bits: &[64],
                         output_bits: &[],
-                        identity,
+                        identity: (identity, 0),
                         input_roles: &input_roles,
                     },
                 );
@@ -341,7 +363,7 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
                         width: ImmExprRef::OperandWidth(0),
                         input_bits: &[],
                         output_bits: &[64],
-                        identity,
+                        identity: (identity, 0),
                         input_roles: &input_roles,
                     },
                 );
@@ -352,14 +374,13 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
         assert_fallthrough(ops.last().expect("terminal operation"));
     }
 
-    // RDMSR is #GP(0) unless CPL = 0; XGETBV is #UD without CR4.OSXSAVE.
-    for (name, identity, slots, faults) in [
-        ("RDMSR", "x86.rdmsr", 20, &["#GP"][..]),
-        ("XGETBV", "x86.xgetbv", 6, &["#UD"][..]),
-    ] {
+    // RDMSR is #GP(0) unless CPL = 0.
+    for (name, identity) in [("RDMSR", "x86.rdmsr"), ("RDMSR.mpx", "x86.rdmsr")] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), slots, "{name} slots");
-        let ops = after_checks(program.program.ops(), name, faults);
+        if name == "RDMSR" {
+            assert_eq!(program.program.slot_count(), 20);
+        }
+        let ops = after_checks(program.program.ops(), name, &["#GP"]);
         let index = reg_read(&ops[0], 1);
         let MicroOpRef::OpaqueIntrinsic { dsts, .. } = &ops[1] else {
             panic!("{name}: expected the state boundary, got {:?}", ops[1])
@@ -373,26 +394,44 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
                 width: ImmExprRef::Lit(64),
                 input_bits: &[32],
                 output_bits: &[64],
-                identity,
+                identity: (identity, 0),
                 input_roles: &[OpaqueInputRole::StateSelector],
             },
         );
+        let (value, ops) = if name == "RDMSR.mpx" {
+            let (select_index, selected_value, config) = ops[2..]
+                .iter()
+                .enumerate()
+                .find_map(|(i, op)| match op {
+                    MicroOpRef::Select { dst, a, b, .. } if *b == value => Some((i + 2, *dst, *a)),
+                    _ => None,
+                })
+                .expect("RDMSR selects BNDCFGS or the opaque result");
+            assert!(ops[2..select_index].iter().any(|op| matches!(
+                op,
+                MicroOpRef::ReadReg { dst, reg: RegRef::Named(register), w: ImmExprRef::Lit(64) }
+                    if *dst == config && register.cid == 728
+            )));
+            (selected_value, &ops[select_index + 1..])
+        } else {
+            (value, &ops[2..])
+        };
         let MicroOpRef::Trunc {
             dst: low,
             a,
             w: ImmExprRef::Lit(32),
-        } = ops[2]
+        } = ops[0]
         else {
-            panic!("{name}: expected the low truncation, got {:?}", ops[2])
+            panic!("{name}: expected the low truncation, got {:?}", ops[0])
         };
         assert_eq!(a, value);
         let MicroOpRef::Const {
             dst: shift,
             val: ImmExprRef::Lit(32),
             w: ImmExprRef::Lit(64),
-        } = ops[3]
+        } = ops[1]
         else {
-            panic!("{name}: expected the shift amount, got {:?}", ops[3])
+            panic!("{name}: expected the shift amount, got {:?}", ops[1])
         };
         let MicroOpRef::BinOp {
             dst: shifted,
@@ -400,34 +439,32 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
             a,
             b,
             w: ImmExprRef::Lit(64),
-        } = ops[4]
+        } = ops[2]
         else {
-            panic!("{name}: expected the high shift, got {:?}", ops[4])
+            panic!("{name}: expected the high shift, got {:?}", ops[2])
         };
         assert_eq!((a, b), (value, shift));
         let MicroOpRef::Trunc {
             dst: high,
             a,
             w: ImmExprRef::Lit(32),
-        } = ops[5]
+        } = ops[3]
         else {
-            panic!("{name}: expected the high truncation, got {:?}", ops[5])
+            panic!("{name}: expected the high truncation, got {:?}", ops[3])
         };
         assert_eq!(a, shifted);
-        assert_reg_write(&ops[6], 0, low);
-        assert_reg_write(&ops[7], 2, high);
-        assert_fallthrough(&ops[8]);
+        assert_reg_write(&ops[4], 0, low);
+        assert_reg_write(&ops[5], 2, high);
+        assert_fallthrough(&ops[6]);
     }
 
-    // WRMSR is #GP(0) unless CPL = 0; XSETBV is #UD without CR4.OSXSAVE,
-    // then #GP(0) unless CPL = 0.
-    for (name, identity, faults) in [
-        ("WRMSR", "x86.wrmsr", &["#GP"][..]),
-        ("XSETBV", "x86.xsetbv", &["#UD", "#GP"][..]),
+    // WRMSR is #GP(0) unless CPL = 0.
+    for (name, identity, projection_registers) in [
+        ("WRMSR", ("x86.wrmsr", 0), &[][..]),
+        ("WRMSR.mpx", ("x86.wrmsr", 1), &[728, 725][..]),
     ] {
         let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 17, "{name} slots");
-        let ops = after_checks(program.program.ops(), name, faults);
+        let ops = after_checks(program.program.ops(), name, &["#GP"]);
         let index = reg_read(&ops[0], 1);
         let low = reg_read(&ops[1], 0);
         let high = reg_read(&ops[2], 2);
@@ -447,7 +484,113 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
                 ],
             },
         );
-        assert_fallthrough(&ops[4]);
+        let projection: Vec<_> = ops[4..]
+            .iter()
+            .filter_map(|op| match op {
+                MicroOpRef::WriteRegCond {
+                    reg: RegRef::Named(register),
+                    ..
+                } => Some(register.cid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(projection.as_slice(), projection_registers);
+        if projection_registers.is_empty() {
+            assert_eq!(ops.len(), 5, "{name} generic route");
+        }
+        assert_fallthrough(ops.last().expect("terminal operation"));
+    }
+
+    let program = route(&unit, "XGETBV");
+    let ops = program.program.ops();
+    let tail = after_checks(ops, "XGETBV", &["#UD", "#GP"]);
+    let index = ops
+        .iter()
+        .find_map(|op| match op {
+            MicroOpRef::ReadReg {
+                dst,
+                reg: RegRef::Named(reg),
+                w: ImmExprRef::Lit(32),
+            } if reg.cid == 1 => Some(*dst),
+            _ => None,
+        })
+        .expect("XGETBV reads ECX");
+    let MicroOpRef::OpaqueIntrinsic { dsts, .. } = &tail[0] else {
+        panic!("XGETBV must obtain machine-dependent XINUSE");
+    };
+    let in_use = dsts[0];
+    assert_descriptor(
+        &tail[0],
+        DescriptorShape {
+            dsts: &[in_use],
+            args: &[index],
+            width: ImmExprRef::Lit(64),
+            input_bits: &[32],
+            output_bits: &[64],
+            identity: ("x86.xgetbv", 0),
+            input_roles: &[OpaqueInputRole::StateSelector],
+        },
+    );
+    let xcr0 = tail
+        .iter()
+        .find_map(|op| match op {
+            MicroOpRef::ReadReg {
+                dst,
+                reg: RegRef::Named(reg),
+                w: ImmExprRef::Lit(64),
+            } if reg.cid == 753 => Some(*dst),
+            _ => None,
+        })
+        .expect("XGETBV reads XCR0");
+    assert!(tail.iter().any(|op| matches!(
+        op,
+        MicroOpRef::BinOp { op: architectura_core::BinOp::And, a, b, w: ImmExprRef::Lit(64), .. }
+            if (*a, *b) == (xcr0, in_use)
+    )));
+    assert_fallthrough(tail.last().expect("terminal operation"));
+
+    for (name, destinations) in [("XSETBV", &[753][..]), ("XSETBV.mpx", &[753, 730, 725][..])] {
+        let program = route(&unit, name);
+        let ops = program.program.ops();
+        let boundary = ops
+            .iter()
+            .position(|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. }))
+            .expect("XSETBV crosses a machine boundary");
+        let inputs = after_checks(&ops[..boundary], name, &["#UD", "#GP"]);
+        let args = [
+            reg_read(&inputs[0], 1),
+            reg_read(&inputs[1], 0),
+            reg_read(&inputs[2], 2),
+        ];
+        assert_descriptor(
+            &ops[boundary],
+            DescriptorShape {
+                dsts: &[],
+                args: &args,
+                width: ImmExprRef::Lit(1),
+                input_bits: &[32, 32, 32],
+                output_bits: &[],
+                identity: ("x86.xsetbv", 0),
+                input_roles: &[
+                    OpaqueInputRole::StateSelector,
+                    OpaqueInputRole::Value,
+                    OpaqueInputRole::Value,
+                ],
+            },
+        );
+        let tail = after_checks(&ops[boundary + 1..], name, &["#GP"]);
+        let writes: Vec<_> = tail
+            .iter()
+            .filter_map(|op| match op {
+                MicroOpRef::WriteReg {
+                    reg: RegRef::Named(reg),
+                    ..
+                } => Some(reg.cid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes.as_slice(), destinations);
+        assert_fallthrough(tail.last().expect("terminal operation"));
     }
 
     // MOV to/from CR and DR: #GP(0) unless CPL = 0, and for DR then #DB under

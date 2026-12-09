@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.opmask_test;
+import "avx_activation.asem";
 
 // AVX-512 opmask test family: KORTEST and KTEST at their encoded B/W/D/Q
 // widths. Both instructions read two mask operands and fall through without a
@@ -24,6 +25,7 @@ module x86.opmask_test;
 // 64-bit mode the way `KMOVQ k, r64` legitimately is.
 
 template kortest(w: width) {
+    expand avx_require_state(1);
     let lhs      = read operand 0 : bits<w>;
     let rhs      = read operand 1 : bits<w>;
     let joined   = binop or(lhs, rhs) : bits<w>;
@@ -40,6 +42,7 @@ template kortest(w: width) {
 }
 
 template ktest(w: width) {
+    expand avx_require_state(1);
     let lhs     = read operand 0 : bits<w>;
     let rhs     = read operand 1 : bits<w>;
     let zeroes  = const 0 : bits<w>;

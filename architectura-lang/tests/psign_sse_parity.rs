@@ -124,11 +124,12 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn psign_sse_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/psign_sse.asem"))
-        .expect("read psign_sse.asem");
-    let generated = architectura_lang::compile_to_rust("psign_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("psign_sse.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/psign_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read psign_sse.asem");
+    let loader = architectura_lang::FileLoader::new("psign_sse.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("psign_sse.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("psign_sse.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -137,11 +138,9 @@ fn psign_sse_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_psign_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/psign_sse.asem"))
-        .expect("read psign_sse.asem");
-    let unit = architectura_lang::compile("psign_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("psign_sse.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/psign_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read psign_sse.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, expected) in [
         ("PSIGNB", expected_sse(8, 16)),

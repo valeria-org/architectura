@@ -163,11 +163,12 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, word_immediate_index: bool) -> 
 
 #[test]
 fn blend_sse_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/blend_sse.asem"))
-        .expect("read blend_sse.asem");
-    let generated = architectura_lang::compile_to_rust("blend_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("blend_sse.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/blend_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read blend_sse.asem");
+    let loader = architectura_lang::FileLoader::new("blend_sse.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("blend_sse.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("blend_sse.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -177,11 +178,9 @@ fn blend_sse_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_seven_slot_blend_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/blend_sse.asem"))
-        .expect("read blend_sse.asem");
-    let unit = architectura_lang::compile("blend_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/blend_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read blend_sse.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, lanes) in [("PBLENDW", 16, 8), ("BLENDPS", 32, 4), ("BLENDPD", 64, 2)] {
         let program = unit

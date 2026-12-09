@@ -49,9 +49,207 @@ pub use manifest::{
 pub use table::X86_SEMANTICS;
 
 use architectura_core::{
-    ImplicitControlTransferStackEffect, InsnView, IrEmitter, LiftCtx, LiftError, OperandView,
-    Pattern, ResourceLimits, SemEntry, SemanticControl, UnsupportedSemanticsReason, ValidatedInsn,
+    ArchState, ImplicitControlTransferStackEffect, InsnView, IrEmitter, LiftCtx, LiftError,
+    OperandView, Pattern, ResourceLimits, SemEntry, SemanticControl, UnsupportedSemanticsReason,
+    ValidatedInsn,
 };
+
+/// Selects MPX effects on branches and system-state instructions. The guest
+/// register environment supplies the MPX configuration and effective enable.
+/// Custom decoders retain the encoding to distinguish near relative JMP from
+/// short JMP.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct MpxState;
+
+impl ArchState for MpxState {
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+}
+
+/// Shadow-stack behavior for the selected processor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShadowStackPolicy {
+    /// Intel's transfer ordering and saved-SSP rules.
+    Intel,
+    /// AMD's near-target validation order and fast system-transfer SSP rules.
+    Amd,
+}
+
+/// Optional x86 architectural state used by checked lifting. The guest
+/// supplies the state registers used by each enabled feature. Near CET
+/// transfers use the active shadow-stack enable, SSP, and paging or CS state.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct X86State {
+    pub mpx: bool,
+    pub shadow_stack: Option<ShadowStackPolicy>,
+    /// Model the Intel indirect branch tracker. The decoder supplies encoded
+    /// prefixes for near indirect branches. The caller schedules the entry
+    /// check and delivers external events separately.
+    pub cet_ibt: bool,
+}
+
+impl ArchState for X86State {
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+}
+
+/// Enable descriptor-table VM exits with architectural segmentation. The
+/// environment supplies the live VMX or SVM controls and performs the exit.
+/// The wrapped state selects the other optional x86 architectural effects.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct X86DescriptorExitState(pub X86State);
+
+impl ArchState for X86DescriptorExitState {
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+}
+
+fn partial_external_fidelity(
+    baseline: architectura_core::SemanticFidelity,
+) -> architectura_core::SemanticFidelity {
+    use architectura_core::{CoverageLabel, FidelityReasons, ObservableFacets, SemanticFidelity};
+
+    let reasons = baseline
+        .reasons
+        .union(FidelityReasons::OPAQUE_PRIMITIVE)
+        .union(FidelityReasons::MISSING_FAULT_DETAIL);
+    let mut fidelity = SemanticFidelity::coverage_claim(CoverageLabel::Partial, reasons);
+    fidelity.facets = baseline
+        .facets
+        .union(ObservableFacets::REGISTERS)
+        .union(ObservableFacets::MEMORY)
+        .union(ObservableFacets::CONTROL)
+        .union(ObservableFacets::FAULTS)
+        .union(ObservableFacets::EXTERNAL);
+    fidelity
+}
+
+fn is_x86_prefix(byte: u8, long_mode: bool) -> bool {
+    matches!(
+        byte,
+        0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+    ) || (long_mode && (0x40..=0x4f).contains(&byte))
+}
+
+/// The prefix distinguishes VEX from unmasked short EVEX forms. Abstract
+/// instruction views can also expose an EVEX-only operand or decoration.
+fn uses_evex(insn: &ValidatedInsn, long_mode: bool) -> bool {
+    let prefix = insn.encoding().and_then(|encoding| {
+        encoding
+            .as_bytes()
+            .iter()
+            .copied()
+            .find(|&byte| !is_x86_prefix(byte, long_mode))
+    });
+    match prefix {
+        Some(0x62) => true,
+        Some(0xc4 | 0xc5) => false,
+        _ => {
+            insn.write_mask().is_some()
+                || insn.is_broadcast()
+                || insn.embedded_rounding().is_some()
+                || insn.suppresses_all_exceptions()
+                || insn.operand_width() == 512
+        }
+    }
+}
+
+fn vector_program_route(mnemonic: &'static str, insn: &ValidatedInsn, evex: bool) -> &'static str {
+    let (evex_route, evex_only_destination_width) = match mnemonic {
+        "VCVTNEPS2BF16" => ("VCVTNEPS2BF16.evex", 256),
+        "VAESENC" => ("VAESENC.evex", 512),
+        "VAESENCLAST" => ("VAESENCLAST.evex", 512),
+        "VAESDEC" => ("VAESDEC.evex", 512),
+        "VAESDECLAST" => ("VAESDECLAST.evex", 512),
+        "VPCLMULQDQ" => ("VPCLMULQDQ.evex", 512),
+        "VGF2P8MULB" => ("VGF2P8MULB.evex", 512),
+        "VGF2P8AFFINEQB" => ("VGF2P8AFFINEQB.evex", 512),
+        "VGF2P8AFFINEINVQB" => ("VGF2P8AFFINEINVQB.evex", 512),
+        _ => return mnemonic,
+    };
+    if evex || insn.operand_width() == evex_only_destination_width {
+        evex_route
+    } else {
+        mnemonic
+    }
+}
+
+fn mpx_jmp_resets_bounds(insn: &ValidatedInsn) -> Option<bool> {
+    if insn.rep_prefix() == Some(architectura_core::RepPrefix::RepNe) {
+        return Some(false);
+    }
+    if matches!(
+        insn.operands().first(),
+        Some(OperandView::Register(_) | OperandView::Memory(_))
+    ) {
+        return Some(true);
+    }
+    let encoding = insn.encoding()?;
+    let long_mode = insn.mode_addr_bits() == Some(64);
+    let opcode = encoding
+        .as_bytes()
+        .iter()
+        .copied()
+        .find(|&byte| !is_x86_prefix(byte, long_mode));
+    match opcode {
+        Some(0xe9) => Some(true),
+        Some(0xeb) => Some(false),
+        _ => None,
+    }
+}
+
+fn near_ibt_notrack(insn: &ValidatedInsn) -> Result<bool, LiftError> {
+    let encoding = insn.encoding().ok_or_else(|| {
+        architectura_core::DecoderFailure::new(
+            architectura_core::DecoderFailureKind::AdapterFailure,
+            insn.address(),
+            insn.byte_len(),
+        )
+        .with_detail("CET indirect branch tracking requires the encoded prefixes")
+    })?;
+    let long_mode = insn.mode_addr_bits() == Some(64);
+    let mut group_2 = None;
+    let mut ds = false;
+    let mut fs_or_gs = false;
+    for prefix in encoding
+        .as_bytes()
+        .iter()
+        .copied()
+        .take_while(|&byte| is_x86_prefix(byte, long_mode))
+        .filter(|&byte| matches!(byte, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65))
+    {
+        group_2 = Some(prefix);
+        ds |= prefix == 0x3e;
+        fs_or_gs |= matches!(prefix, 0x64 | 0x65);
+    }
+    Ok(if long_mode {
+        ds && !fs_or_gs
+    } else {
+        group_2 == Some(0x3e)
+    })
+}
+
+/// Lift the CET check for an ordinary target instruction. Schedule it
+/// after instruction fetch and higher-priority checks, before execution. The
+/// caller handles a mode-matching ENDBR, INT1, INT3, and successful
+/// ENCLU[ERESUME] as exempt targets. The target and context address are linear,
+/// including the code-segment base where applicable.
+pub fn lift_cet_ibt_entry_check<E: IrEmitter>(
+    ctx: &mut LiftCtx<E>,
+    target: &dyn InsnView,
+    limits: &ResourceLimits,
+) -> Result<SemanticControl<E::Value>, LiftError> {
+    architectura_core::run_program_with_limits(
+        programs::cet_ibt_target_check_program(),
+        ctx,
+        target,
+        &SemEntry::nop("CET_IBT_TARGET_CHECK"),
+        limits,
+    )
+}
 
 /// Lift one x86 instruction through its semantic entry: the generated `.asem`
 /// program for its route, or one of the exact Rust state-image/x87/MMX routes.
@@ -71,6 +269,40 @@ pub fn lift_checked<E: IrEmitter>(
     entry: &SemEntry,
 ) -> Result<SemanticControl<E::Value>, LiftError> {
     lift_with_limits(ctx, insn, entry, &ResourceLimits::STANDARD)
+}
+
+fn run_x86_program_with_limits<E: IrEmitter>(
+    program: &architectura_core::SemProgram,
+    ctx: &mut LiftCtx<E>,
+    insn: &dyn InsnView,
+    entry: &SemEntry,
+    limits: &ResourceLimits,
+) -> Result<SemanticControl<E::Value>, LiftError> {
+    let dedicated = matches!(
+        entry.mnemonic,
+        "PUSH_REX2" | "POP_REX2" | "PUSHP" | "POPP" | "JMPABS" | "UD2"
+    );
+    if ctx.mode == LONG64
+        && !dedicated
+        && insn.encoding().is_some_and(|encoding| {
+            encoding
+                .as_bytes()
+                .iter()
+                .copied()
+                .find(|&byte| !is_x86_prefix(byte, true))
+                == Some(0xd5)
+        })
+    {
+        return architectura_core::run_program_with_prologue_with_limits(
+            program,
+            programs::rex2_activation_program(),
+            ctx,
+            insn,
+            entry,
+            limits,
+        );
+    }
+    architectura_core::run_program_with_limits(program, ctx, insn, entry, limits)
 }
 
 /// Lift under caller-selected resource limits. Decoder data is snapshotted and
@@ -117,11 +349,40 @@ pub fn lift_with_limits<E: IrEmitter>(
         )
         .into());
     }
+    let arch_state = ctx.arch_state.as_any_mut();
+    let descriptor_exits = arch_state.downcast_ref::<X86DescriptorExitState>();
+    let state = descriptor_exits
+        .map(|guest| guest.0)
+        .or_else(|| arch_state.downcast_ref::<X86State>().copied())
+        .unwrap_or(X86State {
+            mpx: arch_state.is::<MpxState>(),
+            ..X86State::default()
+        });
+    let descriptor_exits = descriptor_exits.is_some();
     if segmentation::applies(ctx, &insn, entry.mnemonic) {
-        let route = segmentation::architectural_route(ctx, &insn, entry.mnemonic);
+        let route =
+            segmentation::architectural_route(ctx, &insn, entry.mnemonic, state, descriptor_exits);
         let program = programs::architectural_segmentation_program(route)
             .expect("every architectural segmentation route is generated");
-        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+        let external_transfer = route.contains(".arch.shadow")
+            || route.ends_with(".guest")
+            || matches!(
+                route,
+                "ERETS.fred.arch"
+                    | "ERETU.fred.arch"
+                    | "WAIT.arch"
+                    | "XSAVES.arch"
+                    | "XSAVES64.arch"
+                    | "XRSTORS.arch"
+                    | "XRSTORS64.arch"
+            );
+        if external_transfer && program.fidelity().is_none() {
+            let mut entry = *entry;
+            let baseline = coverage::audited_fidelity_for_form(&entry, true);
+            entry.fidelity = partial_external_fidelity(baseline);
+            return run_x86_program_with_limits(program, ctx, &insn, &entry, limits);
+        }
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
     }
 
     // A form that needs the atomic event is exact only through a locked
@@ -156,10 +417,10 @@ pub fn lift_with_limits<E: IrEmitter>(
                 UnsupportedSemanticsReason::ExplicitlyUnsupported,
             )
         })?;
-        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
     }
     if let Some(program) = atomic_program {
-        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
     }
     if entry.mnemonic == "CALL"
         && !ctx
@@ -175,7 +436,7 @@ pub fn lift_with_limits<E: IrEmitter>(
             limits,
         )?;
         let program = programs::unmaterialized_call_program();
-        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
     }
     if entry.mnemonic == "RET"
         && insn.operand_count() == 0
@@ -192,14 +453,90 @@ pub fn lift_with_limits<E: IrEmitter>(
             limits,
         )?;
         let program = programs::unmaterialized_return_program();
-        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if state.cet_ibt
+        && let Some(program) = programs::cet_ibt_endbr_program(entry.mnemonic)
+    {
+        let mut ibt_entry = *entry;
+        ibt_entry.fidelity = architectura_core::SemanticFidelity::exact(
+            architectura_core::ObservableFacets::REGISTERS,
+            architectura_core::DeterminismClass::Deterministic,
+        );
+        return run_x86_program_with_limits(program, ctx, &insn, &ibt_entry, limits);
+    }
+    let mpx_program = state
+        .mpx
+        .then(|| programs::mpx_state_program(entry.mnemonic))
+        .flatten();
+    let mpx = match (entry.mnemonic, mpx_program) {
+        ("JMP", Some(_)) => mpx_jmp_resets_bounds(&insn).ok_or_else(|| {
+            architectura_core::DecoderFailure::new(
+                architectura_core::DecoderFailureKind::AdapterFailure,
+                insn.address(),
+                insn.byte_len(),
+            )
+            .with_detail("MPX branch effects require the relative JMP opcode")
+        })?,
+        (_, Some(_)) => true,
+        (_, None) => false,
+    };
+    let shadow_program = state
+        .shadow_stack
+        .and_then(|policy| programs::cet_near_program(entry.mnemonic, mpx, policy));
+    let ibt_program = if state.cet_ibt
+        && matches!(entry.mnemonic, "CALL" | "JMP")
+        && matches!(
+            insn.operands().first(),
+            Some(OperandView::Register(_) | OperandView::Memory(_))
+        ) {
+        programs::cet_ibt_near_program(
+            entry.mnemonic,
+            mpx,
+            state.shadow_stack,
+            near_ibt_notrack(&insn)?,
+        )
+    } else {
+        None
+    };
+    if let Some(program) = ibt_program.or(shadow_program) {
+        use architectura_core::ObservableFacets;
+
+        let mut cet_entry = *entry;
+        if shadow_program.is_some() {
+            cet_entry.fidelity = partial_external_fidelity(entry.fidelity);
+        }
+        if ibt_program.is_some() {
+            cet_entry.fidelity.facets = cet_entry
+                .fidelity
+                .facets
+                .union(ObservableFacets::REGISTERS)
+                .union(ObservableFacets::FAULTS);
+        }
+        return run_x86_program_with_limits(program, ctx, &insn, &cet_entry, limits);
+    }
+    if ctx.mode == LONG64
+        && ctx.emitter.segmentation_model() == architectura_core::SegmentationModel::Architectural
+        && let Some(program) = programs::architectural_near_program(entry.mnemonic, mpx)
+    {
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = mpx_program.filter(|_| mpx) {
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
     }
     // Migration switch: a ported micro-op program supersedes the Rust handler.
     // AES/SHA/sin/cos stay compact opaque unless the emitter opts into IR.
-    if let Some(prog) =
-        programs::program_for_with_expansion(entry.mnemonic, ctx.emitter.opaque_expansion())
+    let evex = uses_evex(&insn, ctx.mode == LONG64);
+    let mnemonic = vector_program_route(entry.mnemonic, &insn, evex);
+    let evex_program = if evex {
+        programs::evex_program_for(entry.mnemonic)
+    } else {
+        None
+    };
+    if let Some(prog) = evex_program
+        .or_else(|| programs::program_for_with_expansion(mnemonic, ctx.emitter.opaque_expansion()))
     {
-        return architectura_core::run_program_with_limits(prog, ctx, &insn, entry, limits);
+        return run_x86_program_with_limits(prog, ctx, &insn, entry, limits);
     }
     // A compatibility opaque row has no operand-role schema. Silently invoking
     // it with zero arguments would discard decoded register/value/address
@@ -209,6 +546,9 @@ pub fn lift_with_limits<E: IrEmitter>(
             entry.mnemonic,
             UnsupportedSemanticsReason::MissingProgram,
         ));
+    }
+    if let Some(program) = entry.program {
+        return run_x86_program_with_limits(program, ctx, &insn, entry, limits);
     }
     architectura_core::dispatch_with_limits(ctx, &insn, entry, limits)
 }
@@ -726,7 +1066,7 @@ mod tests {
     }
 
     /// `IDIV` uses a poison-free divisor, guards #DE before every architectural
-    /// write, and makes all six arithmetic flags independent undefined choices.
+    /// write, and allows all six arithmetic flags to be undefined independently.
     #[test]
     fn idiv_fault_guard_precedes_all_architectural_writes() {
         let insn = MockInsn {
@@ -760,6 +1100,7 @@ mod tests {
             rec.actions[..trap].iter().all(|action| !matches!(
                 action,
                 SemanticAction::WriteReg { .. }
+                    | SemanticAction::WriteRegCond { .. }
                     | SemanticAction::Store { .. }
                     | SemanticAction::StoreCond { .. }
             )),
@@ -776,7 +1117,7 @@ mod tests {
             .filter(|action| {
                 matches!(
                     action,
-                    SemanticAction::WriteReg {
+                    SemanticAction::WriteRegCond {
                         value: ValueRef::Choice(_),
                         ..
                     }
@@ -785,7 +1126,7 @@ mod tests {
             .count();
         assert_eq!(
             undefined_flags, 6,
-            "successful IDIV does not preserve any arithmetic status flag"
+            "successful IDIV can leave all six arithmetic status flags unspecified"
         );
     }
 
@@ -2153,8 +2494,8 @@ mod iced_tests {
                         if request.data_width_bits == bits)
                     )
                     .count(),
-                255,
-                "{mnemonic} must expose every architecturally bounded skipped-slot probe"
+                2,
+                "{mnemonic} must expose the first probe and the conditional last probe"
             );
             assert!(rec.actions.iter().any(|action| matches!(
                 action,
@@ -2174,9 +2515,9 @@ mod iced_tests {
             .iter()
             .any(|action| matches!(action, SemanticAction::Convert { to_bits: 32, .. })));
 
-        // INCSSPD: SSP read at 32 bits, 255 four-byte probes at 32-bit
-        // addresses, the advanced SSP wrapping at 32 bits and committed
-        // zero-extended.
+        // INCSSPD: SSP read at 32 bits, two four-byte probe operations at
+        // 32-bit addresses, the advanced SSP wrapping at 32 bits and
+        // committed zero-extended.
         let (name, rec) = lift_bytes_in_mode(&[0xF3, 0x0F, 0xAE, 0xE8], PROT32);
         assert_eq!(name, "INCSSPD");
         assert!(rec.actions.iter().any(|action| matches!(
@@ -2193,7 +2534,7 @@ mod iced_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(probes.len(), 255);
+        assert_eq!(probes.len(), 2);
         assert!(probes.iter().all(|probe| *probe == (32, 32)), "{probes:?}");
         assert!(rec.actions.iter().any(|action| matches!(
             action,
@@ -2640,11 +2981,11 @@ mod iced_tests {
             assert_eq!(intel.memory_alignment().unwrap().bytes, 16, "{bytes:02x?}");
             assert_eq!(amd.memory_alignment(), None, "{bytes:02x?}");
         }
-        let aes = IcedX86DecoderWithOptions::AMD
-            .decode(&[0x66, 0x0f, 0x38, 0xdc, 0x06], 0x1000, &context)
+        let pand = IcedX86DecoderWithOptions::AMD
+            .decode(&[0x66, 0x0f, 0xdb, 0x06], 0x1000, &context)
             .unwrap()
             .instruction;
-        assert_eq!(aes.memory_alignment().unwrap().bytes, 16);
+        assert_eq!(pand.memory_alignment().unwrap().bytes, 16);
     }
 
     #[test]
@@ -2993,11 +3334,14 @@ mod iced_tests {
                     _ => None,
                 })
                 .collect();
-            // 128 qwords cover the largest CLFLUSH line (1024 bytes).
-            assert_eq!(stores.len(), 128);
-            for (value, request) in stores {
-                assert!(matches!(value, ValueRef::Imm { value: 0, bits: 64 }));
-                assert_eq!(request.data_width_bits, 64);
+            // Exactly one of the eight line widths is selected at execution.
+            assert_eq!(stores.len(), 8);
+            for (code, (value, request)) in stores.into_iter().enumerate() {
+                let expected_bits = 64u16 << code;
+                assert!(
+                    matches!(value, ValueRef::Imm { value: 0, bits } if *bits == expected_bits)
+                );
+                assert_eq!(request.data_width_bits, expected_bits);
                 assert_eq!(request.address_width_bits, addr_bits);
             }
             assert_eq!(
@@ -4727,6 +5071,11 @@ mod iced_tests {
                         SemanticAction::Compare { op: found, .. } if *found == op
                     )));
                 }
+                assert!(rec.actions.iter().any(|action| matches!(
+                    action,
+                    SemanticAction::WriteRegCond { reg, value: ValueRef::Imm { value: 0, .. }, .. }
+                        if reg.id.cid == regmap::BNDSTATUS
+                )));
                 assert!(!rec
                     .actions
                     .iter()
@@ -6148,11 +6497,11 @@ mod iced_tests {
             );
             assert!(recording.actions.iter().any(|action| matches!(
                 action,
-                SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::RAX && reg.bits == 64
+                SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == regmap::RAX && reg.bits == 64
             )));
             assert!(recording.actions.iter().any(|action| matches!(
                 action,
-                SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::RDX && reg.bits == 64
+                SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == regmap::RDX && reg.bits == 64
             )));
             let zf = X86_MANIFEST
                 .flag_model
@@ -6169,10 +6518,17 @@ mod iced_tests {
             cmpxchg8b
                 .actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Select { .. }))
+                .filter(|action| matches!(
+                    action,
+                    SemanticAction::Convert {
+                        kind: crate::record::ConvertKind::Zext,
+                        to_bits: 64,
+                        ..
+                    }
+                ))
                 .count(),
             2,
-            "success preserves full RAX/RDX while failure selects zero-extended old halves"
+            "failure writes the zero-extended old halves"
         );
     }
 
@@ -6930,7 +7286,7 @@ mod iced_tests {
             action,
             SemanticAction::Intrinsic { descriptor, args, .. }
                 if descriptor.identity.name == "x86.xsave"
-                    && matches!(args.as_slice(), [_, ValueRef::Reg(lo), ValueRef::Reg(hi)]
+                    && matches!(args.as_slice(), [_, ValueRef::Reg(lo), ValueRef::Reg(hi), _, _]
                         if lo.id.cid == regmap::RAX && lo.bits == 32
                             && hi.id.cid == regmap::RDX && hi.bits == 32)
                     && matches!(descriptor.memory, architectura_core::OpaqueMemoryBehavior::Events(_))
@@ -7107,9 +7463,8 @@ mod iced_tests {
         // admitted floating-point route now folds the IEEE status it raises
         // into MXCSR (an unbound status keeps a route Partial and refused, and
         // FP opaque boundaries declare their own MXCSR effects), so the stored
-        // image is the modeled register: exact, with CPU/OS activation
-        // (#UD/#NM) the named residual, like LDMXCSR. Bit 17 (AMD MXCSR.MM) is
-        // stored under the CPU's MXCSR_MASK, bits 31:18 and 16 as zero.
+        // image is the modeled register. Bit 17 (AMD MXCSR.MM) follows the
+        // CPU's MXCSR_MASK. Bits 31:18 and 16 store as zero.
         let (name, stmxcsr_result, stmxcsr) = try_lift_bytes(&[0x0F, 0xAE, 0x18]);
         assert_eq!(name, "STMXCSR");
         assert!(stmxcsr_result.is_ok(), "{stmxcsr_result:?}");
@@ -7223,6 +7578,18 @@ mod iced_tests {
                 "VMOVDQA64",
                 63,
             ),
+            (
+                &[0x62, 0xf1, 0x7c, 0xc9, 0x28, 0x00][..],
+                LONG64,
+                "VMOVAPS",
+                63,
+            ), // zmm masked zeroing load
+            (
+                &[0x62, 0xf1, 0xfd, 0x49, 0x7f, 0x00][..],
+                LONG64,
+                "VMOVDQA64",
+                63,
+            ), // zmm masked store
             (&[0xc5, 0xfc, 0x2b, 0x00][..], LONG64, "VMOVNTPS", 31),
             (&[0x0f, 0x28, 0x00][..], PROT32, "MOVAPS", 15),
             (&[0x66, 0x0f, 0x38, 0xf8, 0x01][..], LONG64, "MOVDIR64B", 63),
@@ -7234,13 +7601,34 @@ mod iced_tests {
             let trap = rec
                 .actions
                 .iter()
-                .position(|action| matches!(action, SemanticAction::TrapIf { .. }))
+                .position(|action| {
+                    matches!(
+                        action,
+                        SemanticAction::TrapIf { kind, .. }
+                            if kind.trigger == architectura_core::FaultTrigger::Alignment
+                    )
+                })
                 .unwrap();
+            if matches!(
+                name.as_str(),
+                "MOVAPS" | "MOVDQA" | "VMOVAPS" | "VMOVAPD" | "VMOVDQA" | "VMOVDQA64"
+            ) {
+                for fault in ["#UD", "#NM"] {
+                    assert!(
+                        rec.actions[..trap].iter().any(|action| matches!(
+                            action, SemanticAction::TrapIf { kind, .. } if kind.name == fault
+                        )),
+                        "{name}: {fault} must precede alignment"
+                    );
+                }
+            }
             assert!(
                 rec.actions[..trap].iter().all(|action| !matches!(
                     action,
                     SemanticAction::Load { .. }
+                        | SemanticAction::LoadCond { .. }
                         | SemanticAction::Store { .. }
+                        | SemanticAction::StoreCond { .. }
                         | SemanticAction::WriteReg { .. }
                         | SemanticAction::Intrinsic { .. }
                         | SemanticAction::IntrinsicMulti { .. }

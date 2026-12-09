@@ -2,6 +2,7 @@ language asem 1.0;
 module x86.vector_memory;
 import "avx_compress_expand.asem";
 import "choices.asem";
+import "vsib.asem";
 
 // VSIB gathers and scatters.  The frontend exposes the decoder's existing
 // memory decomposition directly: memory_base/memory_index lower to the core
@@ -39,13 +40,29 @@ fragment initialize_vex_mask(elem_bits: const, mask_lanes: const) -> (working_ma
     let working_mask = select(normalize, normalized, mask);
 }
 
+// A masked-off lane advances the mask bookkeeping without publishing a
+// destination write. The upper bits on a partial VEX result depend on the
+// implementation, independently of its mask-normalization policy.
+fragment publish_vex_gather_lane(result: value, active: value, zero_upper: value) {
+    let active_zero = binop and(active, zero_upper) : bits<1>;
+    let active_preserve = binop andnot(active, zero_upper) : bits<1>;
+    when active_zero {
+        write decoded operand 0 <- result : bits<operand_width(0)> parent bits<512> zero_extend;
+    }
+    when active_preserve {
+        write decoded operand 0 <- result : bits<operand_width(0)> parent bits<512> preserve;
+    }
+}
+
 template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
+    transaction progressive;
+    progress canonical_prefix;
     static if operand_count >= 3 {
-        transaction progressive;
-        progress canonical_prefix;
+        expand avx_require_state(0);
         let base = memory_base operand 1;
         let index = memory_index operand 1;
         let old_destination = read operand 0 : bits<operand_width(0)>;
+        let zero_upper = choose VEX_GATHER_ZEROES_UPPER_ON_PROGRESS;
         expand initialize_vex_mask(elem_bits, shr(operand_width(2), log2_lanes)) -> (mask);
         // SDM: elements not gathered retain their previous values.  The per-lane
         // `commit` publishes `result`, so seeding it with zero would write zeros
@@ -55,12 +72,7 @@ template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
 
         static for lane in 0 .. shr(operand_width(0), log2_lanes) {
             let index_element = vec_extract(index, lane) : bits<index_bits>;
-            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-            let scale = const mem_scale(1) : bits<addr_width>;
-            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-            let base_address = binop add(base, scaled_index) : bits<addr_width>;
-            let displacement = const mem_disp(1) : bits<addr_width>;
-            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            expand vsib_lane_address(base, index_element, index_bits, 1) -> (lane_address);
             let mask_element = vec_extract(mask, lane) : bits<elem_bits>;
             let zero = const 0 : bits<elem_bits>;
             let active = cmp slt(mask_element, zero);
@@ -68,17 +80,17 @@ template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
             let old_element = vec_extract(old_destination, lane) : bits<elem_bits>;
             let selected = select(active, loaded, old_element);
             let result = vec_insert(result, selected, lane);
-            write operand 0 <- result;
+            expand publish_vex_gather_lane(result, active, zero_upper);
             let mask = vec_insert(mask, zero, lane);
             write decoded operand 2 <- mask : bits<512> parent bits<512> zero_extend;
             commit;
         }
+        write operand 0 <- result;
         let completion_zero = const 0 : bits<512>;
         write decoded operand 2 <- completion_zero : bits<512> parent bits<512> zero_extend;
         finish fallthrough;
     } else {
-        transaction progressive;
-        progress canonical_prefix;
+        expand avx_require_state(1);
         let base = memory_base operand 1;
         let index = memory_index operand 1;
         let old_destination = read operand 0 : bits<operand_width(0)>;
@@ -87,12 +99,7 @@ template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
 
         static for lane in 0 .. shr(operand_width(0), log2_lanes) {
             let index_element = vec_extract(index, lane) : bits<index_bits>;
-            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-            let scale = const mem_scale(1) : bits<addr_width>;
-            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-            let base_address = binop add(base, scaled_index) : bits<addr_width>;
-            let displacement = const mem_disp(1) : bits<addr_width>;
-            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            expand vsib_lane_address(base, index_element, index_bits, 1) -> (lane_address);
             let lane_bit = const lane : bits<64>;
             let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
             let active = trunc(shifted_mask) : bits<1>;
@@ -104,16 +111,17 @@ template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
             }
             let selected = select(active, loaded, old_element);
             let result = vec_insert(result, selected, lane);
-            write operand 0 <- result;
+            when active {
+                write decoded operand 0 <- result : bits<operand_width(0)> parent bits<512> preserve;
+            }
             let one = const 1 : bits<64>;
             let one = binop shl(one, lane_bit) : bits<64>;
             let mask = binop andnot(mask, one) : bits<64>;
             write write_mask <- mask : bits<64>;
             commit;
         }
-        // On completion the SDM clears `k1[MAX_KL-1:KL]` — the mask bits above
-        // the lane count, which the loop above never visits.  This is the same
-        // completion clear the scatter templates below already perform.
+        // Clear the upper destination and opmask bits at completion, as in Bochs.
+        write operand 0 <- result;
         let completion_zero = const 0 : bits<64>;
         write write_mask <- completion_zero : bits<64>;
         finish fallthrough;
@@ -121,12 +129,14 @@ template gather(index_bits: width, elem_bits: width, log2_lanes: width) {
 }
 
 template gather_asym(index_bits: width, elem_bits: width) {
+    transaction progressive;
+    progress canonical_prefix;
     static if operand_count >= 3 {
-        transaction progressive;
-        progress canonical_prefix;
+        expand avx_require_state(0);
         let base = memory_base operand 1;
         let index = memory_index operand 1;
         let old_destination = read operand 0 : bits<operand_width(0)>;
+        let zero_upper = choose VEX_GATHER_ZEROES_UPPER_ON_PROGRESS;
         expand initialize_vex_mask(elem_bits, shr(mem_index_width(1), 5)) -> (mask);
         // SDM: elements not gathered retain their previous values.  The per-lane
         // `commit` publishes `result`, so seeding it with zero would write zeros
@@ -136,12 +146,7 @@ template gather_asym(index_bits: width, elem_bits: width) {
 
         static for lane in 0 .. shr(mem_index_width(1), 6) {
             let index_element = vec_extract(index, lane) : bits<index_bits>;
-            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-            let scale = const mem_scale(1) : bits<addr_width>;
-            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-            let base_address = binop add(base, scaled_index) : bits<addr_width>;
-            let displacement = const mem_disp(1) : bits<addr_width>;
-            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            expand vsib_lane_address(base, index_element, index_bits, 1) -> (lane_address);
             let mask_element = vec_extract(mask, lane) : bits<elem_bits>;
             let zero = const 0 : bits<elem_bits>;
             let active = cmp slt(mask_element, zero);
@@ -149,7 +154,7 @@ template gather_asym(index_bits: width, elem_bits: width) {
             let old_element = vec_extract(old_destination, lane) : bits<elem_bits>;
             let selected = select(active, loaded, old_element);
             let result = vec_insert(result, selected, lane);
-            write operand 0 <- result;
+            expand publish_vex_gather_lane(result, active, zero_upper);
             let mask = vec_insert(mask, zero, lane);
             write decoded operand 2 <- mask : bits<512> parent bits<512> zero_extend;
             commit;
@@ -170,8 +175,7 @@ template gather_asym(index_bits: width, elem_bits: width) {
         write decoded operand 2 <- completion_zero : bits<512> parent bits<512> zero_extend;
         finish fallthrough;
     } else {
-        transaction progressive;
-        progress canonical_prefix;
+        expand avx_require_state(1);
         let base = memory_base operand 1;
         let index = memory_index operand 1;
         let old_destination = read operand 0 : bits<operand_width(0)>;
@@ -180,12 +184,7 @@ template gather_asym(index_bits: width, elem_bits: width) {
 
         static for lane in 0 .. shr(mem_index_width(1), 6) {
             let index_element = vec_extract(index, lane) : bits<index_bits>;
-            let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-            let scale = const mem_scale(1) : bits<addr_width>;
-            let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-            let base_address = binop add(base, scaled_index) : bits<addr_width>;
-            let displacement = const mem_disp(1) : bits<addr_width>;
-            let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+            expand vsib_lane_address(base, index_element, index_bits, 1) -> (lane_address);
             let lane_bit = const lane : bits<64>;
             let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
             let active = trunc(shifted_mask) : bits<1>;
@@ -197,15 +196,17 @@ template gather_asym(index_bits: width, elem_bits: width) {
             }
             let selected = select(active, loaded, old_element);
             let result = vec_insert(result, selected, lane);
-            write operand 0 <- result;
+            when active {
+                write decoded operand 0 <- result : bits<operand_width(0)> parent bits<512> preserve;
+            }
             let one = const 1 : bits<64>;
             let one = binop shl(one, lane_bit) : bits<64>;
             let mask = binop andnot(mask, one) : bits<64>;
             write write_mask <- mask : bits<64>;
             commit;
         }
-        // Same completion clear of upper destination lanes (vm64x: DEST[127:64] := 0)
-        // and `k1[MAX_KL-1:KL]` as the VEX asymmetric / symmetric gathers.
+        // Bochs waits for completion to clear unused destination and mask bits.
+        // Intel also permits earlier clearing for these asymmetric gathers.
         let gathered = trunc(result) : bits<mul(shr(mem_index_width(1), 6), elem_bits)>;
         let result = zext(gathered) : bits<operand_width(0)>;
         write operand 0 <- result;
@@ -218,6 +219,7 @@ template gather_asym(index_bits: width, elem_bits: width) {
 template scatter_normal(index_bits: width, elem_bits: width, log2_lanes: width) {
     transaction progressive;
     progress canonical_prefix;
+    expand avx_require_state(1);
     let base = memory_base operand 0;
     let index = memory_index operand 0;
     let source = read operand 1 : bits<operand_width(1)>;
@@ -225,12 +227,7 @@ template scatter_normal(index_bits: width, elem_bits: width, log2_lanes: width) 
 
     static for lane in 0 .. shr(operand_width(1), log2_lanes) {
         let index_element = vec_extract(index, lane) : bits<index_bits>;
-        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-        let scale = const mem_scale(0) : bits<addr_width>;
-        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-        let base_address = binop add(base, scaled_index) : bits<addr_width>;
-        let displacement = const mem_disp(0) : bits<addr_width>;
-        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        expand vsib_lane_address(base, index_element, index_bits, 0) -> (lane_address);
         let source_element = vec_extract(source, lane) : bits<elem_bits>;
         let lane_bit = const lane : bits<64>;
         let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
@@ -252,6 +249,7 @@ template scatter_normal(index_bits: width, elem_bits: width, log2_lanes: width) 
 template scatter_asym(index_bits: width, elem_bits: width) {
     transaction progressive;
     progress canonical_prefix;
+    expand avx_require_state(1);
     let base = memory_base operand 0;
     let index = memory_index operand 0;
     let source = read operand 1 : bits<operand_width(1)>;
@@ -259,12 +257,7 @@ template scatter_asym(index_bits: width, elem_bits: width) {
 
     static for lane in 0 .. shr(mem_index_width(0), 6) {
         let index_element = vec_extract(index, lane) : bits<index_bits>;
-        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-        let scale = const mem_scale(0) : bits<addr_width>;
-        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-        let base_address = binop add(base, scaled_index) : bits<addr_width>;
-        let displacement = const mem_disp(0) : bits<addr_width>;
-        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        expand vsib_lane_address(base, index_element, index_bits, 0) -> (lane_address);
         let source_element = vec_extract(source, lane) : bits<elem_bits>;
         let lane_bit = const lane : bits<64>;
         let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;

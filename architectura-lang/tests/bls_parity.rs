@@ -24,10 +24,10 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn bls_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/bls.asem"))
-        .expect("read bls.asem");
-    let generated = architectura_lang::compile_to_rust("bls.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/bls.asem");
+    let source = std::fs::read_to_string(&path).expect("read bls.asem");
+    let loader = architectura_lang::FileLoader::new("bls.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("bls.asem", &source, &loader)
         .unwrap_or_else(|diagnostics| panic!("bls.asem must compile:\n{}", diagnostics.render()));
 
     assert!(
@@ -38,11 +38,16 @@ fn bls_asem_reproduces_checked_in_module() {
 
 #[test]
 fn bls_still_defines_exactly_three_programs() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/bls.asem"))
-        .expect("read bls.asem");
-    let unit = architectura_lang::compile("bls.asem", &source)
-        .unwrap_or_else(|diagnostics| panic!("bls.asem must compile:\n{}", diagnostics.render()));
+    let path = repo_root().join("architectura/semantics/x86/bls.asem");
+    let source = std::fs::read_to_string(&path).expect("read bls.asem");
+    let loader = architectura_lang::FileLoader::new("bls.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "bls.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| panic!("bls.asem must compile:\n{}", diagnostics.render()));
 
     let mut routes: Vec<&str> = unit
         .programs

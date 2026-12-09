@@ -1,7 +1,7 @@
 //! Structural parity for the SSE and AVX PUNPCK family.
 //!
 //! The expected streams mirror the former `punpck_sse!`/`punpck_avx!` macros
-//! in archsem-x86/src/programs.rs. This gate covers all 16 routes, including
+//! in archsem-x86/src/programs.rs. This gate covers all 24 routes, including
 //! the static lane predicate, lane-index expression, width forms, and AVX
 //! masked writeback.
 
@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
+
+mod common;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -252,19 +254,9 @@ fn punpck_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_punpck_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/punpck.asem"))
-        .expect("read punpck.asem");
-    let unit = architectura_lang::compile_with_loader(
-        "punpck.asem",
-        &source,
-        &architectura_lang::RegisterEnv::new(),
-        &architectura_lang::FileLoader::new(
-            "punpck.asem",
-            &root.join("architectura/semantics/x86/punpck.asem"),
-        ),
-    )
-    .unwrap_or_else(|d| panic!("punpck.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/punpck.asem");
+    let source = std::fs::read_to_string(&path).expect("read punpck.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, lane_mask, base_offset, lanes) in [
         ("PUNPCKLBW", 8, 15, 0, 16),
@@ -295,6 +287,10 @@ fn each_route_is_the_exact_punpck_structure() {
         ("VPUNPCKHBW", 8, 3, 15, 8),
         ("VPUNPCKLWD", 16, 4, 7, 0),
         ("VPUNPCKHWD", 16, 4, 7, 4),
+        ("VPUNPCKLBW.evex", 8, 3, 15, 0),
+        ("VPUNPCKHBW.evex", 8, 3, 15, 8),
+        ("VPUNPCKLWD.evex", 16, 4, 7, 0),
+        ("VPUNPCKHWD.evex", 16, 4, 7, 4),
     ] {
         let program = unit
             .programs
@@ -317,6 +313,10 @@ fn each_route_is_the_exact_punpck_structure() {
         ("VPUNPCKHDQ", 32, 5, 3, 2),
         ("VPUNPCKLQDQ", 64, 6, 1, 0),
         ("VPUNPCKHQDQ", 64, 6, 1, 1),
+        ("VPUNPCKLDQ.evex", 32, 5, 3, 0),
+        ("VPUNPCKHDQ.evex", 32, 5, 3, 2),
+        ("VPUNPCKLQDQ.evex", 64, 6, 1, 0),
+        ("VPUNPCKHQDQ.evex", 64, 6, 1, 1),
     ] {
         let program = unit
             .programs
@@ -332,5 +332,5 @@ fn each_route_is_the_exact_punpck_structure() {
         );
     }
 
-    assert_eq!(unit.programs.len(), 16);
+    assert_eq!(unit.programs.len(), 24);
 }

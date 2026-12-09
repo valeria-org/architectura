@@ -2,6 +2,7 @@ language asem 1.0;
 module x86.cmpccxadd;
 import "registers.asem";
 import "atomic_alu.asem";
+import "apx_activation.asem";
 
 // CMPccXADD: compare the memory destination against the first register
 // operand, and add the second register operand to memory only when the
@@ -34,16 +35,31 @@ import "atomic_alu.asem";
 // The instruction raises #GP(0) when the memory operand is not naturally
 // aligned (4 or 8 bytes), before any access.
 
-template cmpccxadd() {
-    let addr = effective_address operand 0;
+template cmpccxadd(apx: width) {
+    static if apx {
+        expand require_apx();
+        expand long_linear_operand(0) -> (raw_address);
+        expand mask_data_linear_address(raw_address) -> (addr);
+    } else {
+        let addr = effective_address operand 0;
+    }
     let compare = read operand 1 : bits<dst_width>;
     let addend = read operand 2 : bits<dst_width>;
 
-    let align_mask = const sub(div(dst_width, 8), 1) : bits<addr_width>;
-    let offset = binop and(addr, align_mask) : bits<addr_width>;
-    let aligned_zero = const 0 : bits<addr_width>;
+    let align_mask = const sub(div(dst_width, 8), 1) : bits<8>;
+    let address_low = trunc(addr) : bits<8>;
+    let offset = binop and(address_low, align_mask) : bits<8>;
+    let aligned_zero = const 0 : bits<8>;
     let misaligned = cmp ne(offset, aligned_zero);
-    fault GP_UNALIGNED when misaligned;
+    static if apx {
+        // XED specifies natural alignment. Bochs checks it before translating
+        // the destination and reporting an address fault.
+        fault GP_UNALIGNED when misaligned code (const 0 : bits<32>);
+        let active = const 1 : bits<1>;
+        expand require_canonical_operand(0, addr, active, 0);
+    } else {
+        fault GP_UNALIGNED when misaligned;
+    }
 
     let zero = const 0 : bits<dst_width_x2>;
     let pair_low = vec_insert(zero, compare, 0);
@@ -99,7 +115,8 @@ template cmpccxadd() {
     finish fallthrough;
 }
 
-program CMPCCXADD route "CMPccXADD" = cmpccxadd();
+program CMPCCXADD route "CMPccXADD" = cmpccxadd(0);
+program APX_CMPCCXADD route "APX_CMPCCXADD" = cmpccxadd(1);
 
 // All sixteen conditions at both widths share the one program above; the
 // forms differ only in their encoding and in which predicate the decoder
@@ -488,4 +505,550 @@ form CMPNZXADD_M64 for CMPCCXADD {
     operand 1 read_write reg gpr : bits<64>;
     operand 2 read reg gpr : bits<64>;
     memory operand 0 read_write may_fault may_alias locked;
+}
+
+// EVEX forms use the same condition order as the opcode low nibble.
+form APX_CMPOXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPOXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPOXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPOXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNOXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNOXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNOXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNOXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPBXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPBXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPBXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPBXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNBXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNBXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNBXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNBXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPZXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPZXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPZXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPZXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNZXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNZXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNZXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNZXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPBEXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPBEXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPBEXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPBEXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNBEXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNBEXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNBEXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNBEXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPSXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPSXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPSXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPSXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNSXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNSXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNSXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNSXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPPXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPPXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPPXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPPXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNPXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNPXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNPXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNPXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPLXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPLXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPLXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPLXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNLXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNLXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNLXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNLXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPLEXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPLEXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPLEXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPLEXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNLEXADD_M32_R32_R32 for APX_CMPCCXADD {
+    decoder "APX_CMPNLEXADD_M32_R32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<32>;
+    operand 1 read_write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 2 read reg gpr : bits<32>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+form APX_CMPNLEXADD_M64_R64_R64 for APX_CMPCCXADD {
+    decoder "APX_CMPNLEXADD_M64_R64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cmpccxadd);
+    lowering atomic_rmw;
+    operand 0 read_write mem any : bits<64>;
+    operand 1 read_write reg gpr : bits<64>;
+    operand 2 read reg gpr : bits<64>;
+    memory operand 0 read_write may_fault may_alias locked;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
 }

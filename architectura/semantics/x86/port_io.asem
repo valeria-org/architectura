@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.port_io;
 import "registers.asem";
+import "string_rep.asem";
 
 // Port I/O (IN, OUT, INS, OUTS) is an exact access to the architecturally
 // separate I/O address space (`space io`): the port number is the address, the
@@ -208,9 +209,7 @@ template port_out() {
 // while rCX at the address size is nonzero, exactly like REP STOS/LODS.
 template ins_root() {
     static if has_rep_prefix {
-        let count = read reg RCX : bits<addr_width>;
-        let zero = const 0 : bits<addr_width>;
-        let nonzero = cmp ne(count, zero);
+        expand rep_string_start(0, 0, 0) -> (nonzero);
         finish rep nonzero body INS_BODY latch REP_IO_COUNT_LATCH;
     } else {
         let port = read reg RDX : bits<16>;
@@ -234,9 +233,7 @@ template ins_root() {
 
 template outs_root() {
     static if has_rep_prefix {
-        let count = read reg RCX : bits<addr_width>;
-        let zero = const 0 : bits<addr_width>;
-        let nonzero = cmp ne(count, zero);
+        expand rep_string_start(0, 0, 0) -> (nonzero);
         finish rep nonzero body OUTS_BODY latch REP_IO_COUNT_LATCH;
     } else {
         let rsi = read reg RSI : bits<addr_width>;

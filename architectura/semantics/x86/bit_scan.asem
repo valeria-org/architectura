@@ -2,14 +2,11 @@ language asem 1.0;
 module x86.bit_scan;
 import "choices.asem";
 
-// For a zero source the AMD APM specifies an unchanged destination, while
-// the Intel SDM leaves the destination undefined. Intel Coffee Lake and QEMU
-// TCG both retain the operand-size bits in the observed 16/32/64-bit forms.
-// With an r32 destination in 64-bit mode, Coffee Lake preserves the full
-// register and QEMU TCG clears bits 63:32 with either CPUID vendor string.
-// Choice 8710 selects whether to skip the zero-extending write on that path.
-// ZF reports whether the source was zero. The other five arithmetic flags
-// are independently unspecified.
+// For a zero source the AMD APM and Intel SDM rev. 093 specify an unchanged
+// destination. Intel notes that some older CPUs clear the upper half of the
+// r32 destination. Coffee Lake and the sampled BinPrey hardware preserved
+// the full register. QEMU TCG cleared bits 63:32 with either CPUID vendor
+// string. Choice 8710 selects whether to skip that zero-extending write.
 fragment write_scan_result(source_zero: value, result: value, source: value, zero: value) {
     let destination = read operand 0 : bits<dst_width>;
     let selected = select(source_zero, destination, result);
@@ -31,16 +28,124 @@ fragment write_scan_result(source_zero: value, result: value, source: value, zer
     }
 }
 
+// ZF always reports whether the source was zero. The remaining flags are
+// unspecified (0), preserved (1), or follow QEMU TCG (2) or Bochs (3).
+// Profile 4 clears CF/OF/SF/AF and derives PF from the index, using zero
+// for parity when no bit is found. BinPrey records show this on Ryzen
+// 8845HS/9950X3D, Core i5-13600 and Core Ultra 7 358H.
+// libLISA observed preservation on Ryzen 3900X in the long-mode r32/r64
+// records 0FBCC0, 0FBDC0, 480FBCC0 and 480FBDC0. BinPrey also observed
+// preservation on Ryzen 3600 and 5825U. Intel SDM rev. 093 documents
+// preservation on some older Intel CPUs. Its source-population parity
+// rule disagrees with the captured Coffee Lake BSF of 0x8080 (PF=0).
+// Profile 5 follows the 16- and 32-bit Intel 386EX SingleStepTests captures.
+// The 64-bit forms fall back to 0.
+choice BIT_SCAN_STATUS_FLAGS = implementation_defined scope machine_profile key 8720 values(0, 1, 2, 3, 4, 5) : bits<3>;
+
+fragment bit_scan_386(reverse: width, source: value, index_for_parity: value, zero: value) -> (parity_source, carry, overflow, sign, auxiliary, overflow_known) {
+    let negated = binop sub(zero, source) : bits<dst_width>;
+    let negated_negative = cmp slt(negated, zero);
+    let one = const 1 : bits<dst_width>;
+    static if reverse {
+        // On BSR, SF/PF/AF match the flags of negating the source.
+        let parity_source = snapshot(negated) : bits<dst_width>;
+        let sign = snapshot(negated_negative) : bits<1>;
+        let nibble_mask = const 15 : bits<dst_width>;
+        let low_nibble = binop and(source, nibble_mask) : bits<dst_width>;
+        let auxiliary = cmp ne(low_nibble, zero);
+
+        // CF and OF are formed from the bits below the highest set bit.
+        let leading_index = const sub(dst_width, 1) : bits<dst_width>;
+        let leading_zeroes = binop sub(leading_index, index_for_parity) : bits<dst_width>;
+        let normalized = binop shl(source, leading_zeroes) : bits<dst_width>;
+        let second_index = const sub(dst_width, 2) : bits<dst_width>;
+        let third_index = const sub(dst_width, 3) : bits<dst_width>;
+        let second = binop lshr(normalized, second_index) : bits<dst_width>;
+        let third = binop lshr(normalized, third_index) : bits<dst_width>;
+        let carry = trunc(second) : bits<1>;
+        let third_bit = trunc(third) : bits<1>;
+        let adjacent_differs = binop xor(carry, third_bit) : bits<1>;
+        let only_low_bit = cmp eq(source, one);
+        let overflow = binop or(only_low_bit, adjacent_differs) : bits<1>;
+
+        // The archive gives OF for zero, one, and sources of at least eight.
+        let eight = const 8 : bits<dst_width>;
+        let has_low_index = cmp ule(source, one);
+        let has_high_index = cmp uge(source, eight);
+        let overflow_known = binop or(has_low_index, has_high_index) : bits<1>;
+    } else {
+        // On BSF, the low source bit selects parity from either the
+        // negated source or the reported index.
+        let source_low_bit = trunc(source) : bits<1>;
+        let parity_source = select(source_low_bit, negated, index_for_parity);
+        let sign = binop and(source_low_bit, negated_negative) : bits<1>;
+        let second = binop lshr(source, one) : bits<dst_width>;
+        let second_bit = trunc(second) : bits<1>;
+        let carry = binop and(source_low_bit, second_bit) : bits<1>;
+        let source_negative = cmp slt(source, zero);
+        let overflow = binop and(source_low_bit, source_negative) : bits<1>;
+        let auxiliary = snapshot(source_low_bit) : bits<1>;
+        let overflow_known = const 1 : bits<1>;
+    }
+}
+
+fragment bit_scan_flags(reverse: width, source: value, result: value, zero: value, source_zero: value) {
+    let policy = choose BIT_SCAN_STATUS_FLAGS;
+    let unspecified_code = const 0 : bits<3>;
+    let preserve_code = const 1 : bits<3>;
+    let qemu_code = const 2 : bits<3>;
+    let bochs_code = const 3 : bits<3>;
+    let intel_386_code = const 5 : bits<3>;
+    let unspecified = cmp eq(policy, unspecified_code);
+    let always_preserves = cmp eq(policy, preserve_code);
+    let uses_source_flags = cmp eq(policy, qemu_code);
+    let bochs = cmp eq(policy, bochs_code);
+    let preserves_on_zero = binop and(bochs, source_zero) : bits<1>;
+    let preserve_flags = binop or(always_preserves, preserves_on_zero) : bits<1>;
+    let update_flags = unop not(preserve_flags) : bits<1>;
+    let source_negative = cmp slt(source, zero);
+    let default_sign = binop and(uses_source_flags, source_negative) : bits<1>;
+    let index_for_parity = select(source_zero, zero, result);
+    let default_parity = select(uses_source_flags, source, index_for_parity);
+    let uses_386 = cmp eq(policy, intel_386_code);
+    static if dst_width_eq(64) {
+        let flags_unspecified = binop or(unspecified, uses_386) : bits<1>;
+        let overflow_unspecified = snapshot(flags_unspecified) : bits<1>;
+        let parity_source = snapshot(default_parity) : bits<dst_width>;
+        let profile_sign = snapshot(default_sign) : bits<1>;
+        let profile_carry = const 0 : bits<1>;
+        let profile_aux = const 0 : bits<1>;
+        let profile_overflow = const 0 : bits<1>;
+    } else {
+        expand bit_scan_386(reverse, source, index_for_parity, zero) -> (parity_386, carry_386, overflow_386, sign_386, aux_386, overflow_386_known);
+        let flags_unspecified = snapshot(unspecified) : bits<1>;
+        let unknown_386_overflow = unop not(overflow_386_known) : bits<1>;
+        let unknown_selected_overflow = binop and(uses_386, unknown_386_overflow) : bits<1>;
+        let overflow_unspecified = binop or(unspecified, unknown_selected_overflow) : bits<1>;
+        let parity_source = select(uses_386, parity_386, default_parity);
+        let profile_sign = select(uses_386, sign_386, default_sign);
+        let profile_carry = binop and(uses_386, carry_386) : bits<1>;
+        let profile_aux = binop and(uses_386, aux_386) : bits<1>;
+        let profile_overflow = binop and(uses_386, overflow_386) : bits<1>;
+    }
+
+    flags over(result: parity_source, a: source, b: zero) : bits<dst_width> {
+        zero      <- source_zero;
+        sign      <- select(flags_unspecified, undefined, profile_sign) when update_flags;
+        parity    <- select(flags_unspecified, undefined, pf) when update_flags;
+        carry     <- select(flags_unspecified, undefined, profile_carry) when update_flags;
+        aux_carry <- select(flags_unspecified, undefined, profile_aux) when update_flags;
+        overflow  <- select(overflow_unspecified, undefined, profile_overflow) when update_flags;
+    }
+}
+
 template bsf() {
     let source = read operand 1 : bits<dst_width>;
     let result = unop ctz(source) : bits<dst_width>;
     let zero = const 0 : bits<dst_width>;
     let source_zero = cmp eq(source, zero);
     expand write_scan_result(source_zero, result, source, zero);
-    flags {
-        zero <- source_zero;
-        rest  <- undefined;
-    }
+    expand bit_scan_flags(0, source, result, zero, source_zero);
     finish fallthrough;
 }
 
@@ -54,10 +159,7 @@ template bsr() {
     let zero = const 0 : bits<dst_width>;
     let source_zero = cmp eq(source, zero);
     expand write_scan_result(source_zero, result, source, zero);
-    flags {
-        zero <- source_zero;
-        rest  <- undefined;
-    }
+    expand bit_scan_flags(1, source, result, zero, source_zero);
     finish fallthrough;
 }
 

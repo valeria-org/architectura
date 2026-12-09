@@ -1,0 +1,74 @@
+language asem 1.0;
+module x86.amx_int8;
+import "amx_state.asem";
+
+// Each B dword contributes four independently extended bytes to its output
+// dword. The accumulator and every product use 32-bit modular arithmetic.
+fragment amx_int8_accumulate_row(
+    accumulator: bits<512>, left: bits<32>, right: bits<512>, signed_a: const, signed_b: const
+) -> (sum) {
+    let sum = snapshot(accumulator) : bits<512>;
+    let right_shift = vec_broadcast((const 24 : bits<32>)) lanes(32, 16);
+    static for byte in { 0, 1, 2, 3 } {
+        let left_byte = vec_extract(left, byte) : bits<8>;
+        static if signed_a {
+            let left_value = sext(left_byte) : bits<32>;
+        } else {
+            let left_value = zext(left_byte) : bits<32>;
+        }
+        let left_values = vec_broadcast(left_value) lanes(32, 16);
+        let left_shift = const mul(sub(3, byte), 8) : bits<32>;
+        let left_shift = vec_broadcast(left_shift) lanes(32, 16);
+        let right_bytes = vec_binop shl(right, left_shift) lanes(32, 16);
+        static if signed_b {
+            let right_values = vec_binop ashr(right_bytes, right_shift) lanes(32, 16);
+        } else {
+            let right_values = vec_binop lshr(right_bytes, right_shift) lanes(32, 16);
+        }
+        let products = vec_binop mul(left_values, right_values) lanes(32, 16);
+        let sum = vec_binop add(sum, products) lanes(32, 16);
+    }
+}
+
+// Intel SDM Vol. 2, AMX-E4 and TDPBSSD/TDPBSUD/TDPBUSD/TDPBUUD.
+fragment amx_int8_dot(signed_a: const, signed_b: const) {
+    expand amx_require_dot_tiles() -> (config, c_rows, c_dwords, a_dwords);
+    let old_destination = read operand 0 : bits<8192>;
+    let tile_a = read operand 1 : bits<8192>;
+    let tile_b = read operand 2 : bits<8192>;
+    let zero_row = const 0 : bits<512>;
+    let zero_dword = const 0 : bits<32>;
+    let full_dword = const 0xffffffff : bits<32>;
+    let column_mask = const 0 : bits<512>;
+    static for column in 0 .. 16 {
+        let column_index = const column : bits<14>;
+        let column_active = cmp ult(column_index, c_dwords);
+        let lane_mask = select(column_active, full_dword, zero_dword);
+        let column_mask = vec_insert(column_mask, lane_mask, column);
+    }
+
+    // TMUL always begins at row zero. Inactive inner products contribute zero,
+    // and both the destination row tails and rows outside M are cleared.
+    let result = const 0 : bits<8192>;
+    static for row in 0 .. 16 {
+        let accumulator = vec_extract(old_destination, row) : bits<512>;
+        let row_a = vec_extract(tile_a, row) : bits<512>;
+        static for group in 0 .. 16 {
+            let group_index = const group : bits<14>;
+            let group_active = cmp ult(group_index, a_dwords);
+            let left = vec_extract(row_a, group) : bits<32>;
+            let left = select(group_active, left, zero_dword);
+            let right = vec_extract(tile_b, group) : bits<512>;
+            expand amx_int8_accumulate_row(accumulator, left, right, signed_a, signed_b)
+                -> (sum);
+            let accumulator = snapshot(sum) : bits<512>;
+        }
+        let accumulator = binop and(accumulator, column_mask) : bits<512>;
+        let row_index = const row : bits<8>;
+        let row_active = cmp ult(row_index, c_rows);
+        let row_result = select(row_active, accumulator, zero_row);
+        let result = vec_insert(result, row_result, row);
+    }
+    write operand 0 <- result;
+    expand amx_clear_start_row(config);
+}

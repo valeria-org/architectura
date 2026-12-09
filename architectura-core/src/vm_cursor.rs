@@ -121,7 +121,7 @@ impl<V: Clone> ProgramCursor<V> {
         ctx.emitter.set_terminal_semantic_site(None);
         ctx.emitter
             .set_compound_instruction(program.compound_instruction());
-        emit_memory_alignment_guard(ctx, &insn, &mut StaticHooks);
+        start_memory_alignment(ctx, &insn, &mut StaticHooks, &mut env);
         Ok(Self {
             context: Context {
                 arch: *ctx.arch,

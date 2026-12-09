@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.punpck;
+import "avx_activation.asem";
 import "unpack_fp.asem";
 
 // Packed integer unpack/interleave family. These explicit programs reproduce
@@ -14,6 +15,8 @@ template punpck_sse(
     base_offset: width,
     lane_count: width
 ) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src0 = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -45,8 +48,10 @@ template punpck_avx(
     elem_bits: width,
     log2_lanes: width,
     lane_mask: width,
-    base_offset: width
+    base_offset: width,
+    evex: width
 ) {
+    expand avx_require_state(evex);
     let src0 = read operand 1 : bits<operand_width(0)>;
     let src1 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -77,7 +82,8 @@ template punpck_avx(
 // EVEX VPUNPCK{L,H}{DQ,QDQ} admit `{1toN}`: the rm source may be one element
 // broadcast across the lanes, so they share VUNPCK*PS/PD's `unpack_avx`
 // (`unpack_fp.asem`). Byte/word unpacks have no broadcast form and keep the
-// plain four-slot `punpck_avx` stream.
+// plain `punpck_avx` stream. Both EVEX groups fetch the memory source
+// independently of the destination mask.
 
 program PUNPCKLBW route "PUNPCKLBW" = punpck_sse(8, 15, 0, 16);
 program PUNPCKHBW route "PUNPCKHBW" = punpck_sse(8, 15, 8, 16);
@@ -88,20 +94,31 @@ program PUNPCKHDQ route "PUNPCKHDQ" = punpck_sse(32, 3, 2, 4);
 program PUNPCKLQDQ route "PUNPCKLQDQ" = punpck_sse(64, 1, 0, 2);
 program PUNPCKHQDQ route "PUNPCKHQDQ" = punpck_sse(64, 1, 1, 2);
 
-program VPUNPCKLBW route "VPUNPCKLBW" = punpck_avx(8, 3, 15, 0);
-program VPUNPCKHBW route "VPUNPCKHBW" = punpck_avx(8, 3, 15, 8);
-program VPUNPCKLWD route "VPUNPCKLWD" = punpck_avx(16, 4, 7, 0);
-program VPUNPCKHWD route "VPUNPCKHWD" = punpck_avx(16, 4, 7, 4);
-program VPUNPCKLDQ route "VPUNPCKLDQ" = unpack_avx(32, 5, 3, 0);
-program VPUNPCKHDQ route "VPUNPCKHDQ" = unpack_avx(32, 5, 3, 2);
-program VPUNPCKLQDQ route "VPUNPCKLQDQ" = unpack_avx(64, 6, 1, 0);
-program VPUNPCKHQDQ route "VPUNPCKHQDQ" = unpack_avx(64, 6, 1, 1);
+program VPUNPCKLBW route "VPUNPCKLBW" = punpck_avx(8, 3, 15, 0, 0);
+program VPUNPCKLBW_EVEX route "VPUNPCKLBW.evex" = punpck_avx(8, 3, 15, 0, 1);
+program VPUNPCKHBW route "VPUNPCKHBW" = punpck_avx(8, 3, 15, 8, 0);
+program VPUNPCKHBW_EVEX route "VPUNPCKHBW.evex" = punpck_avx(8, 3, 15, 8, 1);
+program VPUNPCKLWD route "VPUNPCKLWD" = punpck_avx(16, 4, 7, 0, 0);
+program VPUNPCKLWD_EVEX route "VPUNPCKLWD.evex" = punpck_avx(16, 4, 7, 0, 1);
+program VPUNPCKHWD route "VPUNPCKHWD" = punpck_avx(16, 4, 7, 4, 0);
+program VPUNPCKHWD_EVEX route "VPUNPCKHWD.evex" = punpck_avx(16, 4, 7, 4, 1);
+program VPUNPCKLDQ route "VPUNPCKLDQ" = unpack_avx(32, 5, 3, 0, 0);
+program VPUNPCKLDQ_EVEX route "VPUNPCKLDQ.evex" = unpack_avx(32, 5, 3, 0, 1);
+program VPUNPCKHDQ route "VPUNPCKHDQ" = unpack_avx(32, 5, 3, 2, 0);
+program VPUNPCKHDQ_EVEX route "VPUNPCKHDQ.evex" = unpack_avx(32, 5, 3, 2, 1);
+program VPUNPCKLQDQ route "VPUNPCKLQDQ" = unpack_avx(64, 6, 1, 0, 0);
+program VPUNPCKLQDQ_EVEX route "VPUNPCKLQDQ.evex" = unpack_avx(64, 6, 1, 0, 1);
+program VPUNPCKHQDQ route "VPUNPCKHQDQ" = unpack_avx(64, 6, 1, 1, 0);
+program VPUNPCKHQDQ_EVEX route "VPUNPCKHQDQ.evex" = unpack_avx(64, 6, 1, 1, 1);
 
 form PUNPCKLBW_XMM_XMMM128 for PUNPCKLBW {
     decoder "Punpcklbw_xmm_xmmm128";
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -111,6 +128,9 @@ form PUNPCKHBW_XMM_XMMM128 for PUNPCKHBW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -120,6 +140,9 @@ form PUNPCKLWD_XMM_XMMM128 for PUNPCKLWD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -129,6 +152,9 @@ form PUNPCKHWD_XMM_XMMM128 for PUNPCKHWD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -138,6 +164,9 @@ form PUNPCKLDQ_XMM_XMMM128 for PUNPCKLDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -147,6 +176,9 @@ form PUNPCKHDQ_XMM_XMMM128 for PUNPCKHDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -156,6 +188,9 @@ form PUNPCKLQDQ_XMM_XMMM128 for PUNPCKLQDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -165,6 +200,9 @@ form PUNPCKHQDQ_XMM_XMMM128 for PUNPCKHQDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering unpack;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -174,6 +212,10 @@ form VPUNPCKLBW_XMM_XMM_XMMM128 for VPUNPCKLBW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -184,16 +226,24 @@ form VPUNPCKLBW_YMM_YMM_YMMM256 for VPUNPCKLBW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
 }
-form VPUNPCKLBW_XMM_K1Z_XMM_XMMM128 for VPUNPCKLBW {
+form VPUNPCKLBW_XMM_K1Z_XMM_XMMM128 for VPUNPCKLBW_EVEX {
     decoder "EVEX_Vpunpcklbw_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -202,11 +252,15 @@ form VPUNPCKLBW_XMM_K1Z_XMM_XMMM128 for VPUNPCKLBW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLBW_YMM_K1Z_YMM_YMMM256 for VPUNPCKLBW {
+form VPUNPCKLBW_YMM_K1Z_YMM_YMMM256 for VPUNPCKLBW_EVEX {
     decoder "EVEX_Vpunpcklbw_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -215,11 +269,15 @@ form VPUNPCKLBW_YMM_K1Z_YMM_YMMM256 for VPUNPCKLBW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLBW_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLBW {
+form VPUNPCKLBW_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLBW_EVEX {
     decoder "EVEX_Vpunpcklbw_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -233,6 +291,10 @@ form VPUNPCKLWD_XMM_XMM_XMMM128 for VPUNPCKLWD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -243,16 +305,24 @@ form VPUNPCKLWD_YMM_YMM_YMMM256 for VPUNPCKLWD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
 }
-form VPUNPCKLWD_XMM_K1Z_XMM_XMMM128 for VPUNPCKLWD {
+form VPUNPCKLWD_XMM_K1Z_XMM_XMMM128 for VPUNPCKLWD_EVEX {
     decoder "EVEX_Vpunpcklwd_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -261,11 +331,15 @@ form VPUNPCKLWD_XMM_K1Z_XMM_XMMM128 for VPUNPCKLWD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLWD_YMM_K1Z_YMM_YMMM256 for VPUNPCKLWD {
+form VPUNPCKLWD_YMM_K1Z_YMM_YMMM256 for VPUNPCKLWD_EVEX {
     decoder "EVEX_Vpunpcklwd_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -274,11 +348,15 @@ form VPUNPCKLWD_YMM_K1Z_YMM_YMMM256 for VPUNPCKLWD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLWD_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLWD {
+form VPUNPCKLWD_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLWD_EVEX {
     decoder "EVEX_Vpunpcklwd_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -292,6 +370,10 @@ form VPUNPCKLDQ_XMM_XMM_XMMM128 for VPUNPCKLDQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -302,6 +384,10 @@ form VPUNPCKLDQ_YMM_YMM_YMMM256 for VPUNPCKLDQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -312,6 +398,10 @@ form VPUNPCKHBW_XMM_XMM_XMMM128 for VPUNPCKHBW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -322,16 +412,24 @@ form VPUNPCKHBW_YMM_YMM_YMMM256 for VPUNPCKHBW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
 }
-form VPUNPCKHBW_XMM_K1Z_XMM_XMMM128 for VPUNPCKHBW {
+form VPUNPCKHBW_XMM_K1Z_XMM_XMMM128 for VPUNPCKHBW_EVEX {
     decoder "EVEX_Vpunpckhbw_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -340,11 +438,15 @@ form VPUNPCKHBW_XMM_K1Z_XMM_XMMM128 for VPUNPCKHBW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHBW_YMM_K1Z_YMM_YMMM256 for VPUNPCKHBW {
+form VPUNPCKHBW_YMM_K1Z_YMM_YMMM256 for VPUNPCKHBW_EVEX {
     decoder "EVEX_Vpunpckhbw_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -353,11 +455,15 @@ form VPUNPCKHBW_YMM_K1Z_YMM_YMMM256 for VPUNPCKHBW {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHBW_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHBW {
+form VPUNPCKHBW_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHBW_EVEX {
     decoder "EVEX_Vpunpckhbw_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -371,6 +477,10 @@ form VPUNPCKHWD_XMM_XMM_XMMM128 for VPUNPCKHWD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -381,16 +491,24 @@ form VPUNPCKHWD_YMM_YMM_YMMM256 for VPUNPCKHWD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
 }
-form VPUNPCKHWD_XMM_K1Z_XMM_XMMM128 for VPUNPCKHWD {
+form VPUNPCKHWD_XMM_K1Z_XMM_XMMM128 for VPUNPCKHWD_EVEX {
     decoder "EVEX_Vpunpckhwd_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -399,11 +517,15 @@ form VPUNPCKHWD_XMM_K1Z_XMM_XMMM128 for VPUNPCKHWD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHWD_YMM_K1Z_YMM_YMMM256 for VPUNPCKHWD {
+form VPUNPCKHWD_YMM_K1Z_YMM_YMMM256 for VPUNPCKHWD_EVEX {
     decoder "EVEX_Vpunpckhwd_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -412,11 +534,15 @@ form VPUNPCKHWD_YMM_K1Z_YMM_YMMM256 for VPUNPCKHWD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHWD_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHWD {
+form VPUNPCKHWD_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHWD_EVEX {
     decoder "EVEX_Vpunpckhwd_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -430,6 +556,10 @@ form VPUNPCKHDQ_XMM_XMM_XMMM128 for VPUNPCKHDQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -440,6 +570,10 @@ form VPUNPCKHDQ_YMM_YMM_YMMM256 for VPUNPCKHDQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -450,6 +584,10 @@ form VPUNPCKLQDQ_XMM_XMM_XMMM128 for VPUNPCKLQDQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -460,6 +598,10 @@ form VPUNPCKLQDQ_YMM_YMM_YMMM256 for VPUNPCKLQDQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -470,6 +612,10 @@ form VPUNPCKHQDQ_XMM_XMM_XMMM128 for VPUNPCKHQDQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -480,16 +626,24 @@ form VPUNPCKHQDQ_YMM_YMM_YMMM256 for VPUNPCKHQDQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
 }
-form VPUNPCKLDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKLDQ {
+form VPUNPCKLDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKLDQ_EVEX {
     decoder "EVEX_Vpunpckldq_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -499,11 +653,15 @@ form VPUNPCKLDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKLDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKLDQ {
+form VPUNPCKLDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKLDQ_EVEX {
     decoder "EVEX_Vpunpckldq_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -513,11 +671,15 @@ form VPUNPCKLDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKLDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLDQ {
+form VPUNPCKLDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLDQ_EVEX {
     decoder "EVEX_Vpunpckldq_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -527,11 +689,15 @@ form VPUNPCKLDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKHDQ {
+form VPUNPCKHDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKHDQ_EVEX {
     decoder "EVEX_Vpunpckhdq_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -541,11 +707,15 @@ form VPUNPCKHDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKHDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKHDQ {
+form VPUNPCKHDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKHDQ_EVEX {
     decoder "EVEX_Vpunpckhdq_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -555,11 +725,15 @@ form VPUNPCKHDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKHDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHDQ {
+form VPUNPCKHDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHDQ_EVEX {
     decoder "EVEX_Vpunpckhdq_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -569,11 +743,15 @@ form VPUNPCKHDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLQDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKLQDQ {
+form VPUNPCKLQDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKLQDQ_EVEX {
     decoder "EVEX_Vpunpcklqdq_xmm_k1z_xmm_xmmm128b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -583,11 +761,15 @@ form VPUNPCKLQDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKLQDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLQDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKLQDQ {
+form VPUNPCKLQDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKLQDQ_EVEX {
     decoder "EVEX_Vpunpcklqdq_ymm_k1z_ymm_ymmm256b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -597,11 +779,15 @@ form VPUNPCKLQDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKLQDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKLQDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLQDQ {
+form VPUNPCKLQDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLQDQ_EVEX {
     decoder "EVEX_Vpunpcklqdq_zmm_k1z_zmm_zmmm512b64";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -611,11 +797,15 @@ form VPUNPCKLQDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKLQDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHQDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKHQDQ {
+form VPUNPCKHQDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKHQDQ_EVEX {
     decoder "EVEX_Vpunpckhqdq_xmm_k1z_xmm_xmmm128b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -625,11 +815,15 @@ form VPUNPCKHQDQ_XMM_K1Z_XMM_XMMM128 for VPUNPCKHQDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHQDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKHQDQ {
+form VPUNPCKHQDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKHQDQ_EVEX {
     decoder "EVEX_Vpunpckhqdq_ymm_k1z_ymm_ymmm256b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -639,11 +833,15 @@ form VPUNPCKHQDQ_YMM_K1Z_YMM_YMMM256 for VPUNPCKHQDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VPUNPCKHQDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHQDQ {
+form VPUNPCKHQDQ_ZMM_K1Z_ZMM_ZMMM512 for VPUNPCKHQDQ_EVEX {
     decoder "EVEX_Vpunpckhqdq_zmm_k1z_zmm_zmmm512b64";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering unpack;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;

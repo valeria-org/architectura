@@ -1350,6 +1350,9 @@ impl CanonicalEncode for crate::CompareExchangeFailureOrdering {
 
 impl CanonicalEncode for crate::MemoryEventDescriptor {
     fn encode_canonical(&self, encoder: &mut CanonicalEncoder) -> Result<(), CanonicalError> {
+        if self.writeback_on_failure {
+            encoder.tag("compare-exchange-failure-writeback")?;
+        }
         self.kind.encode_canonical(encoder)?;
         self.bindings.encode_canonical(encoder)?;
         self.false_status.encode_canonical(encoder)?;
@@ -2187,6 +2190,7 @@ impl CanonicalEncode for crate::SegmentAccess {
         encoder.tag(match self {
             Self::Read => "read",
             Self::Write => "write",
+            Self::ReadOrExecute => "read-or-execute",
         })
     }
 }
@@ -2781,7 +2785,7 @@ impl CanonicalEncode for crate::SemProgramRef<'_> {
 }
 
 macro_rules! canonical_fields {
-    ($encoder:expr, $tag:literal $(, $field:expr)* $(,)?) => {{
+    ($encoder:expr, $tag:expr $(, $field:expr)* $(,)?) => {{
         $encoder.tag($tag)?;
         $($field.encode_canonical($encoder)?;)*
         Ok(())
@@ -3139,9 +3143,14 @@ impl CanonicalEncode for crate::MicroOpRef<'_> {
                 w,
                 event,
                 failure_ordering,
+                writeback_on_failure,
             } => canonical_fields!(
                 encoder,
-                "atomic-compare-exchange",
+                if *writeback_on_failure {
+                    "atomic-compare-exchange-writeback"
+                } else {
+                    "atomic-compare-exchange"
+                },
                 old,
                 ok,
                 addr,

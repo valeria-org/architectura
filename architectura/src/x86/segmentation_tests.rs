@@ -929,26 +929,32 @@ fn padlock_rep_xsha_checks_the_message_and_digest_extents() {
 
 #[test]
 fn monitor_and_clzero_address_ds_honoring_overrides() {
+    let monitor = |probe: &mut Probe, bytes: &[u8]| {
+        probe
+            .opaque_outputs
+            .insert("x86.wait.context".into(), vec![0]);
+        lift(probe, PROT32, bytes).unwrap();
+    };
     // MONITOR: DS:[EAX], checked as a byte load.
     let mut probe = protected();
     cache(&mut probe, 3, 0x10, 0x5000, 0xffff, DATA_AR);
     cache(&mut probe, 4, 0x10, 0x9000, 0xffff, DATA_AR);
     probe.registers.insert(regmap::RAX, 0x10);
-    lift(&mut probe, PROT32, &[0x0f, 0x01, 0xc8]).unwrap();
-    assert_eq!(opaque_args(&probe, "x86.monitor")[0], Some(0x5010));
+    monitor(&mut probe, &[0x0f, 0x01, 0xc8]);
+    assert_eq!(opaque_args(&probe, "x86.wait.monitor")[2], Some(0x5010));
     assert!(probe.fired.is_empty());
     let mut probe = protected();
     cache(&mut probe, 4, 0x10, 0x9000, 0xffff, DATA_AR);
     probe.registers.insert(regmap::RAX, 0x10);
-    lift(&mut probe, PROT32, &[0x64, 0x0f, 0x01, 0xc8]).unwrap();
-    assert_eq!(opaque_args(&probe, "x86.monitor")[0], Some(0x9010));
+    monitor(&mut probe, &[0x64, 0x0f, 0x01, 0xc8]);
+    assert_eq!(opaque_args(&probe, "x86.wait.monitor")[2], Some(0x9010));
     let mut probe = protected();
     cache(&mut probe, 3, 0x10, 0x5000, 0xffff, DATA_AR);
     probe.registers.insert(regmap::RAX, 0x1_0000);
-    lift(&mut probe, PROT32, &[0x0f, 0x01, 0xc8]).unwrap();
+    monitor(&mut probe, &[0x0f, 0x01, 0xc8]);
     assert_eq!(probe.fired, vec!["#GP"]);
 
-    // CLZERO with 64-byte lines (choice 9250 = 3): eight 8-byte stores of the
+    // CLZERO with 64-byte lines (choice 9250 = 3): a store of the entire
     // line containing DS:[EAX].
     let run = |prefix: Option<u8>, limit: u128| {
         let mut probe = protected();
@@ -962,32 +968,27 @@ fn monitor_and_clzero_address_ds_honoring_overrides() {
         probe
     };
     let probe = run(None, 0xffff);
-    let lines: Vec<_> = stores(&probe).iter().map(|s| (s.0, s.1)).collect();
-    assert_eq!(
-        lines,
-        (0..8).map(|i| (0x1_1200 + 8 * i, 64)).collect::<Vec<_>>()
-    );
+    assert_eq!(stores(&probe), vec![(0x1_1200, 512, Some(0))]);
     assert!(probe.fired.is_empty());
     let probe = run(Some(0x65), 0xffff);
-    assert_eq!(stores(&probe)[0].0, 0x2_1200);
+    assert_eq!(stores(&probe), vec![(0x2_1200, 512, Some(0))]);
     // The line's upper half is past a limit of 121Fh.
     let probe = run(None, 0x121f);
-    assert_eq!(probe.fired, vec!["#GP"; 4]);
+    assert_eq!(probe.fired, vec!["#GP"]);
 }
 
 #[test]
 fn movdir64b_stores_through_es_and_loads_through_the_operand_segment() {
     // movdir64b eax, [ebx]: destination ES:[EAX], source DS:[EBX].
     let mut probe = protected();
-    cache(&mut probe, 0, 0x10, 0x2_0000, 0xffff, DATA_AR);
+    cache(&mut probe, 0, 0x10, 0x2_0001, 0xffff, DATA_AR);
     cache(&mut probe, 3, 0x10, 0x5_0000, 0xffff, DATA_AR);
-    probe.registers.insert(regmap::RAX, 0x40);
+    // ES produces a 64-byte-aligned address from the unaligned offset.
+    probe.registers.insert(regmap::RAX, 0x3f);
     probe.registers.insert(regmap::RBX, 0x80);
     lift(&mut probe, PROT32, &[0x66, 0x0f, 0x38, 0xf8, 0x03]).unwrap();
-    assert_eq!(
-        opaque_args(&probe, "x86.movdir64b"),
-        vec![Some(0x2_0040), Some(0x5_0080)]
-    );
+    assert_eq!(loads(&probe), vec![(0x5_0080, 512, 32)]);
+    assert_eq!(opaque_args(&probe, "x86.movdir64b")[0], Some(0x2_0040));
     assert!(probe.fired.is_empty());
     // The 64-byte destination ends past ES's limit of 7Eh.
     let mut probe = protected();

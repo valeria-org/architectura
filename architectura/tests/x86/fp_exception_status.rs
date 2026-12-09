@@ -308,23 +308,20 @@ fn the_lane_special_routes_bind_and_fold_every_ieee_status() {
 /// single accumulator that only captured the last one would still pass the
 /// "every op binds a status" test above.
 ///
-/// These are counts over the program *text*, not over executed operations: a
-/// `static for` lowers to an `Unroll` whose body appears once, so `HADDPS`
-/// shows the two adds of one lane pair rather than the four it performs. That
-/// is the right thing to count here — the question is whether every authored
-/// operation folds, and the loop body is authored once.
+/// Count each authored operation once per rounding arm in the program.
+/// A `static for` lowers to an `Unroll` whose body appears once.
 #[test]
 fn each_operation_in_a_multi_step_route_folds_separately() {
     for (mnemonic, expected) in [
-        // One lane pair of the horizontal reduction: one add from each source.
-        ("HADDPS", 2),
-        ("HADDPD", 2),
-        // One lane of the alternating form, in whichever arm the lane selects.
-        ("ADDSUBPS", 2),
-        // Four products plus the three summing adds, all authored inline.
-        ("DPPS", 7),
-        // Two products plus one add.
-        ("DPPD", 3),
+        // Two horizontal adds, each with the shared fragment's two rounding arms.
+        ("HADDPS", 4),
+        ("HADDPD", 4),
+        // Alternating add and subtract, each with two rounding arms.
+        ("ADDSUBPS", 4),
+        // Four products, one pairwise-add loop body and one final add.
+        ("DPPS", 12),
+        // Two products and one pairwise-add loop body.
+        ("DPPD", 6),
     ] {
         let program = architectura::x86::programs::program_for(mnemonic)
             .unwrap_or_else(|| panic!("{mnemonic} program"));
@@ -401,9 +398,8 @@ fn round_suppresses_the_precision_exception_under_imm8_bit_3() {
 }
 
 /// `DPPS`/`DPPD` substitute `+0.0` for a product whose source-select bit is
-/// clear rather than computing it, so a disabled element raises nothing. The
-/// value model multiplies unconditionally, so each product's *fold* carries the
-/// immediate guard instead.
+/// clear. The immediate-bit guard encloses the multiplication and its status
+/// fold, so a disabled element raises nothing.
 #[test]
 fn a_disabled_dot_product_element_folds_nothing() {
     use architectura_core::vm::BuildPred;

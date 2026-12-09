@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.packed_shift;
+import "avx_activation.asem";
 
 // SSE packed shifts. These templates follow the retired explicit
 // `packed_shift!`/`packed_ashift!` streams in archsem-x86/src/programs.rs,
@@ -10,6 +11,8 @@ module x86.packed_shift;
 // its low element only.
 
 template packed_shift<Op: binop>(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let source = read operand 0 : bits<128>;
     let count_source = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -43,6 +46,8 @@ template packed_shift<Op: binop>(elem_bits: width, lane_count: width) {
 }
 
 template packed_ashift(elem_bits: width, sign_fill: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let source = read operand 0 : bits<128>;
     let count_source = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -78,6 +83,7 @@ template packed_ashift(elem_bits: width, sign_fill: width, lane_count: width) {
 // count. The immediate is converted to bits before the bounds check, exactly
 // as in the handwritten `byte_shift_dq!` stream.
 template byte_shift_dq<Op: binop>() {
+    expand sse_require_state();
     let source = read operand 0 : bits<128>;
     let count = const mul(imm_of_operand(1), 8) : bits<128>;
     let bound = const 128 : bits<128>;
@@ -106,6 +112,8 @@ form PSLLW_XMM_IMM8 for PSLLW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -115,6 +123,8 @@ form PSLLD_XMM_IMM8 for PSLLD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -124,6 +134,8 @@ form PSLLQ_XMM_IMM8 for PSLLQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -133,6 +145,8 @@ form PSRLW_XMM_IMM8 for PSRLW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -142,6 +156,8 @@ form PSRLD_XMM_IMM8 for PSRLD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -151,6 +167,8 @@ form PSRLQ_XMM_IMM8 for PSRLQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -160,6 +178,8 @@ form PSRAW_XMM_IMM8 for PSRAW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -169,6 +189,8 @@ form PSRAD_XMM_IMM8 for PSRAD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -178,6 +200,8 @@ form PSLLDQ_XMM_IMM8 for PSLLDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -187,6 +211,8 @@ form PSRLDQ_XMM_IMM8 for PSRLDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read imm any : bits<8> value zero_extend to bits<128>;
@@ -196,6 +222,9 @@ form PSRLW_XMM_XMMM128 for PSRLW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -205,6 +234,9 @@ form PSRLD_XMM_XMMM128 for PSRLD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -214,6 +246,9 @@ form PSRLQ_XMM_XMMM128 for PSRLQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -223,6 +258,9 @@ form PSRAW_XMM_XMMM128 for PSRAW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -232,6 +270,9 @@ form PSRAD_XMM_XMMM128 for PSRAD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -241,6 +282,9 @@ form PSLLW_XMM_XMMM128 for PSLLW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -250,6 +294,9 @@ form PSLLD_XMM_XMMM128 for PSLLD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -259,6 +306,9 @@ form PSLLQ_XMM_XMMM128 for PSLLQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_shift;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;

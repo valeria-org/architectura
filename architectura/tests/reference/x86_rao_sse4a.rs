@@ -51,6 +51,19 @@ fn xmm(index: u32) -> RegisterDesc {
     RegisterDesc::physical(regmap::VEC_BASE + index, regmap::ARCH, 128)
 }
 
+fn enabled_environment() -> ConcreteEnvironment {
+    let mut environment = ConcreteEnvironment::new();
+    for (index, value) in [(0, 0), (4, 1 << 9)] {
+        environment
+            .set_register(
+                regmap::system(regmap::CR_BASE + index, 64),
+                BitVector::from_u64(value, 64).expect("control register value"),
+            )
+            .expect("a control register is settable");
+    }
+    environment
+}
+
 struct Run {
     environment: ConcreteEnvironment,
     mnemonic: &'static str,
@@ -79,7 +92,7 @@ fn run(
         entry.mnemonic
     );
 
-    let mut environment = ConcreteEnvironment::new();
+    let mut environment = enabled_environment();
     for (id, bits, value) in gprs {
         environment
             .set_register(
@@ -363,7 +376,7 @@ fn lift_only(bytes: &[u8], expect_mnemonic: &str) -> Result<(), String> {
     .expect("decoder semantic index is in range");
     assert_eq!(entry.mnemonic, expect_mnemonic);
 
-    let mut environment = ConcreteEnvironment::new();
+    let mut environment = enabled_environment();
     environment
         .set_register(
             regmap::gpr(regmap::RBX, 64),

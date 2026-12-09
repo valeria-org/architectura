@@ -1,7 +1,10 @@
 language asem 1.0;
 module x86.mmx;
+import "avx_activation.asem";
 import "registers.asem";
 import "choices.asem";
+import "mxcsr.asem";
+import "x87_activation.asem";
 
 // The legacy MMX profile: every encoding with an MMX register operand, plus
 // EMMS/FEMMS.
@@ -27,9 +30,9 @@ import "choices.asem";
 // "unsupported" (results undefined except where a table passes the operand
 // through), round to nearest, results whose infinitely precise magnitude is
 // below 2^-126 become a zero of the documented sign, overflow saturates to the
-// largest normal, and no exception is ever raised. Undefined results are fresh
-// `unspecified` choices. 3DNow! has no control or status word, so no rounding
-// source is named: the rounding is fixed by the instruction.
+// largest normal, and the arithmetic raises no floating-point exceptions.
+// Undefined results are fresh `unspecified` choices. 3DNow! has no control or
+// status word, so the rounding is fixed by the instruction.
 //
 // Cyrix EMMI follows Cyrix Application Note 108 (Rev 0.93): the implied
 // register is the first source with its low register-number bit flipped.
@@ -38,20 +41,26 @@ register MM0 = physical 160;
 
 // ───────────────────────── shared state model ─────────────────────────
 
-// Pending unmasked x87 exception check (#MF): every MMX/3DNow!/EMMI
-// instruction (including EMMS/FEMMS and register-source CVTPI2PS/CVTPI2PD)
-// delivers a pending unmasked x87 exception before modifying state.
+fault MMX_NM = "#NM" trigger floating_point class fault;
+
+// Intel SDM Vol. 3A §2.5 and AMD APM Vol. 5. MMX takes #UD on EM and
+// #NM on TS. Legacy SSE bridge instructions also need CR4.OSFXSR.
+fragment mmx_require_device(uses_xmm: const) {
+    let cr0 = read reg CR0 : bits<64>;
+    let emulation = cr0[CR0.EM];
+    fault UD when emulation;
+    static if uses_xmm {
+        let cr4 = read reg CR4 : bits<64>;
+        let sse_disabled = unop not(cr4[CR4.OSFXSR]) : bits<1>;
+        fault UD when sse_disabled;
+    }
+    let task_switched = cr0[CR0.TS];
+    fault MMX_NM when task_switched;
+}
+
 fragment mmx_wait_check() {
-    let cw = read reg FPCW : bits<16>;
-    let sw = read reg FPSW : bits<16>;
-    let low6 = const 63 : bits<16>;
-    let masks = binop and(cw, low6) : bits<16>;
-    let open = binop xor(masks, low6) : bits<16>;
-    let flags = binop and(sw, low6) : bits<16>;
-    let pending_bits = binop and(flags, open) : bits<16>;
-    let zero16 = const 0 : bits<16>;
-    let pending = cmp ne(pending_bits, zero16);
-    fault MF when pending;
+    expand mmx_require_device(0);
+    expand x87_pending_exception();
 }
 
 // Keep FPSW[13:11] synchronized with X87_TOP.
@@ -156,7 +165,8 @@ program MOVQ_MMX route "MOVQ.mmx" = mm_move(64);
 
 // MOVDQ2Q mm, xmm: the low quadword of the XMM source.
 template movdq2q() {
-    expand mmx_wait_check();
+    expand mmx_require_device(1);
+    expand x87_pending_exception();
     let result = read operand 1 : bits<64>;
     expand mmx_write_destination(result);
     expand mmx_enter();
@@ -165,7 +175,8 @@ template movdq2q() {
 
 // MOVQ2DQ xmm, mm: MMn zero-extended into the XMM destination.
 template movq2dq() {
-    expand mmx_wait_check();
+    expand mmx_require_device(1);
+    expand x87_pending_exception();
     let source_image = read reg ST0[operand 1 from 160 count 8] : bits<80>;
     let source = trunc(source_image) : bits<64>;
     let destination = zext(source) : bits<128>;
@@ -232,6 +243,8 @@ program MOVNTQ route "MOVNTQ" = movntq();
 // register, operand 2 the mask register. Only a byte whose mask has its most
 // significant bit set is stored; the per-byte addresses are byte offsets from
 // the segmented effective address, added at the mode's `addr_width`.
+// Intel SDM and AMD APM allow memory faults for masked-off bytes. The probe
+// models the full-range check without loading or storing any disabled byte.
 template maskmovq() {
     expand mmx_wait_check();
     let address = effective_address operand 0;
@@ -239,6 +252,8 @@ template maskmovq() {
     let data = trunc(data_image) : bits<64>;
     let mask_image = read reg ST0[operand 2 from 160 count 8] : bits<80>;
     let mask = trunc(mask_image) : bits<64>;
+    let probe_destination = choose MASKMOVQ_PROBE_FULL_DESTINATION;
+    probe_write(address, probe_destination) : bits<64>;
     let zero = const 0 : bits<8>;
     static for lane in 0 .. 8 {
         let data_byte = vec_extract(data, lane) : bits<8>;
@@ -279,28 +294,6 @@ program PMOVMSKB_MMX route "PMOVMSKB.mmx" = pmovmskb();
 
 // ───────────────────────── SSE conversions with an MMX operand ─────────────────────────
 
-// Accumulate the IEEE exceptions in `raised` into MXCSR's sticky flags.
-// `FpExceptionFlags` orders the bits INVALID, DIVIDE_BY_ZERO, OVERFLOW,
-// UNDERFLOW, INEXACT, SUBNORMAL_INPUT; MXCSR orders them IE, DE, ZE, OE, UE,
-// PE. INVALID (0) stays at IE (0), DIVIDE_BY_ZERO..INEXACT (1-4) shift up one
-// to ZE..PE (2-5), SUBNORMAL_INPUT (5) shifts down four to DE (1).
-fragment accumulate_mxcsr_status(raised: bits<32>) {
-    let mxcsr_one      = const 1 : bits<32>;
-    let mxcsr_four     = const 4 : bits<32>;
-    let mxcsr_mid_mask = const 30 : bits<32>;
-    let mxcsr_sub_mask = const 32 : bits<32>;
-    let mxcsr_invalid  = binop and(raised, mxcsr_one) : bits<32>;
-    let mxcsr_middle   = binop and(raised, mxcsr_mid_mask) : bits<32>;
-    let mxcsr_middle   = binop shl(mxcsr_middle, mxcsr_one) : bits<32>;
-    let mxcsr_denormal = binop and(raised, mxcsr_sub_mask) : bits<32>;
-    let mxcsr_denormal = binop lshr(mxcsr_denormal, mxcsr_four) : bits<32>;
-    let mxcsr_folded   = binop or(mxcsr_invalid, mxcsr_middle) : bits<32>;
-    let mxcsr_folded   = binop or(mxcsr_folded, mxcsr_denormal) : bits<32>;
-    let mxcsr_status   = read reg MXCSR : bits<32>;
-    let mxcsr_status   = binop or(mxcsr_status, mxcsr_folded) : bits<32>;
-    write reg MXCSR <- mxcsr_status : bits<32>;
-}
-
 // The XMM destination of CVTPI2PS/CVTPI2PD reads an MMX register or m64; only
 // the register form is an MMX instruction (it enters the MMX state).
 //
@@ -310,8 +303,9 @@ fragment accumulate_mxcsr_status(raised: bits<32>) {
 // which a 53-bit significand holds exactly: it rounds and raises nothing, and
 // writes both destination lanes, so it does not read the destination.
 template mmx_int_to_fp(to_bits: width) {
+    expand mmx_require_device(1);
     static if operand_is_register(1) {
-        expand mmx_wait_check();
+        expand x87_pending_exception();
     }
     let destination = read operand 0 : bits<128>;
     expand mmx_read_source() -> (b);
@@ -322,17 +316,20 @@ template mmx_int_to_fp(to_bits: width) {
         let raised = binop or(raised, step) : bits<32>;
         let destination = vec_insert(destination, converted, lane);
     }
-    write operand 0 <- destination;
-    expand accumulate_mxcsr_status(raised);
+    // Bochs transitions TOP and tags before checking for an unmasked SIMD
+    // exception. The conversion payload still waits for successful completion.
     static if operand_is_register(1) {
         expand mmx_enter();
     }
+    expand complete_mxcsr_status(raised);
+    write operand 0 <- destination;
     finish fallthrough;
 }
 
 template mmx_int_to_fp_overwrite(to_bits: width) {
+    expand mmx_require_device(1);
     static if operand_is_register(1) {
-        expand mmx_wait_check();
+        expand x87_pending_exception();
     }
     let destination = const 0 : bits<128>;
     expand mmx_read_source() -> (b);
@@ -348,52 +345,41 @@ template mmx_int_to_fp_overwrite(to_bits: width) {
     finish fallthrough;
 }
 
-// CVTPS2PI/CVTPD2PI mm, xmm/m: rounding under MXCSR.RC.
-template mmx_fp_to_int(from_bits: width) {
-    expand mmx_wait_check();
+// CVT(T)PS2PI and CVT(T)PD2PI use DAZ, a fixed or MXCSR rounding direction,
+// and report only invalid and precision (Intel SDM Vol. 2 and AMD APM Vol. 5).
+template mmx_fp_to_int(from_bits: width, truncate: width) {
+    expand mmx_require_device(1);
+    expand x87_pending_exception();
+    static if eq(from_bits, 64) {
+        expand sse_require_aligned_source();
+    }
     let source = read operand 1 : bits<mul(from_bits, 2)>;
-    let result = vec_fp_to_int_ex signed(source) from(from_bits) lanes(32, 2) round(control_reg MXCSR) status(raised);
-    expand mmx_write_destination(result);
-    expand accumulate_mxcsr_status(raised);
+    let result = const 0 : bits<64>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. 2 {
+        let element = vec_extract(source, lane) : bits<from_bits>;
+        static if truncate {
+            let converted = fp_to_int_ex signed(element) : bits<32> round(static zero) daz(MXCSR) status(step);
+        } else {
+            let converted = fp_to_int_ex signed(element) : bits<32> round(control_reg MXCSR) daz(MXCSR) status(step);
+        }
+        let raised = binop or(raised, step) : bits<32>;
+        let result = vec_insert(result, converted, lane);
+    }
+    // As with CVTPI2PS xmm, mm, SIMD faults leave the transition visible
+    // without modifying the physical destination register.
     expand mmx_enter();
-    finish fallthrough;
-}
-
-// The truncating forms name no rounding control, yet MXCSR.DAZ applies to their
-// source (SDM Vol. 1 10.2.3.4: a denormal element becomes a zero of the same
-// sign, raising no DE), so they flush explicitly: an element whose magnitude is
-// below the smallest normal (`shl(1, mant_bits)`) has its magnitude bits
-// cleared when DAZ is set. FTZ has nothing to act on: the result is integer.
-template mmx_fp_to_int_trunc(from_bits: width, mant_bits: width) {
-    expand mmx_wait_check();
-    let source_raw = read operand 1 : bits<mul(from_bits, 2)>;
-    let daz_control = read reg MXCSR : bits<32>;
-    let daz_shift = const 6 : bits<32>;
-    let daz_word = binop lshr(daz_control, daz_shift) : bits<32>;
-    let daz = trunc(daz_word) : bits<1>;
-    let daz_all = sext(daz) : bits<mul(from_bits, 2)>;
-    let daz_magnitude_lane = const mask(sub(from_bits, 1)) : bits<from_bits>;
-    let daz_min_normal_lane = const shl(1, mant_bits) : bits<from_bits>;
-    let daz_magnitude = vec_broadcast(daz_magnitude_lane) lanes(from_bits, 2);
-    let daz_min_normal = vec_broadcast(daz_min_normal_lane) lanes(from_bits, 2);
-    let source_magnitude = binop and(source_raw, daz_magnitude) : bits<mul(from_bits, 2)>;
-    let source_tiny = vec_compare ult(source_magnitude, daz_min_normal) lanes(from_bits, 2);
-    let source_flush = binop and(source_tiny, daz_all) : bits<mul(from_bits, 2)>;
-    let source_cleared = binop and(source_magnitude, source_flush) : bits<mul(from_bits, 2)>;
-    let source = binop xor(source_raw, source_cleared) : bits<mul(from_bits, 2)>;
-    let result = vec_fp_to_int_ex signed(source) from(from_bits) lanes(32, 2) round(static zero) status(raised);
+    expand complete_fp_to_integer_status(raised);
     expand mmx_write_destination(result);
-    expand accumulate_mxcsr_status(raised);
-    expand mmx_enter();
     finish fallthrough;
 }
 
 program CVTPI2PS route "CVTPI2PS" = mmx_int_to_fp(32);
 program CVTPI2PD route "CVTPI2PD" = mmx_int_to_fp_overwrite(64);
-program CVTPS2PI route "CVTPS2PI" = mmx_fp_to_int(32);
-program CVTPD2PI route "CVTPD2PI" = mmx_fp_to_int(64);
-program CVTTPS2PI route "CVTTPS2PI" = mmx_fp_to_int_trunc(32, 23);
-program CVTTPD2PI route "CVTTPD2PI" = mmx_fp_to_int_trunc(64, 52);
+program CVTPS2PI route "CVTPS2PI" = mmx_fp_to_int(32, 0);
+program CVTPD2PI route "CVTPD2PI" = mmx_fp_to_int(64, 0);
+program CVTTPS2PI route "CVTTPS2PI" = mmx_fp_to_int(32, 1);
+program CVTTPD2PI route "CVTTPD2PI" = mmx_fp_to_int(64, 1);
 
 // ───────────────────────── integer MMX / SSE / SSSE3 `mm` forms ─────────────────────────
 
@@ -1791,6 +1777,7 @@ form PSWAPD_MM_MMM64 for PSWAPD {
     modes(16, 32, 64);
     // Extended 3DNow! (CPUID 0x80000001 EDX[30]), not base 3DNow!.
     features(d3nowext);
+    implicit "CR0" reg read system : bits<64>;
     lowering shuffle;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1805,6 +1792,7 @@ form PMULHRW_MM_MMM64 for PMULHRW {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering packed_mul;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1819,6 +1807,7 @@ form PAVGUSB_MM_MMM64 for PAVGUSB {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering packed_avg;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1833,6 +1822,7 @@ form PI2FD_MM_MMM64 for PI2FD {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering conversion;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1848,6 +1838,7 @@ form PI2FW_MM_MMM64 for PI2FW {
     modes(16, 32, 64);
     // Extended 3DNow! (CPUID 0x80000001 EDX[30]), not base 3DNow!.
     features(d3nowext);
+    implicit "CR0" reg read system : bits<64>;
     lowering conversion;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1862,6 +1853,7 @@ form PFRCP_MM_MMM64 for PFRCP {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering fp_alu;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1876,6 +1868,7 @@ form PFRSQRT_MM_MMM64 for PFRSQRT {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering fp_alu;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1891,6 +1884,7 @@ form PFRCPV_MM_MMM64 for PFRCPV {
     modes(16, 32);
     // AMD Geode GX/LX (Cyrix-derived) 3DNow! extension.
     features(cyrix_d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering fp_alu;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1905,6 +1899,7 @@ form PFRSQRTV_MM_MMM64 for PFRSQRTV {
     family d3now;
     modes(16, 32);
     features(cyrix_d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering fp_alu;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1919,6 +1914,7 @@ form PFRCPIT1_MM_MMM64 for PFRCPIT1 {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering fp_alu;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1933,6 +1929,7 @@ form PFRSQIT1_MM_MMM64 for PFRSQIT1 {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering fp_alu;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1947,6 +1944,7 @@ form PFRCPIT2_MM_MMM64 for PFRCPIT2 {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     lowering fp_alu;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
@@ -1961,6 +1959,8 @@ form CVTPI2PS_XMM_MMM64 for CVTPI2PS {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering conversion;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm mmx : bits<64>;
@@ -1979,6 +1979,8 @@ form CVTPI2PD_XMM_MMM64 for CVTPI2PD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering conversion;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm mmx : bits<64>;
@@ -1995,6 +1997,8 @@ form CVTPS2PI_MM_XMMM64 for CVTPS2PI {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering conversion;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm vector : bits<64>;
@@ -2012,6 +2016,8 @@ form CVTPD2PI_MM_XMMM128 for CVTPD2PI {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering conversion;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm vector : bits<128>;
@@ -2029,6 +2035,8 @@ form CVTTPS2PI_MM_XMMM64 for CVTTPS2PI {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering conversion;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm vector : bits<64>;
@@ -2046,6 +2054,8 @@ form CVTTPD2PI_MM_XMMM128 for CVTTPD2PI {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering conversion;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm vector : bits<128>;
@@ -2063,6 +2073,8 @@ form MOVQ2DQ_XMM_MM for MOVQ2DQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering move;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg mmx : bits<64>;
@@ -2076,6 +2088,8 @@ form MOVDQ2Q_MM_XMM for MOVDQ2Q {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering register_move;
     operand 0 write reg mmx : bits<64>;
     operand 1 read reg vector : bits<128>;
@@ -2089,6 +2103,7 @@ form MOVNTQ_M64 for MOVNTQ {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     lowering non_temporal_store;
     operand 0 write mem any : bits<64>;
     operand 1 read reg mmx : bits<64>;
@@ -2103,6 +2118,7 @@ form MASKMOVQ_RDI_MM_MM for MASKMOVQ {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     lowering masked_memory;
     operand 0 address address any : bits<64>;
     operand 1 read reg mmx : bits<64>;
@@ -2118,6 +2134,7 @@ form PMOVMSKB_R32_MM for PMOVMSKB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg mmx : bits<64>;
@@ -2131,6 +2148,7 @@ form PMOVMSKB_R64_MM for PMOVMSKB_MMX {
     family legacy;
     modes(64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg mmx : bits<64>;
@@ -2144,6 +2162,7 @@ form PF2ID_MM_MMM64 for PF2ID {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2157,6 +2176,7 @@ form PF2IW_MM_MMM64 for PF2IW {
     family d3now;
     modes(16, 32, 64);
     features(d3nowext);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2170,6 +2190,7 @@ form PFACC_MM_MMM64 for PFACC {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2183,6 +2204,7 @@ form PFADD_MM_MMM64 for PFADD {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2196,6 +2218,7 @@ form PFCMPEQ_MM_MMM64 for PFCMPEQ {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2209,6 +2232,7 @@ form PFCMPGE_MM_MMM64 for PFCMPGE {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2222,6 +2246,7 @@ form PFCMPGT_MM_MMM64 for PFCMPGT {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2235,6 +2260,7 @@ form PFMAX_MM_MMM64 for PFMAX {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2248,6 +2274,7 @@ form PFMIN_MM_MMM64 for PFMIN {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2261,6 +2288,7 @@ form PFMUL_MM_MMM64 for PFMUL {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2274,6 +2302,7 @@ form PFNACC_MM_MMM64 for PFNACC {
     family d3now;
     modes(16, 32, 64);
     features(d3nowext);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2287,6 +2316,7 @@ form PFPNACC_MM_MMM64 for PFPNACC {
     family d3now;
     modes(16, 32, 64);
     features(d3nowext);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2300,6 +2330,7 @@ form PFSUB_MM_MMM64 for PFSUB {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2313,6 +2344,7 @@ form PFSUBR_MM_MMM64 for PFSUBR {
     family d3now;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2326,6 +2358,7 @@ form EMMS for EMMS {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
@@ -2336,6 +2369,7 @@ form FEMMS for FEMMS {
     family legacy;
     modes(16, 32, 64);
     features(d3now);
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
@@ -2346,6 +2380,7 @@ form MOVD_MM_RM32 for MOVD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm gpr : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2359,6 +2394,7 @@ form MOVD_RM32_MM for MOVD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
@@ -2372,6 +2408,7 @@ form MOVQ_MM_MMM64 for MOVQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2385,6 +2422,7 @@ form MOVQ_MM_RM64 for MOVQ_MMX {
     family legacy;
     modes(64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm gpr : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2398,6 +2436,7 @@ form MOVQ_MMM64_MM for MOVQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write rm mmx : bits<64>;
     operand 1 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
@@ -2411,6 +2450,7 @@ form MOVQ_RM64_MM for MOVQ_MMX {
     family legacy;
     modes(64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write rm gpr : bits<64>;
     operand 1 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
@@ -2424,6 +2464,7 @@ form PABSB_MM_MMM64 for PABSB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2437,6 +2478,7 @@ form PABSD_MM_MMM64 for PABSD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2450,6 +2492,7 @@ form PABSW_MM_MMM64 for PABSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2463,6 +2506,7 @@ form PACKSSDW_MM_MMM64 for PACKSSDW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2476,6 +2520,7 @@ form PACKSSWB_MM_MMM64 for PACKSSWB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2489,6 +2534,7 @@ form PACKUSWB_MM_MMM64 for PACKUSWB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2502,6 +2548,7 @@ form PADDB_MM_MMM64 for PADDB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2515,6 +2562,7 @@ form PADDD_MM_MMM64 for PADDD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2528,6 +2576,7 @@ form PADDQ_MM_MMM64 for PADDQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2541,6 +2590,7 @@ form PADDSB_MM_MMM64 for PADDSB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2554,6 +2604,7 @@ form PADDSIW_MM_MMM64 for PADDSIW {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2568,6 +2619,7 @@ form PADDSW_MM_MMM64 for PADDSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2581,6 +2633,7 @@ form PADDUSB_MM_MMM64 for PADDUSB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2594,6 +2647,7 @@ form PADDUSW_MM_MMM64 for PADDUSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2607,6 +2661,7 @@ form PADDW_MM_MMM64 for PADDW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2620,6 +2675,7 @@ form PALIGNR_MM_MMM64_IMM8 for PALIGNR_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     operand 2 read imm any : bits<8>;
@@ -2634,6 +2690,7 @@ form PAND_MM_MMM64 for PAND_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2647,6 +2704,7 @@ form PANDN_MM_MMM64 for PANDN_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2660,6 +2718,7 @@ form PAVEB_MM_MMM64 for PAVEB {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2673,6 +2732,7 @@ form PAVGB_MM_MMM64 for PAVGB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2686,6 +2746,7 @@ form PAVGW_MM_MMM64 for PAVGW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2699,6 +2760,7 @@ form PCMPEQB_MM_MMM64 for PCMPEQB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2712,6 +2774,7 @@ form PCMPEQD_MM_MMM64 for PCMPEQD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2725,6 +2788,7 @@ form PCMPEQW_MM_MMM64 for PCMPEQW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2738,6 +2802,7 @@ form PCMPGTB_MM_MMM64 for PCMPGTB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2751,6 +2816,7 @@ form PCMPGTD_MM_MMM64 for PCMPGTD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2764,6 +2830,7 @@ form PCMPGTW_MM_MMM64 for PCMPGTW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2777,6 +2844,7 @@ form PDISTIB_MM_M64 for PDISTIB {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg mmx : bits<64>;
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2791,6 +2859,7 @@ form PEXTRW_R32_MM_IMM8 for PEXTRW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg mmx : bits<64>;
     operand 2 read imm any : bits<8>;
@@ -2804,6 +2873,7 @@ form PEXTRW_R64_MM_IMM8 for PEXTRW_MMX {
     family legacy;
     modes(64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg mmx : bits<64>;
     operand 2 read imm any : bits<8>;
@@ -2817,6 +2887,7 @@ form PHADDD_MM_MMM64 for PHADDD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2830,6 +2901,7 @@ form PHADDSW_MM_MMM64 for PHADDSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2843,6 +2915,7 @@ form PHADDW_MM_MMM64 for PHADDW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2856,6 +2929,7 @@ form PHSUBD_MM_MMM64 for PHSUBD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2869,6 +2943,7 @@ form PHSUBSW_MM_MMM64 for PHSUBSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2882,6 +2957,7 @@ form PHSUBW_MM_MMM64 for PHSUBW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2895,6 +2971,7 @@ form PINSRW_MM_R32M16_IMM8 for PINSRW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm gpr : bits<32>;
     alternative operand 1 mem any : bits<16>;
@@ -2910,6 +2987,7 @@ form PINSRW_MM_R64M16_IMM8 for PINSRW_MMX {
     family legacy;
     modes(64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm gpr : bits<64>;
     alternative operand 1 mem any : bits<16>;
@@ -2925,6 +3003,7 @@ form PMACHRIW_MM_M64 for PMACHRIW {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg mmx : bits<64>;
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2939,6 +3018,7 @@ form PMADDUBSW_MM_MMM64 for PMADDUBSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2952,6 +3032,7 @@ form PMADDWD_MM_MMM64 for PMADDWD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2965,6 +3046,7 @@ form PMAGW_MM_MMM64 for PMAGW {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2978,6 +3060,7 @@ form PMAXSW_MM_MMM64 for PMAXSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -2991,6 +3074,7 @@ form PMAXUB_MM_MMM64 for PMAXUB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3004,6 +3088,7 @@ form PMINSW_MM_MMM64 for PMINSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3017,6 +3102,7 @@ form PMINUB_MM_MMM64 for PMINUB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3030,6 +3116,7 @@ form PMULHRIW_MM_MMM64 for PMULHRIW {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3044,6 +3131,7 @@ form PMULHRSW_MM_MMM64 for PMULHRSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3057,6 +3145,7 @@ form PMULHRW_CYRIX_MM_MMM64 for PMULHRW_CYRIX {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3070,6 +3159,7 @@ form PMULHUW_MM_MMM64 for PMULHUW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3083,6 +3173,7 @@ form PMULHW_MM_MMM64 for PMULHW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3096,6 +3187,7 @@ form PMULLW_MM_MMM64 for PMULLW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3109,6 +3201,7 @@ form PMULUDQ_MM_MMM64 for PMULUDQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3122,6 +3215,7 @@ form PMVGEZB_MM_M64 for PMVGEZB {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3136,6 +3230,7 @@ form PMVLZB_MM_M64 for PMVLZB {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3150,6 +3245,7 @@ form PMVNZB_MM_M64 for PMVNZB {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3164,6 +3260,7 @@ form PMVZB_MM_M64 for PMVZB {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3178,6 +3275,7 @@ form POR_MM_MMM64 for POR_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3191,6 +3289,7 @@ form PSADBW_MM_MMM64 for PSADBW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3204,6 +3303,7 @@ form PSHUFB_MM_MMM64 for PSHUFB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3217,6 +3317,7 @@ form PSHUFW_MM_MMM64_IMM8 for PSHUFW {
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     operand 2 read imm any : bits<8>;
@@ -3231,6 +3332,7 @@ form PSIGNB_MM_MMM64 for PSIGNB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3244,6 +3346,7 @@ form PSIGND_MM_MMM64 for PSIGND_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3257,6 +3360,7 @@ form PSIGNW_MM_MMM64 for PSIGNW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3270,6 +3374,7 @@ form PSLLD_MM_IMM8 for PSLLD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3282,6 +3387,7 @@ form PSLLD_MM_MMM64 for PSLLD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3295,6 +3401,7 @@ form PSLLQ_MM_IMM8 for PSLLQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3307,6 +3414,7 @@ form PSLLQ_MM_MMM64 for PSLLQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3320,6 +3428,7 @@ form PSLLW_MM_IMM8 for PSLLW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3332,6 +3441,7 @@ form PSLLW_MM_MMM64 for PSLLW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3345,6 +3455,7 @@ form PSRAD_MM_IMM8 for PSRAD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3357,6 +3468,7 @@ form PSRAD_MM_MMM64 for PSRAD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3370,6 +3482,7 @@ form PSRAW_MM_IMM8 for PSRAW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3382,6 +3495,7 @@ form PSRAW_MM_MMM64 for PSRAW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3395,6 +3509,7 @@ form PSRLD_MM_IMM8 for PSRLD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3407,6 +3522,7 @@ form PSRLD_MM_MMM64 for PSRLD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3420,6 +3536,7 @@ form PSRLQ_MM_IMM8 for PSRLQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3432,6 +3549,7 @@ form PSRLQ_MM_MMM64 for PSRLQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3445,6 +3563,7 @@ form PSRLW_MM_IMM8 for PSRLW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -3457,6 +3576,7 @@ form PSRLW_MM_MMM64 for PSRLW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3470,6 +3590,7 @@ form PSUBB_MM_MMM64 for PSUBB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3483,6 +3604,7 @@ form PSUBD_MM_MMM64 for PSUBD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3496,6 +3618,7 @@ form PSUBQ_MM_MMM64 for PSUBQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3509,6 +3632,7 @@ form PSUBSB_MM_MMM64 for PSUBSB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3522,6 +3646,7 @@ form PSUBSIW_MM_MMM64 for PSUBSIW {
     family legacy;
     modes(16, 32);
     features(cyrix_emmi);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3536,6 +3661,7 @@ form PSUBSW_MM_MMM64 for PSUBSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3549,6 +3675,7 @@ form PSUBUSB_MM_MMM64 for PSUBUSB_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3562,6 +3689,7 @@ form PSUBUSW_MM_MMM64 for PSUBUSW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3575,6 +3703,7 @@ form PSUBW_MM_MMM64 for PSUBW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3588,6 +3717,7 @@ form PUNPCKHBW_MM_MMM64 for PUNPCKHBW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3601,6 +3731,7 @@ form PUNPCKHDQ_MM_MMM64 for PUNPCKHDQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3614,6 +3745,7 @@ form PUNPCKHWD_MM_MMM64 for PUNPCKHWD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -3627,6 +3759,7 @@ form PUNPCKLBW_MM_MMM32 for PUNPCKLBW_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     alternative operand 1 mem any : bits<32>;
@@ -3641,6 +3774,7 @@ form PUNPCKLDQ_MM_MMM32 for PUNPCKLDQ_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     alternative operand 1 mem any : bits<32>;
@@ -3655,6 +3789,7 @@ form PUNPCKLWD_MM_MMM32 for PUNPCKLWD_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     alternative operand 1 mem any : bits<32>;
@@ -3669,6 +3804,7 @@ form PXOR_MM_MMM64 for PXOR_MMX {
     family legacy;
     modes(16, 32, 64);
     features(mmx);
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;

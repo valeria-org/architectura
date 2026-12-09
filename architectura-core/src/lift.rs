@@ -665,6 +665,8 @@ pub struct ValidatedInsn {
     mode_addr_bits: u16,
     required_address_bits: Option<u16>,
     memory_alignment: Option<crate::MemoryAlignmentRequirement>,
+    memory_alignment_on_operand_use: bool,
+    memory_alignment_mask_lanes: Option<u8>,
     operand_size_attribute: Option<u16>,
     implicit_address_segment: Option<crate::Segment>,
     /// Raw bytes, retained only when they cover exactly `byte_len`.
@@ -779,6 +781,7 @@ impl ValidatedInsn {
         let mut register_write_policies = Vec::with_capacity(operand_count);
         let mut memory_fault_suppression = Vec::with_capacity(operand_count);
         let mut normalized_operand_cost = u64::try_from(operand_count).unwrap_or(u64::MAX);
+        let write_mask = insn.write_mask();
 
         for index in 0..operand_count {
             let operand = insn.operand(index);
@@ -859,7 +862,7 @@ impl ValidatedInsn {
                     OperandView::Memory(memory) => map.fits(memory.size_bits),
                     _ => false,
                 };
-                if !fits || insn.write_mask().is_none() {
+                if !fits || write_mask.is_none() {
                     return Err(MalformedDecodedInput::InvalidMemoryFaultSuppression {
                         operand: index,
                     }
@@ -871,6 +874,7 @@ impl ValidatedInsn {
         }
 
         let memory_alignment = insn.memory_alignment();
+        let memory_alignment_mask_lanes = insn.memory_alignment_mask_lanes();
         if let Some(requirement) = memory_alignment {
             let addressable = matches!(
                 operands.get(usize::from(requirement.operand)),
@@ -879,10 +883,13 @@ impl ValidatedInsn {
             let waiver_valid = requirement
                 .waiver
                 .is_none_or(|waiver| waiver.bit < waiver.register.bits.min(64));
+            let mask_valid = memory_alignment_mask_lanes
+                .is_none_or(|lanes| (1..=64).contains(&lanes) && write_mask.is_some());
             if !addressable
                 || !requirement.bytes.is_power_of_two()
                 || !(2..=128).contains(&requirement.bytes)
                 || !waiver_valid
+                || !mask_valid
             {
                 return Err(MalformedDecodedInput::InvalidMemoryAlignment {
                     operand: requirement.operand,
@@ -908,7 +915,7 @@ impl ValidatedInsn {
             operand_register_shifts,
             operand_register_extensions,
             operand_vector_bits,
-            write_mask: insn.write_mask(),
+            write_mask,
             memory_fault_suppression,
             register_write_policies,
             atomic_ordering: insn.atomic_ordering(),
@@ -925,6 +932,8 @@ impl ValidatedInsn {
             mode_addr_bits: profile.addr_bits,
             required_address_bits: insn.required_address_bits(),
             memory_alignment,
+            memory_alignment_on_operand_use: insn.memory_alignment_on_operand_use(),
+            memory_alignment_mask_lanes,
             operand_size_attribute: insn
                 .operand_size_attribute()
                 .filter(|bits| matches!(*bits, 16 | 32 | 64)),
@@ -1186,6 +1195,14 @@ impl InsnView for ValidatedInsn {
 
     fn memory_alignment(&self) -> Option<crate::MemoryAlignmentRequirement> {
         self.memory_alignment
+    }
+
+    fn memory_alignment_on_operand_use(&self) -> bool {
+        self.memory_alignment_on_operand_use
+    }
+
+    fn memory_alignment_mask_lanes(&self) -> Option<u8> {
+        self.memory_alignment_mask_lanes
     }
 
     fn operand_size_attribute(&self) -> Option<u16> {

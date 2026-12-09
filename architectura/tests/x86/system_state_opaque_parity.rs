@@ -58,10 +58,6 @@ fn system_state_routes_are_generated_and_opaque() {
         ("CLTS", "x86.clts"),
         ("CLAC", "x86.clac"),
         ("STAC", "x86.stac"),
-        ("RDFSBASE", "x86.rdfsbase"),
-        ("RDGSBASE", "x86.rdgsbase"),
-        ("WRFSBASE", "x86.wrfsbase"),
-        ("WRGSBASE", "x86.wrgsbase"),
     ];
 
     for (mnemonic, identity) in expected {
@@ -218,8 +214,6 @@ fn related_system_state_routes_remain_explicitly_opaque() {
         ("LTR", "x86.ltr"),
         ("LMSW", "x86.lmsw"),
         ("LKGS", "x86.lkgs"),
-        ("RDPKRU", "x86.rdpkru"),
-        ("WRPKRU", "x86.wrpkru"),
         ("WRMSRNS", "x86.wrmsrns"),
         ("INVLPGB", "x86.invlpgb"),
         ("TLBSYNC", "x86.tlbsync"),

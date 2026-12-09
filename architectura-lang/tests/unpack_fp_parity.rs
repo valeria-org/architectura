@@ -165,11 +165,12 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, lane_mask: i64, base_offset: i6
 
 #[test]
 fn unpack_fp_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/unpack_fp.asem"))
-        .expect("read unpack_fp.asem");
-    let generated = architectura_lang::compile_to_rust("unpack_fp.asem", &source)
-        .unwrap_or_else(|d| panic!("unpack_fp.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/unpack_fp.asem");
+    let source = std::fs::read_to_string(&path).expect("read unpack_fp.asem");
+    let loader = architectura_lang::FileLoader::new("unpack_fp.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("unpack_fp.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("unpack_fp.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -179,11 +180,9 @@ fn unpack_fp_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_unpack_fp_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/unpack_fp.asem"))
-        .expect("read unpack_fp.asem");
-    let unit = architectura_lang::compile("unpack_fp.asem", &source)
-        .unwrap_or_else(|d| panic!("unpack_fp.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/unpack_fp.asem");
+    let source = std::fs::read_to_string(&path).expect("read unpack_fp.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, lane_mask, base_offset, lanes) in [
         ("UNPCKLPS", 32, 3, 0, 4),
@@ -210,6 +209,10 @@ fn each_route_is_the_exact_unpack_fp_structure() {
         ("VUNPCKHPS", 32, 5, 3, 2),
         ("VUNPCKLPD", 64, 6, 1, 0),
         ("VUNPCKHPD", 64, 6, 1, 1),
+        ("VUNPCKLPS.evex", 32, 5, 3, 0),
+        ("VUNPCKHPS.evex", 32, 5, 3, 2),
+        ("VUNPCKLPD.evex", 64, 6, 1, 0),
+        ("VUNPCKHPD.evex", 64, 6, 1, 1),
     ] {
         let program = unit
             .programs
@@ -225,5 +228,5 @@ fn each_route_is_the_exact_unpack_fp_structure() {
         );
     }
 
-    assert_eq!(unit.programs.len(), 8);
+    assert_eq!(unit.programs.len(), 12);
 }

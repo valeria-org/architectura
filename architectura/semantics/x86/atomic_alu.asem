@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.atomic_alu;
+import "scalar_alu.asem";
 
 // The sequentially-consistent, access-indivisible full-system event of a
 // LOCKed x86 read-modify-write; the other locked units import it.
@@ -39,6 +40,7 @@ template locked_and() {
     let old = atomic_rmw and(addr, value) using x86_atomic_event : bits<dst_width>;
     let result = binop entry(old, value) : bits<dst_width>;
     emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    expand clear_logical_auxiliary();
     finish fallthrough;
 }
 
@@ -48,6 +50,7 @@ template locked_or() {
     let old = atomic_rmw or(addr, value) using x86_atomic_event : bits<dst_width>;
     let result = binop entry(old, value) : bits<dst_width>;
     emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    expand clear_logical_auxiliary();
     finish fallthrough;
 }
 
@@ -57,6 +60,7 @@ template locked_xor() {
     let old = atomic_rmw xor(addr, value) using x86_atomic_event : bits<dst_width>;
     let result = binop entry(old, value) : bits<dst_width>;
     emit_flags entry(result: result, a: old, b: value) : bits<dst_width>;
+    expand clear_logical_auxiliary();
     finish fallthrough;
 }
 

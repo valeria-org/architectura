@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp, ReduceKind};
@@ -188,18 +190,20 @@ fn expected_conflict(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/avx512_conflict_broadcast.asem"),
+    let path = repo_root().join("architectura/semantics/x86/avx512_conflict_broadcast.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx512_conflict_broadcast.asem");
+    let loader = architectura_lang::FileLoader::new("avx512_conflict_broadcast.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "avx512_conflict_broadcast.asem",
+        &source,
+        &loader,
     )
-    .expect("read avx512_conflict_broadcast.asem");
-    let generated = architectura_lang::compile_to_rust("avx512_conflict_broadcast.asem", &source)
-        .unwrap_or_else(|d| {
-            panic!(
-                "avx512_conflict_broadcast.asem must compile:\n{}",
-                d.render()
-            )
-        });
+    .unwrap_or_else(|diagnostics| {
+        panic!(
+            "avx512_conflict_broadcast.asem must compile:\n{}",
+            diagnostics.render()
+        )
+    });
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -208,13 +212,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn mask_broadcast_routes_match_handwritten_streams() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/avx512_conflict_broadcast.asem"),
-    )
-    .expect("read avx512_conflict_broadcast.asem");
-    let unit = architectura_lang::compile("avx512_conflict_broadcast.asem", &source)
-        .unwrap_or_else(|d| panic!("Asem source must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx512_conflict_broadcast.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx512_conflict_broadcast.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     let mb2q = unit
         .programs

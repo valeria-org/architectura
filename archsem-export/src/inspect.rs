@@ -65,12 +65,12 @@ fn inspect_x86(bytes: &[u8], address: u64) -> Result<String, String> {
             bytes.len() - native.len()
         ));
     }
-    let encoding = format!("{:?}", native.code());
-    let mnemonic = format!("{:?}", native.mnemonic()).to_uppercase();
-    let semantic_index = architectura::x86::decode::sem_index(native);
+    let encoding = decoded.decoder_form_name();
+    let mnemonic = decoded.mnemonic_name();
+    let semantic_index = decoded.semantic_index();
     let profiles = profile_names(
         &architectura::x86::X86_MANIFEST,
-        &architectura::x86::decode::architecture_profiles_for_code(native.code()),
+        &decoded.architecture_profiles(),
     )?;
     inspect_decoded(
         "x86-64",

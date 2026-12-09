@@ -10,6 +10,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -323,10 +325,11 @@ fn expected_byte_shift(op: BinOp) -> String {
 
 #[test]
 fn packed_shift_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/packed_shift.asem"))
-        .expect("read packed_shift.asem");
-    let generated = architectura_lang::compile_to_rust("packed_shift.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/packed_shift.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_shift.asem");
+    let name = "packed_shift.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
         .unwrap_or_else(|d| panic!("packed_shift.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
@@ -336,11 +339,9 @@ fn packed_shift_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_packed_shift_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/packed_shift.asem"))
-        .expect("read packed_shift.asem");
-    let unit = architectura_lang::compile("packed_shift.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_shift.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_shift.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_shift.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, op, elem_bits, lanes) in [
         ("PSLLW", BinOp::Shl, 16, 8),

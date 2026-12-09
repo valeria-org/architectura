@@ -220,7 +220,9 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
             diagnostics.render()
         )
     });
-    assert_eq!(unit.programs.len(), 4);
+    assert_eq!(unit.programs.len(), 6);
+    assert_eq!(route(&unit, "CPUID.arch").symbol, "CPUID_ARCH");
+    route(&unit, "RDPMC.arch");
 
     let cpuid = route(&unit, "CPUID");
     assert_eq!(cpuid.program.slot_count(), 6);
@@ -263,8 +265,9 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
     assert_reg_write(&cpuid_ops[4], 3, 3, 32);
     assert_reg_write(&cpuid_ops[5], 1, 4, 32);
     assert_reg_write(&cpuid_ops[6], 2, 5, 32);
+    assert!(matches!(cpuid_ops[7], MicroOpRef::Fence { .. }));
     assert!(matches!(
-        cpuid_ops[7],
+        cpuid_ops[8],
         MicroOpRef::Return(EffectSpecRef::FallThrough)
     ));
 

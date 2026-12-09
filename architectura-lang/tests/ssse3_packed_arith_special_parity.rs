@@ -7,6 +7,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 type Expr = ImmExprRef<'static>;
 
 fn repo_root() -> PathBuf {
@@ -823,12 +825,11 @@ fn expected_pshufb(vex: bool) -> String {
 
 #[test]
 fn generated_module_matches_source() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/ssse3_packed_arith_special.asem"),
-    )
-    .expect("read ssse3_packed_arith_special.asem");
-    let generated = architectura_lang::compile_to_rust("ssse3_packed_arith_special.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/ssse3_packed_arith_special.asem");
+    let source = std::fs::read_to_string(&path).expect("read ssse3_packed_arith_special.asem");
+    let name = "ssse3_packed_arith_special.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
         .unwrap_or_else(|d| panic!("source must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
@@ -838,20 +839,18 @@ fn generated_module_matches_source() {
 
 #[test]
 fn every_route_reproduces_the_handwritten_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/ssse3_packed_arith_special.asem"),
-    )
-    .expect("read ssse3_packed_arith_special.asem");
-    let unit = architectura_lang::compile("ssse3_packed_arith_special.asem", &source)
-        .unwrap_or_else(|d| panic!("source must compile:\n{}", d.render()));
-    assert_eq!(unit.programs.len(), 19);
+    let path = repo_root().join("architectura/semantics/x86/ssse3_packed_arith_special.asem");
+    let source = std::fs::read_to_string(&path).expect("read ssse3_packed_arith_special.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
+    assert_eq!(unit.programs.len(), 22);
 
     let expected = [
         ("PMADDWD", expected_pmaddwd(false)),
         ("VPMADDWD", expected_pmaddwd(true)),
+        ("VPMADDWD.evex", expected_pmaddwd(true)),
         ("PMADDUBSW", expected_pmaddubsw(false)),
         ("VPMADDUBSW", expected_pmaddubsw(true)),
+        ("VPMADDUBSW.evex", expected_pmaddubsw(true)),
         (
             "PHADDW",
             expected_phadd(
@@ -986,6 +985,7 @@ fn every_route_reproduces_the_handwritten_stream() {
         ("VPHSUBSW", expected_phadd_sat(true, BinOp::SubSatS)),
         ("PMULHRSW", expected_mulhrsw(false)),
         ("VPMULHRSW", expected_mulhrsw(true)),
+        ("VPMULHRSW.evex", expected_mulhrsw(true)),
         ("PSHUFB", expected_pshufb(false)),
     ];
 

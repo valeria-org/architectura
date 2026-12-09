@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.lane_gpr_insert;
+import "avx_activation.asem";
 
 // Explicit INSERTPS/VINSERTPS and sign-mask-to-GPR programs.  The insert
 // forms keep the register-versus-m32 source split static, select the source
@@ -7,8 +8,11 @@ module x86.lane_gpr_insert;
 // mask.  The mask forms use the source operand width so the AVX variants keep
 // their additional upper lanes. PMOVMSKB with an MMX source is `PMOVMSKB.mmx`
 // in `mmx.asem`.
+// INSERTPS always reads its m32 source, even if the immediate zeroes the
+// inserted element.
 
 template insertps_sse() {
+    expand sse_require_state();
     let dst = read operand 0 : bits<128>;
     static if operand_is_memory(1) {
         let elem = read operand 1 : bits<32>;
@@ -35,7 +39,8 @@ template insertps_sse() {
     finish fallthrough;
 }
 
-template insertps_vex() {
+template insertps_vector(evex: width) {
+    expand avx_require_state(evex);
     let dst = read operand 1 : bits<128>;
     static if operand_is_memory(2) {
         let elem = read operand 2 : bits<32>;
@@ -62,7 +67,12 @@ template insertps_vex() {
     finish fallthrough;
 }
 
-template movmsk(elem_bits: width, log2_lanes: width, sign_bit: width) {
+template movmsk(elem_bits: width, log2_lanes: width, sign_bit: width, vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+    }
     let source = read operand 1 : bits<operand_width(1)>;
     let result = const 0 : bits<dst_width>;
     let sign_bit = const sign_bit : bits<elem_bits>;
@@ -80,20 +90,23 @@ template movmsk(elem_bits: width, log2_lanes: width, sign_bit: width) {
 }
 
 program INSERTPS route "INSERTPS"  = insertps_sse();
-program VINSERTPS route "VINSERTPS" = insertps_vex();
+program VINSERTPS route "VINSERTPS" = insertps_vector(0);
+program VINSERTPS_EVEX route "VINSERTPS.evex" = insertps_vector(1);
 
-program MOVMSKPS route "MOVMSKPS"   = movmsk(32, 5, 31);
-program MOVMSKPD route "MOVMSKPD"   = movmsk(64, 6, 63);
-program VMOVMSKPS route "VMOVMSKPS"  = movmsk(32, 5, 31);
-program VMOVMSKPD route "VMOVMSKPD"  = movmsk(64, 6, 63);
-program PMOVMSKB route "PMOVMSKB"   = movmsk(8, 3, 7);
-program VPMOVMSKB route "VPMOVMSKB"  = movmsk(8, 3, 7);
+program MOVMSKPS route "MOVMSKPS"   = movmsk(32, 5, 31, 0);
+program MOVMSKPD route "MOVMSKPD"   = movmsk(64, 6, 63, 0);
+program VMOVMSKPS route "VMOVMSKPS"  = movmsk(32, 5, 31, 1);
+program VMOVMSKPD route "VMOVMSKPD"  = movmsk(64, 6, 63, 1);
+program PMOVMSKB route "PMOVMSKB"   = movmsk(8, 3, 7, 0);
+program VPMOVMSKB route "VPMOVMSKB"  = movmsk(8, 3, 7, 1);
 
 form MOVMSKPS_R32_XMM for MOVMSKPS {
     decoder "Movmskps_r32_xmm";
     family legacy;
     modes(16, 32, 64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
@@ -103,6 +116,8 @@ form MOVMSKPS_R64_XMM for MOVMSKPS {
     family legacy;
     modes(64);
     features(sse);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
@@ -112,6 +127,10 @@ form VMOVMSKPS_R32_XMM for VMOVMSKPS {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
@@ -121,6 +140,10 @@ form VMOVMSKPS_R64_XMM for VMOVMSKPS {
     family vex;
     modes(64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
@@ -130,6 +153,10 @@ form VMOVMSKPS_R32_YMM for VMOVMSKPS {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<256>;
@@ -139,6 +166,10 @@ form VMOVMSKPS_R64_YMM for VMOVMSKPS {
     family vex;
     modes(64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<256>;
@@ -148,6 +179,8 @@ form MOVMSKPD_R32_XMM for MOVMSKPD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
@@ -157,6 +190,8 @@ form MOVMSKPD_R64_XMM for MOVMSKPD {
     family legacy;
     modes(64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
@@ -166,6 +201,10 @@ form VMOVMSKPD_R32_XMM for VMOVMSKPD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
@@ -175,6 +214,10 @@ form VMOVMSKPD_R64_XMM for VMOVMSKPD {
     family vex;
     modes(64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
@@ -184,6 +227,10 @@ form VMOVMSKPD_R32_YMM for VMOVMSKPD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<256>;
@@ -193,6 +240,10 @@ form VMOVMSKPD_R64_YMM for VMOVMSKPD {
     family vex;
     modes(64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<256>;
@@ -202,6 +253,8 @@ form PMOVMSKB_R32_XMM for PMOVMSKB {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
@@ -211,6 +264,8 @@ form PMOVMSKB_R64_XMM for PMOVMSKB {
     family legacy;
     modes(64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
@@ -220,6 +275,10 @@ form VPMOVMSKB_R32_XMM for VPMOVMSKB {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
@@ -229,6 +288,10 @@ form VPMOVMSKB_R64_XMM for VPMOVMSKB {
     family vex;
     modes(64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
@@ -238,6 +301,10 @@ form VPMOVMSKB_R32_YMM for VPMOVMSKB {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<256>;
@@ -247,6 +314,10 @@ form VPMOVMSKB_R64_YMM for VPMOVMSKB {
     family vex;
     modes(64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<256>;
@@ -256,32 +327,49 @@ form INSERTPS_XMM_XMMM32_IMM8 for INSERTPS {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     lowering lane_insert;
     operand 0 read_write reg vector : bits<128>;
-    operand 1 read rm vector : bits<32>;
+    operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    alternative operand 1 mem any : bits<32>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
 }
 form VINSERTPS_XMM_XMM_XMMM32_IMM8 for VINSERTPS {
     decoder "VEX_Vinsertps_xmm_xmm_xmmm32_imm8";
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering lane_insert;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
-    operand 2 read rm vector : bits<32>;
+    operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    alternative operand 2 mem any : bits<32>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VINSERTPS_XMM_XMM_XMMM32_IMM8 for VINSERTPS {
+form EVEX_VINSERTPS_XMM_XMM_XMMM32_IMM8 for VINSERTPS_EVEX {
     decoder "EVEX_Vinsertps_xmm_xmm_xmmm32_imm8";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering lane_insert;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
-    operand 2 read rm vector : bits<32>;
+    operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    alternative operand 2 mem any : bits<32>;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }

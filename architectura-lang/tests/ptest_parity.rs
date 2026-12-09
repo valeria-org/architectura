@@ -24,10 +24,10 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn ptest_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/ptest.asem"))
-        .expect("read ptest.asem");
-    let generated = architectura_lang::compile_to_rust("ptest.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/ptest.asem");
+    let source = std::fs::read_to_string(&path).expect("read ptest.asem");
+    let loader = architectura_lang::FileLoader::new("ptest.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("ptest.asem", &source, &loader)
         .unwrap_or_else(|d| panic!("ptest.asem must compile:\n{}", d.render()));
 
     assert!(
@@ -38,11 +38,16 @@ fn ptest_asem_reproduces_checked_in_module() {
 
 #[test]
 fn ptest_still_defines_exactly_two_programs() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/ptest.asem"))
-        .expect("read ptest.asem");
-    let unit = architectura_lang::compile("ptest.asem", &source)
-        .unwrap_or_else(|d| panic!("ptest.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/ptest.asem");
+    let source = std::fs::read_to_string(&path).expect("read ptest.asem");
+    let loader = architectura_lang::FileLoader::new("ptest.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "ptest.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|d| panic!("ptest.asem must compile:\n{}", d.render()));
 
     let mut routes: Vec<&str> = unit
         .programs

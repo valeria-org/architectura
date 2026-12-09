@@ -1,5 +1,7 @@
 language asem 1.0;
 module x86.crypto;
+import "apx_activation.asem";
+import "avx_activation.asem";
 import "registers.asem";
 
 // SHA256RNDS2 has an implicit XMM0 source (`VEC0`).
@@ -9,7 +11,20 @@ import "registers.asem";
 // dataflow rather than opaque intrinsics.  Memory reads remain explicit in the
 // surrounding templates, so their ordinary fault/alias behavior is preserved.
 
-template crc32() {
+template crc32(apx: width) {
+    static if apx {
+        // Intel APX rev. 9 §6.18. The CRC runs on a scalar operand and the
+        // source width can differ from the encoded accumulator width.
+        expand require_apx();
+        static if operand_is_memory(1) {
+            let active = const 1 : bits<1>;
+            expand long_linear_operand(1) -> (address);
+            expand require_canonical_operand(1, address, active, 0);
+            static if operand_width(1) >= 16 {
+                expand check_apx_memory_tail(1, address, active, operand_width(1));
+            }
+        }
+    }
     let accumulator = read operand 0 : bits<32>;
     let source = read operand 1 : bits<operand_width(1)>;
     let polynomial = const 2197175160 : bits<32>;
@@ -335,6 +350,8 @@ template sha256_rounds2() {
 // the x86 state layout (byte 4*column + row), matching the native reference
 // stream and FIPS-197.
 template aesenc() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     let substituted = const 0 : bits<128>;
@@ -439,6 +456,8 @@ template aesenc() {
 
 // The last round omits MixColumns.
 template aesenclast() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     let substituted = const 0 : bits<128>;
@@ -497,6 +516,8 @@ template aesenclast() {
 
 // AESDEC: InvMixColumns(InvSubBytes(InvShiftRows(state))) XOR key.
 template aesdec() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     let substituted = const 0 : bits<128>;
@@ -626,6 +647,8 @@ template aesdec() {
 
 // The inverse last round omits InvMixColumns.
 template aesdeclast() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     let substituted = const 0 : bits<128>;
@@ -684,7 +707,8 @@ template aesdeclast() {
 
 // VEX/EVEX VAES applies the same AES transform independently to each 128-bit
 // lane.  The masked write preserves merge/zeroing and VEX upper-lane rules.
-template vaesenc() {
+template vaesenc(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -791,7 +815,8 @@ template vaesenc() {
     finish fallthrough;
 }
 
-template vaesenclast() {
+template vaesenclast(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -854,7 +879,8 @@ template vaesenclast() {
     finish fallthrough;
 }
 
-template vaesdec() {
+template vaesdec(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -986,7 +1012,8 @@ template vaesdec() {
     finish fallthrough;
 }
 
-template vaesdeclast() {
+template vaesdeclast(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -1049,7 +1076,13 @@ template vaesdeclast() {
     finish fallthrough;
 }
 
-template aeskeygenassist() {
+template aeskeygenassist(vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+        expand sse_require_aligned_source();
+    }
     let source = read operand 1 : bits<128>;
     let round = const imm_of_operand(2) : bits<32>;
     let result = const 0 : bits<128>;
@@ -1084,7 +1117,13 @@ template aeskeygenassist() {
     finish fallthrough;
 }
 
-template aesimc() {
+template aesimc(vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+        expand sse_require_aligned_source();
+    }
     let source = read operand 1 : bits<128>;
     let one_byte = const 1 : bits<8>;
     let seven = const 7 : bits<8>;
@@ -1166,7 +1205,8 @@ template aesimc() {
     finish fallthrough;
 }
 
-program CRC32 route "CRC32" = crc32();
+program CRC32 route "CRC32" = crc32(0);
+program APX_CRC32 route "APX_CRC32" = crc32(1);
 program SHA1NEXTE route "SHA1NEXTE" = sha1_nexte();
 program SHA1MSG1 route "SHA1MSG1" = sha1_msg1();
 program SHA1MSG2 route "SHA1MSG2" = sha1_msg2();
@@ -1178,14 +1218,18 @@ program AESENC route "AESENC" = aesenc();
 program AESENCLAST route "AESENCLAST" = aesenclast();
 program AESDEC route "AESDEC" = aesdec();
 program AESDECLAST route "AESDECLAST" = aesdeclast();
-program AESIMC route "AESIMC" = aesimc();
-program AESKEYGENASSIST route "AESKEYGENASSIST" = aeskeygenassist();
-program VAESENC route "VAESENC" = vaesenc();
-program VAESENCLAST route "VAESENCLAST" = vaesenclast();
-program VAESDEC route "VAESDEC" = vaesdec();
-program VAESDECLAST route "VAESDECLAST" = vaesdeclast();
-program VAESIMC route "VAESIMC" = aesimc();
-program VAESKEYGENASSIST route "VAESKEYGENASSIST" = aeskeygenassist();
+program AESIMC route "AESIMC" = aesimc(0);
+program AESKEYGENASSIST route "AESKEYGENASSIST" = aeskeygenassist(0);
+program VAESENC route "VAESENC" = vaesenc(0);
+program VAESENC_EVEX route "VAESENC.evex" = vaesenc(1);
+program VAESENCLAST route "VAESENCLAST" = vaesenclast(0);
+program VAESENCLAST_EVEX route "VAESENCLAST.evex" = vaesenclast(1);
+program VAESDEC route "VAESDEC" = vaesdec(0);
+program VAESDEC_EVEX route "VAESDEC.evex" = vaesdec(1);
+program VAESDECLAST route "VAESDECLAST" = vaesdeclast(0);
+program VAESDECLAST_EVEX route "VAESDECLAST.evex" = vaesdeclast(1);
+program VAESIMC route "VAESIMC" = aesimc(1);
+program VAESKEYGENASSIST route "VAESKEYGENASSIST" = aeskeygenassist(1);
 form AESENC_XMM_XMMM128 for AESENC {
     decoder "Aesenc_xmm_xmmm128";
     family legacy;
@@ -1443,7 +1487,7 @@ form VAESKEYGENASSIST_XMM_XMMM128_IMM8 for VAESKEYGENASSIST {
 // EVEX upper-lane clearing.  They support no masking at all — the SDM requires
 // EVEX.aaa = 0 for VAESENC/VAESENCLAST/VAESDEC/VAESDECLAST, which is why their
 // decoder identities carry no `_k1z` segment — so they declare no `mask` field.
-form VAESENC_EVEX_XMM_XMM_XMMM128 for VAESENC {
+form VAESENC_EVEX_XMM_XMM_XMMM128 for VAESENC_EVEX {
     decoder "EVEX_Vaesenc_xmm_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -1455,7 +1499,7 @@ form VAESENC_EVEX_XMM_XMM_XMMM128 for VAESENC {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESENC_EVEX_YMM_YMM_YMMM256 for VAESENC {
+form VAESENC_EVEX_YMM_YMM_YMMM256 for VAESENC_EVEX {
     decoder "EVEX_Vaesenc_ymm_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -1467,7 +1511,7 @@ form VAESENC_EVEX_YMM_YMM_YMMM256 for VAESENC {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESENC_EVEX_ZMM_ZMM_ZMMM512 for VAESENC {
+form VAESENC_EVEX_ZMM_ZMM_ZMMM512 for VAESENC_EVEX {
     decoder "EVEX_Vaesenc_zmm_zmm_zmmm512";
     family evex;
     modes(32, 64);
@@ -1478,7 +1522,7 @@ form VAESENC_EVEX_ZMM_ZMM_ZMMM512 for VAESENC {
     operand 2 read rm vector : bits<512>;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESENCLAST_EVEX_XMM_XMM_XMMM128 for VAESENCLAST {
+form VAESENCLAST_EVEX_XMM_XMM_XMMM128 for VAESENCLAST_EVEX {
     decoder "EVEX_Vaesenclast_xmm_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -1490,7 +1534,7 @@ form VAESENCLAST_EVEX_XMM_XMM_XMMM128 for VAESENCLAST {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESENCLAST_EVEX_YMM_YMM_YMMM256 for VAESENCLAST {
+form VAESENCLAST_EVEX_YMM_YMM_YMMM256 for VAESENCLAST_EVEX {
     decoder "EVEX_Vaesenclast_ymm_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -1502,7 +1546,7 @@ form VAESENCLAST_EVEX_YMM_YMM_YMMM256 for VAESENCLAST {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESENCLAST_EVEX_ZMM_ZMM_ZMMM512 for VAESENCLAST {
+form VAESENCLAST_EVEX_ZMM_ZMM_ZMMM512 for VAESENCLAST_EVEX {
     decoder "EVEX_Vaesenclast_zmm_zmm_zmmm512";
     family evex;
     modes(32, 64);
@@ -1513,7 +1557,7 @@ form VAESENCLAST_EVEX_ZMM_ZMM_ZMMM512 for VAESENCLAST {
     operand 2 read rm vector : bits<512>;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESDEC_EVEX_XMM_XMM_XMMM128 for VAESDEC {
+form VAESDEC_EVEX_XMM_XMM_XMMM128 for VAESDEC_EVEX {
     decoder "EVEX_Vaesdec_xmm_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -1525,7 +1569,7 @@ form VAESDEC_EVEX_XMM_XMM_XMMM128 for VAESDEC {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESDEC_EVEX_YMM_YMM_YMMM256 for VAESDEC {
+form VAESDEC_EVEX_YMM_YMM_YMMM256 for VAESDEC_EVEX {
     decoder "EVEX_Vaesdec_ymm_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -1537,7 +1581,7 @@ form VAESDEC_EVEX_YMM_YMM_YMMM256 for VAESDEC {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESDEC_EVEX_ZMM_ZMM_ZMMM512 for VAESDEC {
+form VAESDEC_EVEX_ZMM_ZMM_ZMMM512 for VAESDEC_EVEX {
     decoder "EVEX_Vaesdec_zmm_zmm_zmmm512";
     family evex;
     modes(32, 64);
@@ -1548,7 +1592,7 @@ form VAESDEC_EVEX_ZMM_ZMM_ZMMM512 for VAESDEC {
     operand 2 read rm vector : bits<512>;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESDECLAST_EVEX_XMM_XMM_XMMM128 for VAESDECLAST {
+form VAESDECLAST_EVEX_XMM_XMM_XMMM128 for VAESDECLAST_EVEX {
     decoder "EVEX_Vaesdeclast_xmm_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -1560,7 +1604,7 @@ form VAESDECLAST_EVEX_XMM_XMM_XMMM128 for VAESDECLAST {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESDECLAST_EVEX_YMM_YMM_YMMM256 for VAESDECLAST {
+form VAESDECLAST_EVEX_YMM_YMM_YMMM256 for VAESDECLAST_EVEX {
     decoder "EVEX_Vaesdeclast_ymm_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -1572,7 +1616,7 @@ form VAESDECLAST_EVEX_YMM_YMM_YMMM256 for VAESDECLAST {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form VAESDECLAST_EVEX_ZMM_ZMM_ZMMM512 for VAESDECLAST {
+form VAESDECLAST_EVEX_ZMM_ZMM_ZMMM512 for VAESDECLAST_EVEX {
     decoder "EVEX_Vaesdeclast_zmm_zmm_zmmm512";
     family evex;
     modes(32, 64);

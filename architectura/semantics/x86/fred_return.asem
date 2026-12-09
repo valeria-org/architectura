@@ -1,0 +1,272 @@
+language asem 1.0;
+module x86.fred_return;
+import "segmentation_arch.asem";
+
+// UMONITOR and UMWAIT already use an external monitor state. A completed
+// ERETU invalidates wait eligibility from earlier UMONITOR instructions.
+opaque intrinsic fred_eretu_invalidate_umonitor {
+    identity: "x86.umonitor.invalidate_after_eretu";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive);
+    };
+}
+
+// Intel SDM Vol. 2A ERETS/ERETU and FRED §6. The regular frame starts at
+// RSP+8, after the error-code slot. The five loads leave RSP speculative
+// until all ordinary and shadow-stack checks have succeeded.
+fragment fred_return_slot(sp: bits<64>, offset: const) -> (slot) {
+    let address = binop add(sp, (const offset : bits<64>)) : bits<64>;
+    let active = const 1 : bits<1>;
+    let code = const 0 : bits<32>;
+    let linear = segment_address ss(address) : bits<guest_addr_width> data bits<64> access read stack when active code code;
+    let slot = load_cond linear(linear, active) : bits<64>;
+}
+
+fragment fred_return_frame() -> (ip, cs_image, flags, sp, ss_image) {
+    let current_sp = read reg RSP : bits<64>;
+    expand fred_return_slot(current_sp, 8) -> (ip);
+    expand fred_return_slot(current_sp, 16) -> (cs_image);
+    expand fred_return_slot(current_sp, 24) -> (flags);
+    expand fred_return_slot(current_sp, 32) -> (sp);
+    expand fred_return_slot(current_sp, 40) -> (ss_image);
+}
+
+fragment fred_return_check(user: const) -> (config) {
+    let active = const 1 : bits<1>;
+    static if long_mode {
+        let cr4 = read reg CR4 : bits<64>;
+        expand cpl() -> (level);
+        let not_supervisor = cmp ne(level, (const 0 : bits<8>));
+        let disabled = unop not(cr4[CR4.FRED]) : bits<1>;
+        let illegal = binop or(not_supervisor, disabled) : bits<1>;
+    } else {
+        let illegal = const 1 : bits<1>;
+    }
+    expand trap(UD, illegal, active);
+    let config = read reg IA32_FRED_CONFIG : bits<64>;
+    static if user {
+        let csl_nonzero = cmp ne(config[IA32_FRED_CONFIG.CSL], (const 0 : bits<2>));
+        expand fault0(GP, csl_nonzero, active, 0);
+    }
+}
+
+// Pend rather than deliver the trap. An already active TF at instruction
+// entry can also generate a single-step trap at the returned-to state.
+fragment fred_return_events(ss_image: bits<64>, flags: bits<64>, old_tf: bits<1>) {
+    let step = binop and(ss_image[17:17], flags[8:8]) : bits<1>;
+    let pend = binop or(step, old_tf) : bits<1>;
+    when pend {
+        write reg SINGLE_STEP_PENDING <- (const 1 : bits<1>) : bits<1>;
+    }
+    when ss_image[18:18] {
+        // The execution environment maps this latch to virtual-NMI blocking
+        // when VMX virtual NMIs are active.
+        write reg NMI_BLOCKED <- (const 0 : bits<1>) : bits<1>;
+    }
+}
+
+fragment fred_supervisor_ssp(level: bits<2>) -> (expected) {
+    let ssp0 = read reg IA32_PL0_SSP : bits<64>;
+    let ssp1 = read reg IA32_FRED_SSP1 : bits<64>;
+    let ssp2 = read reg IA32_FRED_SSP2 : bits<64>;
+    let ssp3 = read reg IA32_FRED_SSP3 : bits<64>;
+    let low = select(level[0:0], ssp1, ssp0);
+    let high = select(level[0:0], ssp3, ssp2);
+    let expected = select(level[1:1], high, low);
+}
+
+// FRED pops low to high and checks the full augmented CS. The normal
+// far-return helper reads high to low and compares only the 16-bit selector.
+fragment fred_erets_shadow(cs_image: bits<64>, ip: bits<64>, csl: bits<2>,
+                           next_csl: bits<2>, enabled: bits<1>) -> (new_ssp) {
+    let ssp = read reg SSP : bits<64>;
+    expand cet_far_check_frame_alignment(ssp, enabled);
+    let lip_at = binop add(ssp, (const 8 : bits<64>)) : bits<64>;
+    let cs_at = binop add(ssp, (const 16 : bits<64>)) : bits<64>;
+    opaque (new_ssp) = cet_near_shadow_read64_if(ssp, enabled) : bits<64>;
+    opaque (shadow_ip) = cet_near_shadow_read64_if(lip_at, enabled) : bits<64>;
+    opaque (shadow_cs) = cet_near_shadow_read64_if(cs_at, enabled) : bits<64>;
+    let wrong_ip = cmp ne(shadow_ip, ip);
+    let wrong_cs = cmp ne(shadow_cs, cs_image);
+    let unaligned = cmp ne(new_ssp[1:0], (const 0 : bits<2>));
+    let wrong_frame = binop or(wrong_ip, wrong_cs) : bits<1>;
+    let invalid = binop or(wrong_frame, unaligned) : bits<1>;
+    let error = const 2 : bits<32>;
+    fault CET_FAR_RETURN_MISMATCH when binop and(enabled, invalid) : bits<1> code error;
+
+    expand cet_canonicalize_cpuid_ssp(new_ssp) -> (canonical_ssp);
+    let noncanonical = cmp ne(new_ssp, canonical_ssp);
+    expand fault0(GP, noncanonical, enabled, 0);
+
+    // The FRED supervisor stack has no busy token. The SSP after the three
+    // pops must equal the configured top when lowering the stack level.
+    let after = binop add(ssp, (const 24 : bits<64>)) : bits<64>;
+    expand fred_supervisor_ssp(csl) -> (expected);
+    let different = cmp ne(after, expected);
+    let lower = cmp ult(next_csl, csl);
+    let switched = binop and(enabled, lower) : bits<1>;
+    fault CET_FAR_RETURN_MISMATCH when binop and(switched, different) : bits<1> code error;
+}
+
+template fred_erets() {
+    expand fred_return_check(0) -> (config);
+    expand fred_return_frame() -> (ip, cs_image, flags, sp, ss_image);
+    let csl = config[IA32_FRED_CONFIG.CSL];
+    let saved_csl = cs_image[17:16];
+    let lower = cmp ult(saved_csl, csl);
+    let next_csl = select(lower, saved_csl, csl);
+
+    let active = const 1 : bits<1>;
+    let cs = read reg CS : bits<16>;
+    let ss = read reg SS : bits<16>;
+    let cs64 = zext(cs) : bits<64>;
+    let ss32 = zext(ss) : bits<32>;
+    let ss_image_low = trunc(ss_image) : bits<32>;
+    expand andi(64, cs_image, 0xfffffffffff8ffff) -> (checked_cs);
+    expand andi(32, ss_image_low, 0xfff8ffff) -> (checked_ss);
+    expand andi(64, flags, 0xffffffffffc2802a) -> (checked_flags);
+    let bad_cs = cmp ne(checked_cs, cs64);
+    let bad_ss = cmp ne(checked_ss, ss32);
+    let bad_flags = cmp ne(checked_flags, (const 2 : bits<64>));
+    expand non_canonical(ip) -> (bad_ip);
+    let bad_segment = binop or(bad_cs, bad_ss) : bits<1>;
+    let bad_state = binop or(bad_flags, bad_ip) : bits<1>;
+    let invalid = binop or(bad_segment, bad_state) : bits<1>;
+    expand fault0(GP, invalid, active, 0);
+
+    expand cet_far_shadow_enabled((const 0 : bits<8>)) -> (shadow);
+    expand fred_erets_shadow(cs_image, ip, csl, next_csl, shadow) -> (new_ssp);
+    expand eflag_bit(8) -> (old_tf);
+    let flags32 = trunc(flags) : bits<32>;
+    expand write_eflags(flags32, active);
+    write reg RSP <- sp : bits<64> raw;
+    let new_config = with config[IA32_FRED_CONFIG.CSL] = next_csl;
+    write reg IA32_FRED_CONFIG <- new_config : bits<64>;
+    expand cet_far_commit_ssp(new_ssp, shadow);
+    write reg SHSTK_ENABLED <- shadow : bits<1>;
+
+    let cr4 = read reg CR4 : bits<64>;
+    let control = read reg IA32_S_CET : bits<64>;
+    let ibt = binop and(cr4[CR4.CET], control[IA32_S_CET.ENDBR_EN]) : bits<1>;
+    let unsuppressed = binop andnot(ibt, control[IA32_S_CET.SUPPRESS]) : bits<1>;
+    let arm = binop and(unsuppressed, cs_image[18:18]) : bits<1>;
+    let armed = with control[IA32_S_CET.TRACKER] = (const 1 : bits<1>);
+    when arm {
+        write reg IA32_S_CET <- armed : bits<64>;
+    }
+
+    let prior_sti = read reg STI_BLOCKED : bits<1>;
+    let requests_sti = binop and(ss_image[16:16], flags[9:9]) : bits<1>;
+    let new_sti = binop andnot(requests_sti, prior_sti) : bits<1>;
+    write reg STI_BLOCKED <- new_sti : bits<1>;
+    expand fred_return_events(ss_image, flags, old_tf);
+    // Intel orders later execution without globally draining prior stores.
+    fence speculation relaxed all completion ordering_only;
+    return ip mode dynamic;
+}
+
+template fred_eretu() {
+    expand fred_return_check(1) -> (config);
+    expand fred_return_frame() -> (ip_image, cs_image, flags, sp_image, ss_image);
+    let active = const 1 : bits<1>;
+    let no = const 0 : bits<1>;
+    let ss_image_low = trunc(ss_image) : bits<32>;
+    expand andi(64, cs_image, 0xffffffffffff0003) -> (checked_cs);
+    expand andi(32, ss_image_low, 0xfff80003) -> (checked_ss);
+    expand andi(64, flags, 0xffffffffffc2b02a) -> (checked_flags);
+    let bad_cs = cmp ne(checked_cs, (const 3 : bits<64>));
+    let bad_ss = cmp ne(checked_ss, (const 3 : bits<32>));
+    let bad_flags = cmp ne(checked_flags, (const 2 : bits<64>));
+    let bad_segment = binop or(bad_cs, bad_ss) : bits<1>;
+    let invalid = binop or(bad_segment, bad_flags) : bits<1>;
+    expand fault0(GP, invalid, active, 0);
+
+    let cs = trunc(cs_image) : bits<16>;
+    let ss = trunc(ss_image) : bits<16>;
+    let cs64 = zext(cs) : bits<64>;
+    let ss64 = zext(ss) : bits<64>;
+    expand msr_star() -> (star);
+    expand shri(64, star, 48) -> (base);
+    expand addi(64, base, 16) -> (flat64_cs);
+    expand addi(64, base, 8) -> (flat_ss);
+    let standard64_cs = cmp eq(cs64, flat64_cs);
+    let standard32_cs = cmp eq(cs64, base);
+    let standard_ss = cmp eq(ss64, flat_ss);
+    let flat64 = binop and(standard_ss, standard64_cs) : bits<1>;
+    let flat32 = binop and(standard_ss, standard32_cs) : bits<1>;
+    let flat = binop or(flat64, flat32) : bits<1>;
+    let from_table = unop not(flat) : bits<1>;
+    let supervisor = const 0 : bits<8>;
+    let user = const 3 : bits<8>;
+    // ERETU is the FRED transition to ring 3. Apply the descriptor checks
+    // without the outer-return restrictions on conventional RETF and IRET.
+    expand return_cs(cs, supervisor, no, from_table) -> (cs_raw, cs_addr);
+    let to64 = select(from_table, cs_raw[53:53], flat64);
+    expand check_return_ss(ss, user, 0, no, from_table) -> (ss_raw, ss_addr, ss_desc, ss_null);
+
+    expand andi(64, ip_image, 0xffffffff) -> (ip_low);
+    expand andi(64, sp_image, 0xffffffff) -> (sp_low);
+    let ip = select(to64, ip_image, ip_low);
+    let sp = select(to64, sp_image, sp_low);
+    expand non_canonical(ip) -> (noncanonical);
+    let bad_ip = binop and(to64, noncanonical) : bits<1>;
+    expand fault0(GP, bad_ip, active, 0);
+    expand desc_limit(cs_raw) -> (limit);
+    let eip = trunc(ip) : bits<32>;
+    let check_limit = binop andnot(from_table, to64) : bits<1>;
+    expand check_eip(32, eip, limit, check_limit, 0);
+
+    expand cet_far_shadow_enabled(supervisor) -> (supervisor_shadow);
+    expand cet_far_shadow_enabled(user) -> (user_shadow);
+    let new_ssp = read reg IA32_PL3_SSP : bits<64>;
+    expand cet_far_check_low_ssp(new_ssp, to64, user_shadow);
+    let old_ssp = read reg SSP : bits<64>;
+    let level0_ssp = read reg IA32_PL0_SSP : bits<64>;
+    let mismatch = cmp ne(old_ssp, level0_ssp);
+    let bad_ssp = binop and(supervisor_shadow, mismatch) : bits<1>;
+    fault CET_FAR_RETURN_MISMATCH when bad_ssp code (const 2 : bits<32>);
+
+    expand set_accessed(cs_raw, cs_addr, from_table);
+    expand set_accessed(ss_raw, ss_addr, ss_desc);
+    expand write_accessed_cache(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, cs_raw, from_table);
+    expand write_accessed_cache(SS, SS_BASE, 32, SS_LIMIT, SS_ATTR, ss, ss_raw, ss_desc);
+    let code64 = const 0xa0fb : bits<32>;
+    let code32 = const 0xc0fb : bits<32>;
+    let code = select(to64, code64, code32);
+    expand load_flat(cs, code, ss, 0xc0f3, flat);
+
+    expand eflag_bit(8) -> (old_tf);
+    let flags32 = trunc(flags) : bits<32>;
+    expand write_eflags(flags32, active);
+    write reg RSP <- sp : bits<64> raw;
+    let kernel_gs = read reg KERNEL_GS_BASE : bits<64>;
+    let gs = read reg GS_BASE : bits<64>;
+    write reg GS_BASE <- kernel_gs : bits<64>;
+    write reg KERNEL_GS_BASE <- gs : bits<64>;
+    expand cet_far_commit_ssp(new_ssp, user_shadow);
+    write reg SHSTK_ENABLED <- user_shadow : bits<1>;
+    write reg STI_BLOCKED <- no : bits<1>;
+    expand fred_return_events(ss_image, flags, old_tf);
+    opaque () = fred_eretu_invalidate_umonitor() : bits<1>;
+    fence speculation relaxed all completion ordering_only;
+    return ip mode dynamic;
+}
+
+program ERETS_FRED_ARCH route "ERETS.fred.arch" = fred_erets();
+program ERETU_FRED_ARCH route "ERETU.fred.arch" = fred_eretu();

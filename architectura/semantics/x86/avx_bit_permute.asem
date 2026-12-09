@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.avx_bit_permute;
+import "avx_activation.asem";
 
 // AVX-512 VBMI/BITALG bit-permute streams.  These bodies preserve the
 // handwritten VPMULTISHIFTQB and VPSHUFBITQMB programs in
@@ -7,6 +8,7 @@ module x86.avx_bit_permute;
 // width selection, opmask behavior, and final write shape.
 
 template vpmultishiftqb() {
+    expand avx_require_state(1);
     let controls = read operand 1 : bits<operand_width(0)>;
     let source = read vector operand 2 : lanes(64, shr(operand_width(0), 6));
     let result = const 0 : bits<operand_width(0)>;
@@ -24,7 +26,10 @@ template vpmultishiftqb() {
     finish fallthrough;
 }
 
+// The write mask also suppresses accesses to inactive control bytes.
+// AMD APM 26568 rev. 3.27 agrees with Intel SDM Vol. 2C on this rule.
 template vpshufbitqmb() {
+    expand avx_require_state(1);
     let source = read operand 1 : bits<operand_width(1)>;
     let controls = read operand 2 : bits<operand_width(1)>;
     let result = const 0 : bits<64>;
@@ -65,6 +70,11 @@ static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm,
         operand 1 read reg vector : bits<vl>;
         operand 2 read rm vector : bits<vl>;
         mask operand 0 : bits<64> zeroing forbidden;
+        memory operand 2 read suppressible may_alias nonatomic;
+        implicit "CR0" reg read system : bits<64>;
+        implicit "CR4" reg read system : bits<64>;
+        implicit "XCR0" reg read system : bits<64>;
+        implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     }
 }
 
@@ -83,8 +93,13 @@ static for (reg_up, reg_lo, vl) in [(XMM, xmm, 128), (YMM, ymm, 256), (ZMM, zmm,
         operand 1 read reg vector : bits<vl>;
         operand 2 read rm vector : bits<vl>;
         mask operand 0 : bits<64> zeroing optional;
+        alternative operand 2 mem any : bits<64>;
         evex_b broadcast operand 2 bits<64> optional;
         upper_lanes operand 0 parent bits<512> zero;
         memory operand 2 read may_fault may_alias nonatomic;
+        implicit "CR0" reg read system : bits<64>;
+        implicit "CR4" reg read system : bits<64>;
+        implicit "XCR0" reg read system : bits<64>;
+        implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     }
 }

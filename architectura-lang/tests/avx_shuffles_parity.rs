@@ -325,11 +325,12 @@ fn expected_vpshuf_word(word_offset: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_shuffles.asem"))
-        .expect("read avx_shuffles.asem");
-    let generated = architectura_lang::compile_to_rust("avx_shuffles.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_shuffles.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_shuffles.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_shuffles.asem");
+    let loader = architectura_lang::FileLoader::new("avx_shuffles.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_shuffles.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_shuffles.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -338,17 +339,19 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn all_shuffle_routes_preserve_exact_width_mask_and_operand_shape() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_shuffles.asem"))
-        .expect("read avx_shuffles.asem");
-    let unit = architectura_lang::compile("avx_shuffles.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_shuffles.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_shuffles.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_shuffles.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, slots, expected) in [
         ("VPSHUFD", 4, expected_vpshufd()),
         ("VPSHUFB", 21, expected_vpshufb()),
         ("VPSHUFLW", 3, expected_vpshuf_word(0)),
         ("VPSHUFHW", 3, expected_vpshuf_word(4)),
+        ("VPSHUFD.evex", 4, expected_vpshufd()),
+        ("VPSHUFB.evex", 21, expected_vpshufb()),
+        ("VPSHUFLW.evex", 3, expected_vpshuf_word(0)),
+        ("VPSHUFHW.evex", 3, expected_vpshuf_word(4)),
     ] {
         let program = unit
             .programs
@@ -359,5 +362,5 @@ fn all_shuffle_routes_preserve_exact_width_mask_and_operand_shape() {
         let got = format!("{}", display_sem_program(&program.program.as_program()));
         assert_eq!(got, expected, "{route} stream mismatch");
     }
-    assert_eq!(unit.programs.len(), 4);
+    assert_eq!(unit.programs.len(), 8);
 }

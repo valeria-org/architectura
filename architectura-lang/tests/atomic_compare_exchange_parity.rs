@@ -79,6 +79,7 @@ fn expected_cmpxchg() -> String {
             desired: 1,
             w: ImmExprRef::DstWidth,
             event: X86_ATOMIC_EVENT,
+            writeback_on_failure: true,
             failure_ordering: CompareExchangeFailureOrderingSource::Explicit(
                 CompareExchangeFailureOrdering::SameAsEvent,
             ),
@@ -213,6 +214,7 @@ fn cmpxchg_and_xadd_preserve_exact_atomic_streams() {
             ok: 4,
             w: ImmExprRef::DstWidth,
             event,
+            writeback_on_failure: true,
             failure_ordering:
                 CompareExchangeFailureOrderingSource::Explicit(
                     CompareExchangeFailureOrdering::SameAsEvent,

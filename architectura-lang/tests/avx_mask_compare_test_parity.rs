@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::CmpOp;
@@ -305,12 +307,20 @@ fn expected_vptest(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_mask_compare_test.asem"))
-            .expect("read avx_mask_compare_test.asem");
-    let generated = architectura_lang::compile_to_rust("avx_mask_compare_test.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_mask_compare_test.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_mask_compare_test.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_mask_compare_test.asem");
+    let loader = architectura_lang::FileLoader::new("avx_mask_compare_test.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "avx_mask_compare_test.asem",
+        &source,
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| {
+        panic!(
+            "avx_mask_compare_test.asem must compile:\n{}",
+            diagnostics.render()
+        )
+    });
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -319,17 +329,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn every_route_preserves_the_exact_mask_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_mask_compare_test.asem"))
-            .expect("read avx_mask_compare_test.asem");
-    let unit =
-        architectura_lang::compile("avx_mask_compare_test.asem", &source).unwrap_or_else(|d| {
-            panic!(
-                "avx_mask_compare_test.asem must compile and verify:\n{}",
-                d.render()
-            )
-        });
+    let path = repo_root().join("architectura/semantics/x86/avx_mask_compare_test.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_mask_compare_test.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, cmp, elem_bits, log2_lanes) in [
         (

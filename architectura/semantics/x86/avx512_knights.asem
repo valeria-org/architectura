@@ -1,6 +1,8 @@
 language asem 1.0;
 module x86.avx512_knights;
+import "avx_fma.asem";
 import "mxcsr.asem";
+import "vsib.asem";
 
 // The Xeon Phi AVX-512 extensions: AVX512_4FMAPS and AVX512_4VNNIW (Knights
 // Mill), AVX512ER and AVX512PF (Knights Landing).
@@ -28,93 +30,40 @@ fragment load_register_block(any_active: value) -> (block0, block1, block2, bloc
 
 // ── AVX512_4FMAPS ──────────────────────────────────────────────────────────
 //
-// v4fmaddps:v4fnmaddps.pdf, NFMA_PS: for each step j in 0..3 and each selected
-// lane i, `tmp.single[i] := RoundFPControl_MXCSR(tmp.single[i] ± reg[src_base
-// + j].single[i] * msrc.single[j])` — one fused multiply-add per step, rounded
-// at every FMA boundary.  The negative form subtracts the product, which is
-// exactly an FMA with the register operand negated.  Unselected lanes compute
-// nothing and raise nothing, so each lane's status is gated by its mask bit
-// before it reaches MXCSR; `{k1}{z}` then merges or zeroes them.  Exceptions
-// are taken sequentially (step 1's before step 2's). This template currently
-// unions their status and omits unmasked #XM delivery and explicit per-step
-// DAZ/FTZ. Those are known gaps for an enabled AVX512_4FMAPS implementation.
-template fma4_packed(negate: width) {
-    let destination = read operand 0 : bits<512>;
-    let mask = read write_mask : bits<64>;
-    let low_lanes = const 65535 : bits<64>;
-    let live = binop and(mask, low_lanes) : bits<64>;
-    let none = const 0 : bits<64>;
-    let any_active = cmp ne(live, none);
-    expand load_register_block(any_active) -> (block0, block1, block2, block3, multipliers);
-    let m0 = vec_extract(multipliers, 0) : bits<32>;
-    let m1 = vec_extract(multipliers, 1) : bits<32>;
-    let m2 = vec_extract(multipliers, 2) : bits<32>;
-    let m3 = vec_extract(multipliers, 3) : bits<32>;
-    // The product is negated inside the fused operation: a NaN operand keeps
-    // its sign (host-verified for VFNMADD*, see x86_fma_nan_sign.rs), so the
-    // sign flip is applied to non-NaN register operands only.
-    let sign_bit = const 2147483648 : bits<32>;
-    let magnitude_mask = const 2147483647 : bits<32>;
-    let infinity = const 2139095040 : bits<32>;
-    let result = snapshot(destination) : bits<512>;
+// Intel SDM Vol. 2D, V4FMADDPS/V4FNMADDPS and V4FMADDSS/V4FNMADDSS.
+// Every active lane completes a fused step under MXCSR before any lane
+// proceeds to the next step. A fault publishes that step's status and leaves
+// the architectural destination intact.
+fragment fma4_step(accumulator: value, block: value, multiplier: value, mask: value) -> (result) {
+    let (sign_bit, magnitude_mask, infinity_bits) = fma_float_constants();
+    expand fma_precision_control() -> (daz, range_masks);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    let result = snapshot(accumulator) : bits<operand_width(0)>;
     let quiet = const 0 : bits<32>;
     let raised = const 0 : bits<32>;
-    let step0 = const 0 : bits<32>;
-    let step1 = const 0 : bits<32>;
-    let step2 = const 0 : bits<32>;
-    let step3 = const 0 : bits<32>;
-    static for lane in 0 .. 16 {
-        let position = const lane : bits<64>;
-        let shifted = binop lshr(mask, position) : bits<64>;
-        let active = trunc(shifted) : bits<1>;
-        let accumulator = vec_extract(destination, lane) : bits<32>;
-        let a0 = vec_extract(block0, lane) : bits<32>;
-        let a1 = vec_extract(block1, lane) : bits<32>;
-        let a2 = vec_extract(block2, lane) : bits<32>;
-        let a3 = vec_extract(block3, lane) : bits<32>;
-        static if negate {
-            let magnitude = binop and(a0, magnitude_mask) : bits<32>;
-            let is_nan = cmp ugt(magnitude, infinity);
-            let flipped = binop xor(a0, sign_bit) : bits<32>;
-            let a0 = select(is_nan, a0, flipped);
-            let magnitude = binop and(a1, magnitude_mask) : bits<32>;
-            let is_nan = cmp ugt(magnitude, infinity);
-            let flipped = binop xor(a1, sign_bit) : bits<32>;
-            let a1 = select(is_nan, a1, flipped);
-            let magnitude = binop and(a2, magnitude_mask) : bits<32>;
-            let is_nan = cmp ugt(magnitude, infinity);
-            let flipped = binop xor(a2, sign_bit) : bits<32>;
-            let a2 = select(is_nan, a2, flipped);
-            let magnitude = binop and(a3, magnitude_mask) : bits<32>;
-            let is_nan = cmp ugt(magnitude, infinity);
-            let flipped = binop xor(a3, sign_bit) : bits<32>;
-            let a3 = select(is_nan, a3, flipped);
-        }
-        let accumulator = fp_fma_ex(a0, m0, accumulator) : bits<32> round(control_reg MXCSR) status(step0);
-        let accumulator = fp_fma_ex(a1, m1, accumulator) : bits<32> round(control_reg MXCSR) status(step1);
-        let accumulator = fp_fma_ex(a2, m2, accumulator) : bits<32> round(control_reg MXCSR) status(step2);
-        let accumulator = fp_fma_ex(a3, m3, accumulator) : bits<32> round(control_reg MXCSR) status(step3);
-        let lane_raised = binop or(step0, step1) : bits<32>;
-        let lane_raised = binop or(lane_raised, step2) : bits<32>;
-        let lane_raised = binop or(lane_raised, step3) : bits<32>;
-        let gated = select(active, lane_raised, quiet);
+    static for lane in 0 .. lanes {
+        let (position, active) = packed_lane_active(mask);
+        let source = vec_extract(block, lane) : bits<32>;
+        let addend = vec_extract(accumulator, lane) : bits<32>;
+        let multiplicand = fma_product_operand(source, magnitude_mask, infinity_bits, sign_bit);
+        let value = fp_fma_ex(multiplicand, multiplier, addend) : bits<32> round(control_reg MXCSR) daz(MXCSR) status(step);
+        expand fma_range_precision(multiplicand, multiplier, addend, step, daz, range_masks, magnitude_mask, sign_bit,
+            32, 23, 160) -> (step);
+        expand simd_arithmetic_underflow(value, step, 32, 23,
+            underflow_masked, flush_subnormals) -> (rounded, lane_status);
+        let gated = select(active, lane_status, quiet);
         let raised = binop or(raised, gated) : bits<32>;
-        let result = vec_insert(result, accumulator, lane);
+        let result = vec_insert(result, rounded, lane);
     }
-    expand accumulate_mxcsr_status(raised);
-    write masked operand 0 <- result lanes(32, 16);
-    finish fallthrough;
+    expand complete_mxcsr_status(raised);
 }
 
-// v4fmaddss:v4fnmaddss.pdf, NFMA_SS: the same four steps on element 0 only,
-// when k1[0] is set or there is no write mask; otherwise element 0 is zeroed
-// under `{z}` or kept.  `tmpdest := dest` keeps bits 127:32 of the destination,
-// and the 128-bit EVEX write clears bits above 127.
-template fma4_scalar(negate: width) {
-    let destination = read operand 0 : bits<128>;
-    let mask = read write_mask : bits<64>;
-    let low_lane = const 1 : bits<64>;
-    let live = binop and(mask, low_lane) : bits<64>;
+template fma4(negate_product: width, lanes: width, elem_bits: width, mantissa_bits: width) {
+    expand avx_require_state(1);
+    let destination = read operand 0 : bits<operand_width(0)>;
+    let write_mask = read write_mask : bits<64>;
+    let low_lanes = const mask(lanes) : bits<64>;
+    let live = binop and(write_mask, low_lanes) : bits<64>;
     let none = const 0 : bits<64>;
     let any_active = cmp ne(live, none);
     expand load_register_block(any_active) -> (block0, block1, block2, block3, multipliers);
@@ -122,64 +71,31 @@ template fma4_scalar(negate: width) {
     let m1 = vec_extract(multipliers, 1) : bits<32>;
     let m2 = vec_extract(multipliers, 2) : bits<32>;
     let m3 = vec_extract(multipliers, 3) : bits<32>;
-    // The product is negated inside the fused operation: a NaN operand keeps
-    // its sign (host-verified for VFNMADD*, see x86_fma_nan_sign.rs), so the
-    // sign flip is applied to non-NaN register operands only.
-    let sign_bit = const 2147483648 : bits<32>;
-    let magnitude_mask = const 2147483647 : bits<32>;
-    let infinity = const 2139095040 : bits<32>;
-    let accumulator = vec_extract(destination, 0) : bits<32>;
-    let a0 = vec_extract(block0, 0) : bits<32>;
-    let a1 = vec_extract(block1, 0) : bits<32>;
-    let a2 = vec_extract(block2, 0) : bits<32>;
-    let a3 = vec_extract(block3, 0) : bits<32>;
-    static if negate {
-        let magnitude = binop and(a0, magnitude_mask) : bits<32>;
-        let is_nan = cmp ugt(magnitude, infinity);
-        let flipped = binop xor(a0, sign_bit) : bits<32>;
-        let a0 = select(is_nan, a0, flipped);
-        let magnitude = binop and(a1, magnitude_mask) : bits<32>;
-        let is_nan = cmp ugt(magnitude, infinity);
-        let flipped = binop xor(a1, sign_bit) : bits<32>;
-        let a1 = select(is_nan, a1, flipped);
-        let magnitude = binop and(a2, magnitude_mask) : bits<32>;
-        let is_nan = cmp ugt(magnitude, infinity);
-        let flipped = binop xor(a2, sign_bit) : bits<32>;
-        let a2 = select(is_nan, a2, flipped);
-        let magnitude = binop and(a3, magnitude_mask) : bits<32>;
-        let is_nan = cmp ugt(magnitude, infinity);
-        let flipped = binop xor(a3, sign_bit) : bits<32>;
-        let a3 = select(is_nan, a3, flipped);
-    }
-    let step0 = const 0 : bits<32>;
-    let step1 = const 0 : bits<32>;
-    let step2 = const 0 : bits<32>;
-    let step3 = const 0 : bits<32>;
-    let accumulator = fp_fma_ex(a0, m0, accumulator) : bits<32> round(control_reg MXCSR) status(step0);
-    let accumulator = fp_fma_ex(a1, m1, accumulator) : bits<32> round(control_reg MXCSR) status(step1);
-    let accumulator = fp_fma_ex(a2, m2, accumulator) : bits<32> round(control_reg MXCSR) status(step2);
-    let accumulator = fp_fma_ex(a3, m3, accumulator) : bits<32> round(control_reg MXCSR) status(step3);
-    let lane_raised = binop or(step0, step1) : bits<32>;
-    let lane_raised = binop or(lane_raised, step2) : bits<32>;
-    let lane_raised = binop or(lane_raised, step3) : bits<32>;
-    let quiet = const 0 : bits<32>;
-    let raised = select(any_active, lane_raised, quiet);
-    expand accumulate_mxcsr_status(raised);
-    static if mask_zeroing {
-        let fallback = const 0 : bits<32>;
+
+    expand fma4_step(destination, block0, m0, write_mask) -> (result);
+    expand fma4_step(result, block1, m1, write_mask) -> (result);
+    expand fma4_step(result, block2, m2, write_mask) -> (result);
+    expand fma4_step(result, block3, m3, write_mask) -> (result);
+    static if eq(lanes, 1) {
+        static if mask_zeroing {
+            let fallback = const 0 : bits<32>;
+        } else {
+            let fallback = vec_extract(destination, 0) : bits<32>;
+        }
+        let low = vec_extract(result, 0) : bits<32>;
+        let selected = select(any_active, low, fallback);
+        let merged = vec_insert(destination, selected, 0);
+        write operand 0 <- merged;
     } else {
-        let fallback = vec_extract(destination, 0) : bits<32>;
+        write masked operand 0 <- result lanes(32, lanes);
     }
-    let selected = select(any_active, accumulator, fallback);
-    let merged = vec_insert(destination, selected, 0);
-    write operand 0 <- merged;
     finish fallthrough;
 }
 
-program V4FMADDPS route "V4FMADDPS" = fma4_packed(0);
-program V4FNMADDPS route "V4FNMADDPS" = fma4_packed(1);
-program V4FMADDSS route "V4FMADDSS" = fma4_scalar(0);
-program V4FNMADDSS route "V4FNMADDSS" = fma4_scalar(1);
+program V4FMADDPS route "V4FMADDPS" = fma4(0, 16, 32, 23);
+program V4FNMADDPS route "V4FNMADDPS" = fma4(1, 16, 32, 23);
+program V4FMADDSS route "V4FMADDSS" = fma4(0, 1, 32, 23);
+program V4FNMADDSS route "V4FNMADDSS" = fma4(1, 1, 32, 23);
 
 // ── AVX512_4VNNIW ──────────────────────────────────────────────────────────
 //
@@ -195,6 +111,7 @@ program V4FNMADDSS route "V4FNMADDSS" = fma4_scalar(1);
 // and p2 have opposite signs near a bound.  Unselected lanes keep or zero the
 // original destination element through `{k1}{z}`.
 template vnniw4(saturate: width) {
+    expand avx_require_state(1);
     let destination = read operand 0 : bits<512>;
     let mask = read write_mask : bits<64>;
     let low_lanes = const 65535 : bits<64>;
@@ -351,18 +268,14 @@ program VP4DPWSSDS route "VP4DPWSSDS" = vnniw4(1);
 // (denormals read as zero irrespective of MXCSR.DAZ), ±inf -> ±0; RSQRT28:
 // ±0/±denormal -> ±inf with Divide-by-zero, +inf -> +0, a negative normal or
 // -inf -> the default QNaN with Invalid; EXP2: ±0/±denormal -> 1.0, -inf -> +0,
-// +inf -> +inf, x >= 128 (binary64: |x| >= 1024) -> +inf with Overflow,
+// +inf -> +inf, x >= 128 (binary64: x >= 1024) -> +inf with Overflow,
 // x < -126 (binary64: x <= -1024) -> +0. Results below the normal range are
 // flushed irrespective of MXCSR.FTZ. MXCSR is neither read for DAZ/FTZ nor
 // for RC: the reference takes no MXCSR input.
 //
-// Status: each element's flags (the reference's `PUOZDI` word, which is MXCSR's
-// IE..PE layout) are gated by the element's write-mask bit — an element the
-// mask disables is not computed and raises nothing — and OR-ed into MXCSR's
-// sticky bits, unless `{sae}`. Unmasked-exception `#XM` delivery is the
-// residual fault facet, as for every MXCSR-folding program. The packed and
-// scalar templates take the element format and select the routine with
-// `is_rcp`/`is_rsqrt` (EXP2 otherwise) and `is_double`.
+// The reference routines produce status in MXCSR bit order. Collect status
+// from enabled lanes, then apply the MXCSR masks before destination writeback.
+// The register-source {sae} forms skip status publication and delivery.
 
 fragment er_constants() -> (zero, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, unit, default_nan, zero64, one64, two64, three64, bit63, shift63, mant64, exp_mask64, mant_mask64, hidden64, bias64, sign_bit64, sign_shift64, shift4, shift7, shift8, shift11, shift16, shift22, shift24, shift32, shift39, shift40, low22_mask, low24_mask, low30_mask, low31_mask, low39_mask, round_increment, clear_low40, emu_exp_base, exp_one, flag_invalid, flag_divide, flag_overflow) {
     let zero = const 0 : bits<elem_bits>;
@@ -804,15 +717,16 @@ fragment er_element(element: value, sign_bit: value, magnitude_mask: value, mant
     let flags = select(is_nan, nan_flags, flags);
 }
 
-// OR the gated status word (MXCSR's IE..PE layout) into MXCSR.
-fragment er_accumulate_status(raised: value) {
-    let status = read reg MXCSR : bits<32>;
-    let raised_low = trunc(raised) : bits<32>;
-    let status = binop or(status, raised_low) : bits<32>;
-    write reg MXCSR <- status : bits<32>;
+fragment er_complete_status(raised: value) {
+    static if suppresses_all_exceptions {
+    } else {
+        let flags = trunc(raised) : bits<32>;
+        expand commit_mxcsr_flags(flags);
+    }
 }
 
 template packed_er(elem_bits: width, log2_lanes: width, mant_bits: width, exp_bits: width, bias: width, is_rcp: width, is_rsqrt: width, is_double: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     expand er_constants() -> (zero, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, unit, default_nan, zero64, one64, two64, three64, bit63, shift63, mant64, exp_mask64, mant_mask64, hidden64, bias64, sign_bit64, sign_shift64, shift4, shift7, shift8, shift11, shift16, shift22, shift24, shift32, shift39, shift40, low22_mask, low24_mask, low30_mask, low31_mask, low39_mask, round_increment, clear_low40, emu_exp_base, exp_one, flag_invalid, flag_divide, flag_overflow);
     let write_mask = read write_mask : bits<64>;
@@ -829,15 +743,13 @@ template packed_er(elem_bits: width, log2_lanes: width, mant_bits: width, exp_bi
         let raised = binop or(raised, lane_flags) : bits<64>;
         let result = vec_insert(result, approx, lane);
     }
+    expand er_complete_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    static if suppresses_all_exceptions {
-    } else {
-        expand er_accumulate_status(raised);
-    }
     finish fallthrough;
 }
 
 template scalar_er(elem_bits: width, mant_bits: width, exp_bits: width, bias: width, is_rcp: width, is_rsqrt: width, is_double: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let write_mask = read write_mask : bits<64>;
     let mask_low_bit = const 1 : bits<64>;
@@ -865,12 +777,9 @@ template scalar_er(elem_bits: width, mant_bits: width, exp_bits: width, bias: wi
         let selected = snapshot(approx) : bits<elem_bits>;
     }
     let result = vec_insert(upper, selected, 0);
+    let raised = select(active, flags, zero64);
+    expand er_complete_status(raised);
     write operand 0 <- result;
-    static if suppresses_all_exceptions {
-    } else {
-        let raised = select(active, flags, zero64);
-        expand er_accumulate_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -1054,18 +963,23 @@ opaque intrinsic vscatterpf1_lane {
     };
 }
 
+// Type E12NP suppresses data-access faults only. The #UD and #NM checks
+// still apply even if every hint is masked or discarded.
+fragment sparse_prefetch_require_enabled() {
+    let address_bits = const addr_width : bits<8>;
+    let invalid_address_size = cmp eq(address_bits, (const 16 : bits<8>));
+    fault UD when invalid_address_size;
+    expand avx_require_state(1);
+}
+
 template sparse_vgatherpf0(index_bits: width, index_log2: width) {
+    expand sparse_prefetch_require_enabled();
     let base = memory_base operand 0;
     let index = memory_index operand 0;
     let mask = read write_mask : bits<64>;
     static for lane in 0 .. shr(mem_index_width(0), index_log2) {
         let index_element = vec_extract(index, lane) : bits<index_bits>;
-        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-        let scale = const mem_scale(0) : bits<addr_width>;
-        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-        let base_address = binop add(base, scaled_index) : bits<addr_width>;
-        let displacement = const mem_disp(0) : bits<addr_width>;
-        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        expand vsib_lane_address(base, index_element, index_bits, 0) -> (lane_address);
         let lane_bit = const lane : bits<64>;
         let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
         let active = trunc(shifted_mask) : bits<1>;
@@ -1075,17 +989,13 @@ template sparse_vgatherpf0(index_bits: width, index_log2: width) {
 }
 
 template sparse_vgatherpf1(index_bits: width, index_log2: width) {
+    expand sparse_prefetch_require_enabled();
     let base = memory_base operand 0;
     let index = memory_index operand 0;
     let mask = read write_mask : bits<64>;
     static for lane in 0 .. shr(mem_index_width(0), index_log2) {
         let index_element = vec_extract(index, lane) : bits<index_bits>;
-        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-        let scale = const mem_scale(0) : bits<addr_width>;
-        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-        let base_address = binop add(base, scaled_index) : bits<addr_width>;
-        let displacement = const mem_disp(0) : bits<addr_width>;
-        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        expand vsib_lane_address(base, index_element, index_bits, 0) -> (lane_address);
         let lane_bit = const lane : bits<64>;
         let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
         let active = trunc(shifted_mask) : bits<1>;
@@ -1095,17 +1005,13 @@ template sparse_vgatherpf1(index_bits: width, index_log2: width) {
 }
 
 template sparse_vscatterpf0(index_bits: width, index_log2: width) {
+    expand sparse_prefetch_require_enabled();
     let base = memory_base operand 0;
     let index = memory_index operand 0;
     let mask = read write_mask : bits<64>;
     static for lane in 0 .. shr(mem_index_width(0), index_log2) {
         let index_element = vec_extract(index, lane) : bits<index_bits>;
-        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-        let scale = const mem_scale(0) : bits<addr_width>;
-        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-        let base_address = binop add(base, scaled_index) : bits<addr_width>;
-        let displacement = const mem_disp(0) : bits<addr_width>;
-        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        expand vsib_lane_address(base, index_element, index_bits, 0) -> (lane_address);
         let lane_bit = const lane : bits<64>;
         let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
         let active = trunc(shifted_mask) : bits<1>;
@@ -1115,17 +1021,13 @@ template sparse_vscatterpf0(index_bits: width, index_log2: width) {
 }
 
 template sparse_vscatterpf1(index_bits: width, index_log2: width) {
+    expand sparse_prefetch_require_enabled();
     let base = memory_base operand 0;
     let index = memory_index operand 0;
     let mask = read write_mask : bits<64>;
     static for lane in 0 .. shr(mem_index_width(0), index_log2) {
         let index_element = vec_extract(index, lane) : bits<index_bits>;
-        let signed_index = vec_resize signed(index_element) from(index_bits) lanes(addr_width, 1);
-        let scale = const mem_scale(0) : bits<addr_width>;
-        let scaled_index = binop mul(signed_index, scale) : bits<addr_width>;
-        let base_address = binop add(base, scaled_index) : bits<addr_width>;
-        let displacement = const mem_disp(0) : bits<addr_width>;
-        let lane_address = binop add(base_address, displacement) : bits<addr_width>;
+        expand vsib_lane_address(base, index_element, index_bits, 0) -> (lane_address);
         let lane_bit = const lane : bits<64>;
         let shifted_mask = binop lshr(mask, lane_bit) : bits<64>;
         let active = trunc(shifted_mask) : bits<1>;
@@ -1167,6 +1069,10 @@ form VP4DPWSSD_ZMM_K1Z_ZMMP3_M128 for VP4DPWSSD {
     upper_lanes operand 0 parent bits<512> zero;
     // The m128 is loaded only when some destination element is selected.
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VP4DPWSSDS_ZMM_K1Z_ZMMP3_M128 for VP4DPWSSDS {
     decoder "EVEX_Vp4dpwssds_zmm_k1z_zmmp3_m128";
@@ -1183,6 +1089,10 @@ form VP4DPWSSDS_ZMM_K1Z_ZMMP3_M128 for VP4DPWSSDS {
     upper_lanes operand 0 parent bits<512> zero;
     // The m128 is loaded only when some destination element is selected.
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form V4FMADDPS_ZMM_K1Z_ZMMP3_M128 for V4FMADDPS {
     decoder "EVEX_V4fmaddps_zmm_k1z_zmmp3_m128";
@@ -1199,8 +1109,10 @@ form V4FMADDPS_ZMM_K1Z_ZMMP3_M128 for V4FMADDPS {
     upper_lanes operand 0 parent bits<512> zero;
     // The m128 is loaded only when some destination element is selected.
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
-    // into the sticky flags.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form V4FMADDSS_XMM_K1Z_XMMP3_M128 for V4FMADDSS {
@@ -1218,8 +1130,10 @@ form V4FMADDSS_XMM_K1Z_XMMP3_M128 for V4FMADDSS {
     upper_lanes operand 0 parent bits<512> zero;
     // The m128 is loaded only when some destination element is selected.
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
-    // into the sticky flags.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form V4FNMADDPS_ZMM_K1Z_ZMMP3_M128 for V4FNMADDPS {
@@ -1237,8 +1151,10 @@ form V4FNMADDPS_ZMM_K1Z_ZMMP3_M128 for V4FNMADDPS {
     upper_lanes operand 0 parent bits<512> zero;
     // The m128 is loaded only when some destination element is selected.
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
-    // into the sticky flags.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form V4FNMADDSS_XMM_K1Z_XMMP3_M128 for V4FNMADDSS {
@@ -1256,8 +1172,10 @@ form V4FNMADDSS_XMM_K1Z_XMMP3_M128 for V4FNMADDSS {
     upper_lanes operand 0 parent bits<512> zero;
     // The m128 is loaded only when some destination element is selected.
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds every fused step and the gated IEEE status accumulates
-    // into the sticky flags.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VGATHERPF0DPS_VM32Z_K1 for VGATHERPF0DPS {
@@ -1273,6 +1191,10 @@ form VGATHERPF0DPS_VM32Z_K1 for VGATHERPF0DPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VGATHERPF0DPD_VM32Y_K1 for VGATHERPF0DPD {
     decoder "EVEX_Vgatherpf0dpd_vm32y_k1";
@@ -1287,6 +1209,10 @@ form VGATHERPF0DPD_VM32Y_K1 for VGATHERPF0DPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VGATHERPF1DPS_VM32Z_K1 for VGATHERPF1DPS {
     decoder "EVEX_Vgatherpf1dps_vm32z_k1";
@@ -1301,6 +1227,10 @@ form VGATHERPF1DPS_VM32Z_K1 for VGATHERPF1DPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VGATHERPF1DPD_VM32Y_K1 for VGATHERPF1DPD {
     decoder "EVEX_Vgatherpf1dpd_vm32y_k1";
@@ -1315,6 +1245,10 @@ form VGATHERPF1DPD_VM32Y_K1 for VGATHERPF1DPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF0DPS_VM32Z_K1 for VSCATTERPF0DPS {
     decoder "EVEX_Vscatterpf0dps_vm32z_k1";
@@ -1329,6 +1263,10 @@ form VSCATTERPF0DPS_VM32Z_K1 for VSCATTERPF0DPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF0DPD_VM32Y_K1 for VSCATTERPF0DPD {
     decoder "EVEX_Vscatterpf0dpd_vm32y_k1";
@@ -1343,6 +1281,10 @@ form VSCATTERPF0DPD_VM32Y_K1 for VSCATTERPF0DPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF1DPS_VM32Z_K1 for VSCATTERPF1DPS {
     decoder "EVEX_Vscatterpf1dps_vm32z_k1";
@@ -1357,6 +1299,10 @@ form VSCATTERPF1DPS_VM32Z_K1 for VSCATTERPF1DPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF1DPD_VM32Y_K1 for VSCATTERPF1DPD {
     decoder "EVEX_Vscatterpf1dpd_vm32y_k1";
@@ -1371,6 +1317,10 @@ form VSCATTERPF1DPD_VM32Y_K1 for VSCATTERPF1DPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VGATHERPF0QPS_VM64Z_K1 for VGATHERPF0QPS {
     decoder "EVEX_Vgatherpf0qps_vm64z_k1";
@@ -1385,6 +1335,10 @@ form VGATHERPF0QPS_VM64Z_K1 for VGATHERPF0QPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VGATHERPF0QPD_VM64Z_K1 for VGATHERPF0QPD {
     decoder "EVEX_Vgatherpf0qpd_vm64z_k1";
@@ -1399,6 +1353,10 @@ form VGATHERPF0QPD_VM64Z_K1 for VGATHERPF0QPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VGATHERPF1QPS_VM64Z_K1 for VGATHERPF1QPS {
     decoder "EVEX_Vgatherpf1qps_vm64z_k1";
@@ -1413,6 +1371,10 @@ form VGATHERPF1QPS_VM64Z_K1 for VGATHERPF1QPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VGATHERPF1QPD_VM64Z_K1 for VGATHERPF1QPD {
     decoder "EVEX_Vgatherpf1qpd_vm64z_k1";
@@ -1427,6 +1389,10 @@ form VGATHERPF1QPD_VM64Z_K1 for VGATHERPF1QPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF0QPS_VM64Z_K1 for VSCATTERPF0QPS {
     decoder "EVEX_Vscatterpf0qps_vm64z_k1";
@@ -1441,6 +1407,10 @@ form VSCATTERPF0QPS_VM64Z_K1 for VSCATTERPF0QPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF0QPD_VM64Z_K1 for VSCATTERPF0QPD {
     decoder "EVEX_Vscatterpf0qpd_vm64z_k1";
@@ -1455,6 +1425,10 @@ form VSCATTERPF0QPD_VM64Z_K1 for VSCATTERPF0QPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF1QPS_VM64Z_K1 for VSCATTERPF1QPS {
     decoder "EVEX_Vscatterpf1qps_vm64z_k1";
@@ -1469,6 +1443,10 @@ form VSCATTERPF1QPS_VM64Z_K1 for VSCATTERPF1QPS {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VSCATTERPF1QPD_VM64Z_K1 for VSCATTERPF1QPD {
     decoder "EVEX_Vscatterpf1qpd_vm64z_k1";
@@ -1483,6 +1461,10 @@ form VSCATTERPF1QPD_VM64Z_K1 for VSCATTERPF1QPD {
     mask operand 0 : bits<64> required zeroing forbidden;
     // A prefetch hint never faults and may be dropped.
     memory operand 0 read no_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VEXP2PS_ZMM_K1Z_ZMMM512B32_SAE for VEXP2PS {
     decoder "EVEX_Vexp2ps_zmm_k1z_zmmm512b32_sae";
@@ -1497,8 +1479,11 @@ form VEXP2PS_ZMM_K1Z_ZMMM512B32_SAE for VEXP2PS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VEXP2PD_ZMM_K1Z_ZMMM512B64_SAE for VEXP2PD {
@@ -1514,8 +1499,11 @@ form VEXP2PD_ZMM_K1Z_ZMMM512B64_SAE for VEXP2PD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRCP28PS_ZMM_K1Z_ZMMM512B32_SAE for VRCP28PS {
@@ -1531,8 +1519,11 @@ form VRCP28PS_ZMM_K1Z_ZMMM512B32_SAE for VRCP28PS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRCP28PD_ZMM_K1Z_ZMMM512B64_SAE for VRCP28PD {
@@ -1548,8 +1539,11 @@ form VRCP28PD_ZMM_K1Z_ZMMM512B64_SAE for VRCP28PD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRCP28SS_XMM_K1Z_XMM_XMMM32_SAE for VRCP28SS {
@@ -1566,8 +1560,11 @@ form VRCP28SS_XMM_K1Z_XMM_XMMM32_SAE for VRCP28SS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRCP28SD_XMM_K1Z_XMM_XMMM64_SAE for VRCP28SD {
@@ -1584,8 +1581,11 @@ form VRCP28SD_XMM_K1Z_XMM_XMMM64_SAE for VRCP28SD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRSQRT28PS_ZMM_K1Z_ZMMM512B32_SAE for VRSQRT28PS {
@@ -1601,8 +1601,11 @@ form VRSQRT28PS_ZMM_K1Z_ZMMM512B32_SAE for VRSQRT28PS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRSQRT28PD_ZMM_K1Z_ZMMM512B64_SAE for VRSQRT28PD {
@@ -1618,8 +1621,11 @@ form VRSQRT28PD_ZMM_K1Z_ZMMM512B64_SAE for VRSQRT28PD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRSQRT28SS_XMM_K1Z_XMM_XMMM32_SAE for VRSQRT28SS {
@@ -1636,8 +1642,11 @@ form VRSQRT28SS_XMM_K1Z_XMM_XMMM32_SAE for VRSQRT28SS {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form VRSQRT28SD_XMM_K1Z_XMM_XMMM64_SAE for VRSQRT28SD {
@@ -1654,7 +1663,10 @@ form VRSQRT28SD_XMM_K1Z_XMM_XMMM64_SAE for VRSQRT28SD {
     sae optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
-    // MXCSR: the gated element status is OR-ed into the sticky bits (read and
-    // written) unless `{sae}`; DAZ/FTZ/RC are not read.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    // MXCSR masks govern status and fault delivery unless SAE is encoded.
     implicit "MXCSR" reg read_write system : bits<32>;
 }

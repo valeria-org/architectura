@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.avx_mask_compare_test;
+import "avx_activation.asem";
 
 // AVX-512 compare-to-mask and test-to-mask forms.  The bodies below preserve
 // the explicit vpcmp!/vptestm! streams in archsem-x86/src/programs.rs: source
@@ -12,6 +13,7 @@ module x86.avx_mask_compare_test;
 // forms as E4 or E4.nb, so memory accesses follow the decoded writemask.
 
 template vpcmp_signed(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(1)>;
     // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
     // single element replicated across every lane.
@@ -66,6 +68,7 @@ template vpcmp_signed(elem_bits: width, log2_lanes: width) {
 }
 
 template vpcmp_unsigned(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(1)>;
     // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
     // single element replicated across every lane.
@@ -120,6 +123,7 @@ template vpcmp_unsigned(elem_bits: width, log2_lanes: width) {
 }
 
 template vptestm_ne(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(1)>;
     // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
     // single element replicated across every lane.
@@ -148,6 +152,7 @@ template vptestm_ne(elem_bits: width, log2_lanes: width) {
 }
 
 template vptestm_eq(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(1)>;
     // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
     // single element replicated across every lane.

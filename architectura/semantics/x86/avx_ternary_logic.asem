@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.avx_ternary_logic;
+import "avx_activation.asem";
 
 // AVX-512 ternary bitwise lookup.  The imm8 selects the eight minterms of
 // (operand 0, operand 1, operand 2).  Each immediate bit is widened to a
@@ -10,6 +11,7 @@ module x86.avx_ternary_logic;
 // third source may be EVEX.b broadcast, and the final masked write preserves
 // merging versus zeroing and the D/Q element width.
 template avx_ternary_logic(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
     let a = read operand 0 : bits<operand_width(0)>;
     let b = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
@@ -101,6 +103,11 @@ form VPTERNLOGD_XMM_PLAIN for VPTERNLOGD {
     immediate operand 3 unsigned priority 0;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGD_XMM_BROADCAST for VPTERNLOGD {
     decoder "EVEX_Vpternlogd_xmm_k1z_xmm_xmmm128b32_imm8";
@@ -117,6 +124,11 @@ form VPTERNLOGD_XMM_BROADCAST for VPTERNLOGD {
     evex_b broadcast operand 2 bits<32> optional;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGD_YMM_PLAIN for VPTERNLOGD {
     decoder "EVEX_Vpternlogd_ymm_k1z_ymm_ymmm256b32_imm8";
@@ -131,6 +143,11 @@ form VPTERNLOGD_YMM_PLAIN for VPTERNLOGD {
     immediate operand 3 unsigned priority 0;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGD_YMM_BROADCAST for VPTERNLOGD {
     decoder "EVEX_Vpternlogd_ymm_k1z_ymm_ymmm256b32_imm8";
@@ -147,6 +164,11 @@ form VPTERNLOGD_YMM_BROADCAST for VPTERNLOGD {
     evex_b broadcast operand 2 bits<32> optional;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGD_ZMM_PLAIN for VPTERNLOGD {
     decoder "EVEX_Vpternlogd_zmm_k1z_zmm_zmmm512b32_imm8";
@@ -161,6 +183,11 @@ form VPTERNLOGD_ZMM_PLAIN for VPTERNLOGD {
     immediate operand 3 unsigned priority 0;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGD_ZMM_BROADCAST for VPTERNLOGD {
     decoder "EVEX_Vpternlogd_zmm_k1z_zmm_zmmm512b32_imm8";
@@ -177,6 +204,11 @@ form VPTERNLOGD_ZMM_BROADCAST for VPTERNLOGD {
     evex_b broadcast operand 2 bits<32> optional;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGQ_XMM_PLAIN for VPTERNLOGQ {
     decoder "EVEX_Vpternlogq_xmm_k1z_xmm_xmmm128b64_imm8";
@@ -191,6 +223,11 @@ form VPTERNLOGQ_XMM_PLAIN for VPTERNLOGQ {
     immediate operand 3 unsigned priority 0;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGQ_XMM_BROADCAST for VPTERNLOGQ {
     decoder "EVEX_Vpternlogq_xmm_k1z_xmm_xmmm128b64_imm8";
@@ -207,6 +244,11 @@ form VPTERNLOGQ_XMM_BROADCAST for VPTERNLOGQ {
     evex_b broadcast operand 2 bits<64> optional;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGQ_YMM_PLAIN for VPTERNLOGQ {
     decoder "EVEX_Vpternlogq_ymm_k1z_ymm_ymmm256b64_imm8";
@@ -221,6 +263,11 @@ form VPTERNLOGQ_YMM_PLAIN for VPTERNLOGQ {
     immediate operand 3 unsigned priority 0;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGQ_YMM_BROADCAST for VPTERNLOGQ {
     decoder "EVEX_Vpternlogq_ymm_k1z_ymm_ymmm256b64_imm8";
@@ -237,6 +284,11 @@ form VPTERNLOGQ_YMM_BROADCAST for VPTERNLOGQ {
     evex_b broadcast operand 2 bits<64> optional;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGQ_ZMM_PLAIN for VPTERNLOGQ {
     decoder "EVEX_Vpternlogq_zmm_k1z_zmm_zmmm512b64_imm8";
@@ -251,6 +303,11 @@ form VPTERNLOGQ_ZMM_PLAIN for VPTERNLOGQ {
     immediate operand 3 unsigned priority 0;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPTERNLOGQ_ZMM_BROADCAST for VPTERNLOGQ {
     decoder "EVEX_Vpternlogq_zmm_k1z_zmm_zmmm512b64_imm8";
@@ -267,4 +324,9 @@ form VPTERNLOGQ_ZMM_BROADCAST for VPTERNLOGQ {
     evex_b broadcast operand 2 bits<64> optional;
     mask operand 0 : bits<64> zeroing optional;
     memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

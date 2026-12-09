@@ -14,6 +14,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -161,11 +163,12 @@ fn vpmadd52(shift: i64) -> String {
 
 #[test]
 fn avx_ifma_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_ifma.asem"))
-        .expect("read avx_ifma.asem");
-    let generated = architectura_lang::compile_to_rust("avx_ifma.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_ifma.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_ifma.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_ifma.asem");
+    let name = "avx_ifma.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -174,13 +177,16 @@ fn avx_ifma_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_16_slot_ifma_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_ifma.asem"))
-        .expect("read avx_ifma.asem");
-    let unit = architectura_lang::compile("avx_ifma.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_ifma.asem must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_ifma.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_ifma.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
-    for (route, shift) in [("VPMADD52LUQ", 0), ("VPMADD52HUQ", 52)] {
+    for (route, shift) in [
+        ("VPMADD52LUQ", 0),
+        ("VPMADD52LUQ.evex", 0),
+        ("VPMADD52HUQ", 52),
+        ("VPMADD52HUQ.evex", 52),
+    ] {
         let program = unit
             .programs
             .iter()
@@ -197,5 +203,5 @@ fn each_route_is_the_exact_16_slot_ifma_structure() {
             "{route} is not the expected exact IFMA stream"
         );
     }
-    assert_eq!(unit.programs.len(), 2);
+    assert_eq!(unit.programs.len(), 4);
 }

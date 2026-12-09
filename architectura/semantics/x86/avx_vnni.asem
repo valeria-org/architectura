@@ -1,12 +1,14 @@
 language asem 1.0;
 module x86.avx_vnni;
+import "avx_activation.asem";
 
 // AVX-512 VNNI dot-product accumulate streams. These templates preserve the
 // handwritten VPDPWSSD/VPDPWSSDS and VPDPB* programs: three width-generic
 // source reads, a zero vector scratch, per-dword lane accumulation, explicit
 // element extraction/extension/product steps, and masked dword writeback.
 
-template avx_vnni_word<Op: binop>() {
+template avx_vnni_word<Op: binop>(evex: width) {
+    expand avx_require_state(evex);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
@@ -37,7 +39,8 @@ template avx_vnni_word<Op: binop>() {
     finish fallthrough;
 }
 
-template avx_vnni_bytes_unsigned_signed<Op: binop>() {
+template avx_vnni_bytes_unsigned_signed<Op: binop>(evex: width) {
+    expand avx_require_state(evex);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
@@ -83,6 +86,7 @@ template avx_vnni_bytes_unsigned_signed<Op: binop>() {
 }
 
 template avx_vnni_bytes_signed_signed<Op: binop>() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -123,6 +127,7 @@ template avx_vnni_bytes_signed_signed<Op: binop>() {
 }
 
 template avx_vnni_bytes_signed_unsigned<Op: binop>() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -168,7 +173,8 @@ template avx_vnni_bytes_signed_unsigned<Op: binop>() {
 // back into range by a later product must still produce that in-range result.
 // A 64-bit accumulator holds every intermediate exactly: the widened dest is at
 // most 2^31 and each word product at most 2^30 (each byte product at most 2^15).
-template avx_vnni_word_sat() {
+template avx_vnni_word_sat(evex: width) {
+    expand avx_require_state(evex);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
@@ -211,7 +217,8 @@ template avx_vnni_word_sat() {
     finish fallthrough;
 }
 
-template avx_vnni_bytes_unsigned_signed_sat() {
+template avx_vnni_bytes_unsigned_signed_sat(evex: width) {
+    expand avx_require_state(evex);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
@@ -270,10 +277,14 @@ template avx_vnni_bytes_unsigned_signed_sat() {
     finish fallthrough;
 }
 
-program VPDPWSSD route "VPDPWSSD"  = avx_vnni_word<add>();
-program VPDPWSSDS route "VPDPWSSDS" = avx_vnni_word_sat();
-program VPDPBUSD route "VPDPBUSD"  = avx_vnni_bytes_unsigned_signed<add>();
-program VPDPBUSDS route "VPDPBUSDS" = avx_vnni_bytes_unsigned_signed_sat();
+program VPDPWSSD route "VPDPWSSD"  = avx_vnni_word<add>(0);
+program VPDPWSSD_EVEX route "VPDPWSSD.evex" = avx_vnni_word<add>(1);
+program VPDPWSSDS route "VPDPWSSDS" = avx_vnni_word_sat(0);
+program VPDPWSSDS_EVEX route "VPDPWSSDS.evex" = avx_vnni_word_sat(1);
+program VPDPBUSD route "VPDPBUSD"  = avx_vnni_bytes_unsigned_signed<add>(0);
+program VPDPBUSD_EVEX route "VPDPBUSD.evex" = avx_vnni_bytes_unsigned_signed<add>(1);
+program VPDPBUSDS route "VPDPBUSDS" = avx_vnni_bytes_unsigned_signed_sat(0);
+program VPDPBUSDS_EVEX route "VPDPBUSDS.evex" = avx_vnni_bytes_unsigned_signed_sat(1);
 program VPDPBSSD route "VPDPBSSD"  = avx_vnni_bytes_signed_signed<add>();
 program VPDPBSUD route "VPDPBSUD"  = avx_vnni_bytes_signed_unsigned<add>();
 
@@ -282,6 +293,10 @@ form VPDPBUSD_XMM_XMM_XMMM128 for VPDPBUSD {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -292,6 +307,10 @@ form VPDPBUSD_YMM_YMM_YMMM256 for VPDPBUSD {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -302,6 +321,10 @@ form VPDPBUSDS_XMM_XMM_XMMM128 for VPDPBUSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -312,6 +335,10 @@ form VPDPBUSDS_YMM_YMM_YMMM256 for VPDPBUSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -322,6 +349,10 @@ form VPDPWSSD_XMM_XMM_XMMM128 for VPDPWSSD {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -332,6 +363,10 @@ form VPDPWSSD_YMM_YMM_YMMM256 for VPDPWSSD {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -342,6 +377,10 @@ form VPDPWSSDS_XMM_XMM_XMMM128 for VPDPWSSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -352,6 +391,10 @@ form VPDPWSSDS_YMM_YMM_YMMM256 for VPDPWSSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -362,6 +405,10 @@ form VPDPBSSD_XMM_XMM_XMMM128 for VPDPBSSD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -372,6 +419,10 @@ form VPDPBSSD_YMM_YMM_YMMM256 for VPDPBSSD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -382,6 +433,10 @@ form VPDPBSUD_XMM_XMM_XMMM128 for VPDPBSUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -392,6 +447,10 @@ form VPDPBSUD_YMM_YMM_YMMM256 for VPDPBSUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -399,6 +458,7 @@ form VPDPBSUD_YMM_YMM_YMMM256 for VPDPBSUD {
 }
 
 template avx_vnni_bytes_unsigned_unsigned() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -436,6 +496,7 @@ template avx_vnni_bytes_unsigned_unsigned() {
 }
 
 template avx_vnni_bytes_unsigned_unsigned_sat() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -482,6 +543,7 @@ template avx_vnni_bytes_unsigned_unsigned_sat() {
 }
 
 template avx_vnni_bytes_signed_signed_sat() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -531,6 +593,7 @@ template avx_vnni_bytes_signed_signed_sat() {
 }
 
 template avx_vnni_bytes_signed_unsigned_sat() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -580,6 +643,7 @@ template avx_vnni_bytes_signed_unsigned_sat() {
 }
 
 template avx_vnni_word_unsigned_unsigned() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -605,6 +669,7 @@ template avx_vnni_word_unsigned_unsigned() {
 }
 
 template avx_vnni_word_unsigned_signed() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -630,6 +695,7 @@ template avx_vnni_word_unsigned_signed() {
 }
 
 template avx_vnni_word_signed_unsigned() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -655,6 +721,7 @@ template avx_vnni_word_signed_unsigned() {
 }
 
 template avx_vnni_word_unsigned_unsigned_sat() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -687,6 +754,7 @@ template avx_vnni_word_unsigned_unsigned_sat() {
 }
 
 template avx_vnni_word_unsigned_signed_sat() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -722,6 +790,7 @@ template avx_vnni_word_unsigned_signed_sat() {
 }
 
 template avx_vnni_word_signed_unsigned_sat() {
+    expand avx_require_state(0);
     let destination = read operand 0 : bits<operand_width(0)>;
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
@@ -772,6 +841,10 @@ form VPDPBUUD_XMM_XMM_XMMM128 for VPDPBUUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -782,6 +855,10 @@ form VPDPBUUD_YMM_YMM_YMMM256 for VPDPBUUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -792,6 +869,10 @@ form VPDPBUUDS_XMM_XMM_XMMM128 for VPDPBUUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -802,6 +883,10 @@ form VPDPBUUDS_YMM_YMM_YMMM256 for VPDPBUUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -812,6 +897,10 @@ form VPDPBSSDS_XMM_XMM_XMMM128 for VPDPBSSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -822,6 +911,10 @@ form VPDPBSSDS_YMM_YMM_YMMM256 for VPDPBSSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -832,6 +925,10 @@ form VPDPBSUDS_XMM_XMM_XMMM128 for VPDPBSUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -842,6 +939,10 @@ form VPDPBSUDS_YMM_YMM_YMMM256 for VPDPBSUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int8);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -852,6 +953,10 @@ form VPDPWUUD_XMM_XMM_XMMM128 for VPDPWUUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -862,6 +967,10 @@ form VPDPWUUD_YMM_YMM_YMMM256 for VPDPWUUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -872,6 +981,10 @@ form VPDPWUSD_XMM_XMM_XMMM128 for VPDPWUSD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -882,6 +995,10 @@ form VPDPWUSD_YMM_YMM_YMMM256 for VPDPWUSD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -892,6 +1009,10 @@ form VPDPWSUD_XMM_XMM_XMMM128 for VPDPWSUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -902,6 +1023,10 @@ form VPDPWSUD_YMM_YMM_YMMM256 for VPDPWSUD {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -912,6 +1037,10 @@ form VPDPWUUDS_XMM_XMM_XMMM128 for VPDPWUUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -922,6 +1051,10 @@ form VPDPWUUDS_YMM_YMM_YMMM256 for VPDPWUUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -932,6 +1065,10 @@ form VPDPWUSDS_XMM_XMM_XMMM128 for VPDPWUSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -942,6 +1079,10 @@ form VPDPWUSDS_YMM_YMM_YMMM256 for VPDPWUSDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -952,6 +1093,10 @@ form VPDPWSUDS_XMM_XMM_XMMM128 for VPDPWSUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -962,16 +1107,24 @@ form VPDPWSUDS_YMM_YMM_YMMM256 for VPDPWSUDS {
     family vex;
     modes(32, 64);
     features(avx_vnni_int16);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
 }
-form EVEX_VPDPBUSD_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSD {
+form EVEX_VPDPBUSD_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSD_EVEX {
     decoder "EVEX_Vpdpbusd_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -982,11 +1135,15 @@ form EVEX_VPDPBUSD_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPBUSD_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSD {
+form EVEX_VPDPBUSD_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSD_EVEX {
     decoder "EVEX_Vpdpbusd_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -997,11 +1154,15 @@ form EVEX_VPDPBUSD_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPBUSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSD {
+form EVEX_VPDPBUSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSD_EVEX {
     decoder "EVEX_Vpdpbusd_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
     features(avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1012,11 +1173,15 @@ form EVEX_VPDPBUSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPBUSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSDS {
+form EVEX_VPDPBUSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSDS_EVEX {
     decoder "EVEX_Vpdpbusds_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1027,11 +1192,15 @@ form EVEX_VPDPBUSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPBUSDS {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPBUSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSDS {
+form EVEX_VPDPBUSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSDS_EVEX {
     decoder "EVEX_Vpdpbusds_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1042,11 +1211,15 @@ form EVEX_VPDPBUSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPBUSDS {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPBUSDS_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSDS {
+form EVEX_VPDPBUSDS_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSDS_EVEX {
     decoder "EVEX_Vpdpbusds_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
     features(avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1057,11 +1230,15 @@ form EVEX_VPDPBUSDS_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPBUSDS {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPWSSD_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSD {
+form EVEX_VPDPWSSD_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSD_EVEX {
     decoder "EVEX_Vpdpwssd_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1072,11 +1249,15 @@ form EVEX_VPDPWSSD_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPWSSD_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSD {
+form EVEX_VPDPWSSD_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSD_EVEX {
     decoder "EVEX_Vpdpwssd_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1087,11 +1268,15 @@ form EVEX_VPDPWSSD_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPWSSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPWSSD {
+form EVEX_VPDPWSSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPWSSD_EVEX {
     decoder "EVEX_Vpdpwssd_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
     features(avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1102,11 +1287,15 @@ form EVEX_VPDPWSSD_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPWSSD {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPWSSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSDS {
+form EVEX_VPDPWSSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSDS_EVEX {
     decoder "EVEX_Vpdpwssds_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1117,11 +1306,15 @@ form EVEX_VPDPWSSDS_XMM_K1Z_XMM_XMMM128B32 for VPDPWSSDS {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPWSSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSDS {
+form EVEX_VPDPWSSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSDS_EVEX {
     decoder "EVEX_Vpdpwssds_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1132,11 +1325,15 @@ form EVEX_VPDPWSSDS_YMM_K1Z_YMM_YMMM256B32 for VPDPWSSDS {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPDPWSSDS_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPWSSDS {
+form EVEX_VPDPWSSDS_ZMM_K1Z_ZMM_ZMMM512B32 for VPDPWSSDS_EVEX {
     decoder "EVEX_Vpdpwssds_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
     features(avx512_vnni);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering dot_product;
     operand 0 read_write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;

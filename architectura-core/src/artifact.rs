@@ -21,7 +21,7 @@ use std::fmt;
 pub const ARCHSEM_ARTIFACT_SCHEMA: &str = "archsem.semantic-artifact";
 
 /// The schema version understood by this build.
-pub const ARCHSEM_ARTIFACT_VERSION: SchemaVersion = SchemaVersion { major: 1, minor: 0 };
+pub const ARCHSEM_ARTIFACT_VERSION: SchemaVersion = SchemaVersion { major: 1, minor: 1 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SchemaVersion {

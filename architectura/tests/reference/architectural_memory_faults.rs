@@ -404,6 +404,18 @@ fn gather_third_lane_fault_keeps_two_completed_lane_checkpoints() {
     let index = x86_vec(2);
     let mask_parent = RegisterDesc::new(mask.id, 512);
     let mut inner = ConcreteEnvironment::new();
+    for (cid, value) in [
+        (x86_regmap::CR_BASE, 0),
+        (x86_regmap::CR_BASE + 4, 1 << 18),
+        (x86_regmap::XCR0, 7),
+    ] {
+        inner
+            .set_register(
+                x86_regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     inner
         .set_register(base_register, BitVector::from_u64(0x6000, 64).unwrap())
         .unwrap();

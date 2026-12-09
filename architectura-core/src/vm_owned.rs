@@ -766,6 +766,8 @@ pub enum OwnedMicroOp {
         w: OwnedImmExpr,
         event: AtomicEventSpec,
         failure_ordering: CompareExchangeFailureOrderingSource,
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        writeback_on_failure: bool,
     },
     Fence {
         request: FenceSpec,
@@ -1428,6 +1430,7 @@ impl OwnedMicroOp {
                 w,
                 event,
                 failure_ordering,
+                writeback_on_failure,
             } => MicroOpRef::AtomicCmpxchg {
                 old,
                 ok,
@@ -1437,6 +1440,7 @@ impl OwnedMicroOp {
                 w: w.project(arena),
                 event,
                 failure_ordering,
+                writeback_on_failure,
             },
             OwnedMicroOp::Fence { request } => MicroOpRef::Fence { request },
             OwnedMicroOp::ClearReservation { reservation } => {

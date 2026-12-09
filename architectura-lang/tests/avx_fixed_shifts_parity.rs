@@ -7,6 +7,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -254,11 +256,11 @@ fn byte_expected(op: BinOp) -> String {
 
 #[test]
 fn generated_module_is_reproducible() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_fixed_shifts.asem"))
-            .unwrap();
-    let generated = architectura_lang::compile_to_rust("avx_fixed_shifts.asem", &source).unwrap();
+    let path = repo_root().join("architectura/semantics/x86/avx_fixed_shifts.asem");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let name = "avx_fixed_shifts.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader).unwrap();
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -267,11 +269,9 @@ fn generated_module_is_reproducible() {
 
 #[test]
 fn all_routes_preserve_the_handwritten_streams() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_fixed_shifts.asem"))
-            .unwrap();
-    let unit = architectura_lang::compile("avx_fixed_shifts.asem", &source).unwrap();
+    let path = repo_root().join("architectura/semantics/x86/avx_fixed_shifts.asem");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let unit = common::compile_with_avx_enabled(&path, &source);
     for (route, expected) in [
         ("VPSLLW", fixed_expected(BinOp::Shl, 16, 4, 8)),
         ("VPSLLD", fixed_expected(BinOp::Shl, 32, 5, 8)),
@@ -284,6 +284,16 @@ fn all_routes_preserve_the_handwritten_streams() {
         ("VPSRAQ", fixed_expected(BinOp::AShr, 64, 6, 15)),
         ("VPSLLDQ", byte_expected(BinOp::Shl)),
         ("VPSRLDQ", byte_expected(BinOp::LShr)),
+        ("VPSLLW.evex", fixed_expected(BinOp::Shl, 16, 4, 8)),
+        ("VPSLLD.evex", fixed_expected(BinOp::Shl, 32, 5, 8)),
+        ("VPSLLQ.evex", fixed_expected(BinOp::Shl, 64, 6, 8)),
+        ("VPSRLW.evex", fixed_expected(BinOp::LShr, 16, 4, 8)),
+        ("VPSRLD.evex", fixed_expected(BinOp::LShr, 32, 5, 8)),
+        ("VPSRLQ.evex", fixed_expected(BinOp::LShr, 64, 6, 8)),
+        ("VPSRAW.evex", fixed_expected(BinOp::AShr, 16, 4, 15)),
+        ("VPSRAD.evex", fixed_expected(BinOp::AShr, 32, 5, 15)),
+        ("VPSLLDQ.evex", byte_expected(BinOp::Shl)),
+        ("VPSRLDQ.evex", byte_expected(BinOp::LShr)),
     ] {
         let program = unit.programs.iter().find(|p| p.route == route).unwrap();
         assert_eq!(
@@ -292,5 +302,5 @@ fn all_routes_preserve_the_handwritten_streams() {
             "{route}"
         );
     }
-    assert_eq!(unit.programs.len(), 11);
+    assert_eq!(unit.programs.len(), 21);
 }

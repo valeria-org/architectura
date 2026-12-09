@@ -1788,6 +1788,20 @@ fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, St
     }
 
     let mut environment = HostFpEnv::new();
+    // Linux user-mode execution enables SSE. Rust's AVX feature probes also
+    // require the corresponding OS-managed XCR0 state.
+    let avx = u64::from(std::is_x86_feature_detected!("avx"));
+    let avx512 = u64::from(std::is_x86_feature_detected!("avx512f"));
+    for (cid, value) in [
+        (regmap::CR_BASE, 0x8005_0033),
+        (regmap::CR_BASE + 4, 0x600 | (avx << 18)),
+        (regmap::XCR0, 3 | (avx << 2) | (avx512 * 0xe0)),
+    ] {
+        environment.set_register(
+            regmap::system(cid, 64),
+            BitVector::from_u64(value, 64).unwrap(),
+        );
+    }
     for cid in 0..16u32 {
         if cid == regmap::RSP && start.gpr[regmap::RSP as usize] == 0 {
             continue;

@@ -1,21 +1,27 @@
 language asem 1.0;
 module x86.xop;
+import "avx_activation.asem";
 import "mxcsr.asem";
 
 // AMD XOP (eXtended OPerations) vector instructions and the AMD VEX
 // VPERMIL2PS/VPERMIL2PD two-source permutes, authored from AMD64 APM Volume 4
 // (26568) and the original XOP specification (43479, "128-Bit and 256-Bit XOP
-// and FMA4 Instructions"). XOP.W only swaps which encoding field supplies a
-// source; iced already resolves that swap, so every program below reads the
-// architectural operand order (dest, src1, src2[, src3/selector][, imm]) and one
-// program serves both W forms. Every XOP destination write zero-extends into the
-// full YMM register (decode.rs selects `ZeroUpper` for the XOP encoding).
+// and FMA4 Instructions"). On forms that support both W values, W swaps
+// which encoding field supplies a source. The decoder resolves the swap, so
+// one program serves both W forms and reads operands in architectural order.
+// Every XOP destination write zero-extends into the full YMM register
+// (decode.rs selects `ZeroUpper` for the XOP encoding).
+//
+// AMD 43479 requires AVX OS state for these vector instructions, including
+// the VEX-encoded VPERMIL2PS/PD. Check it before any operand access. The
+// decoder handles XOP feature admission and each form's reserved bits.
 //
 // The TBM scalar XOP forms live in `tbm.asem`; LWP is outside this unit.
 
 // VPCMOV: dest = (src1 & selector) | (src2 & ~selector), bitwise over the whole
 // 128- or 256-bit vector (XOP.L selects the width).
 template xop_cmov() {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     let selector = read operand 3 : bits<operand_width(0)>;
@@ -32,6 +38,7 @@ template xop_cmov() {
 // inverted byte, 100 00h, 101 FFh, 110 sign fill, 111 inverted sign fill.
 // Bit 5 inverts whatever bits [7:6] produce, which is exactly that table.
 template xop_pperm() {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
     let selector = read operand 3 : bits<128>;
@@ -79,6 +86,7 @@ template xop_pperm() {
 // VPCOM{B,W,D,Q,UB,UW,UD,UQ}: imm8[2:0] selects LT, LE, GT, GE, EQ, NEQ, FALSE,
 // TRUE (imm8[7:3] ignored); each lane becomes all ones or all zeros.
 template xop_compare(elem_bits: width, lanes: width, is_signed: width) {
+    expand avx_require_state(0);
     let lhs = read operand 1 : bits<128>;
     let rhs = read operand 2 : bits<128>;
     static if operand_imm_bit(3, 2) {
@@ -135,6 +143,7 @@ template xop_compare(elem_bits: width, lanes: width, is_signed: width) {
 // is the sum of `group` adjacent sign- (or zero-) extended source elements.
 // The sum is formed at the output width, which always holds it exactly.
 template xop_horizontal_add(in_bits: width, out_bits: width, group: width, out_lanes: width, is_signed: width) {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
     static for lane in 0 .. out_lanes {
@@ -159,6 +168,7 @@ template xop_horizontal_add(in_bits: width, out_bits: width, group: width, out_l
 // VPHSUB{BW,WD,DQ}: each output lane is the even source element minus the odd
 // one, both sign-extended to the output width.
 template xop_horizontal_sub(in_bits: width, out_bits: width, out_lanes: width) {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
     static for lane in 0 .. out_lanes {
@@ -178,6 +188,7 @@ template xop_horizontal_sub(in_bits: width, out_bits: width, out_lanes: width) {
 // element width (it cannot overflow there); the saturating forms clamp it to
 // the signed element range, the others keep the low element bits.
 template xop_macs_same(elem_bits: width, lanes: width, saturate: width) {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
     let src3 = read operand 3 : bits<128>;
@@ -209,6 +220,7 @@ template xop_macs_same(elem_bits: width, lanes: width, saturate: width) {
 // the doubled width and is added to the same-width src3 lane, wrapping or
 // saturating to the signed output range.
 template xop_macs_widen(in_bits: width, out_bits: width, lanes: width, first: width, saturate: width) {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
     let src3 = read operand 3 : bits<128>;
@@ -233,6 +245,7 @@ template xop_macs_widen(in_bits: width, out_bits: width, lanes: width, first: wi
 // accumulator. Two products of -32768 * -32768 already exceed the signed dword
 // range, so the exact sum is formed at 64 bits before wrapping or saturating.
 template xop_madcs(saturate: width) {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
     let src3 = read operand 3 : bits<128>;
@@ -271,6 +284,7 @@ template xop_madcs(saturate: width) {
 // divide 256, so a right rotation by n is the left rotation by the count's low
 // log2(width) bits, and those bits lie in the count's low byte for every width.
 template xop_rotate_any(elem_bits: width, lanes: width) {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<128>;
     let amount_mask = const sub(elem_bits, 1) : bits<elem_bits>;
     let result = const 0 : bits<128>;
@@ -303,6 +317,7 @@ template xop_rotate_any(elem_bits: width, lanes: width) {
 // leaves no source bit: zero, or the replicated sign for an arithmetic right
 // shift.
 template xop_shift(elem_bits: width, lanes: width, is_arith: width, is_byte: width) {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<128>;
     let counts = read operand 2 : bits<128>;
     let zero8 = const 0 : bits<8>;
@@ -340,39 +355,84 @@ template xop_shift(elem_bits: width, lanes: width, is_arith: width, is_byte: wid
     finish fallthrough;
 }
 
-// VFRCZPS/PD: fraction = src - trunc(src), per lane. The truncation is an
-// internal step (its inexactness is not reported); the subtraction is the
-// architectural operation, rounded per MXCSR.RC. It is exact for every finite
-// input, so RC matters only for a zero result (integers, zeros, DAZ-coerced
-// denormals: -0 under round-down, +0 otherwise, as APM Vol. 4 VFRCZ* states);
-// infinity yields inf - inf = the default NaN with IE, a QNaN propagates
-// silently, an SNaN raises IE and is quieted, a denormal operand raises DE, and
-// a denormal result flushed by MXCSR.FZ raises UE/PE. Every status is folded
-// into MXCSR's sticky flags as the other SSE/AVX programs do.
-template xop_frcz_packed(elem_bits: width, log2_elem: width) {
+fragment xop_frcz_control() -> (daz, round_down, underflow_masked, flush_subnormals) {
+    let control = read reg MXCSR : bits<32>;
+    let daz = snapshot(control[MXCSR.DAZ]) : bits<1>;
+    let round_down = cmp eq(control[MXCSR.RC], (const 1 : bits<2>));
+    let underflow_masked = snapshot(control[MXCSR.UM]) : bits<1>;
+    let flush_subnormals = binop and(control[MXCSR.FTZ], underflow_masked) : bits<1>;
+}
+
+// AMD XOP specification 43479, VFRCZ*. The finite fraction is exact; only a
+// zero fraction uses MXCSR.RC. Classify the original bits before doing any
+// arithmetic so the internal truncation cannot contribute an exception.
+fragment xop_frcz_lane(source: value, elem_bits: const, mant_bits: const, daz: value,
+                       round_down: value, underflow_masked: value, flush_subnormals: value) -> (result, raised) {
+    let zero = const 0 : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+    let infinity = const sub(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let quiet_bit = const shl(1, sub(mant_bits, 1)) : bits<elem_bits>;
+    let indefinite = const sub(mask(elem_bits), mask(sub(mant_bits, 1))) : bits<elem_bits>;
+    let magnitude = binop and(source, magnitude_mask) : bits<elem_bits>;
+    let tiny = cmp ult(magnitude, min_normal);
+    let nonzero = cmp ne(magnitude, zero);
+    let subnormal = binop and(tiny, nonzero) : bits<1>;
+    let denormal_operand = binop andnot(subnormal, daz) : bits<1>;
+    let infinite = cmp eq(magnitude, infinity);
+    let nan = cmp ugt(magnitude, infinity);
+    let quiet = binop and(source, quiet_bit) : bits<elem_bits>;
+    let has_quiet_bit = cmp ne(quiet, zero);
+    let signaling = binop andnot(nan, has_quiet_bit) : bits<1>;
+    let invalid = binop or(infinite, signaling) : bits<1>;
+
+    let finite = cmp ult(magnitude, infinity);
+    let normal = binop andnot(finite, tiny) : bits<1>;
+    let numeric = select(normal, source, zero);
+    let integer = fp_unop_ex round(numeric) : bits<elem_bits> round(static zero);
+    let difference = fp_binop_ex sub(numeric, integer) : bits<elem_bits> round(static nearest);
+    let fraction_magnitude = binop and(difference, magnitude_mask) : bits<elem_bits>;
+    let zero_fraction = cmp eq(fraction_magnitude, zero);
+    let rounded_zero = select(round_down, sign_bit, zero);
+    let fraction = select(zero_fraction, rounded_zero, difference);
+    let finite_result = select(denormal_operand, source, fraction);
+    let quiet_nan = binop or(source, quiet_bit) : bits<elem_bits>;
+    let result_or_nan = select(nan, quiet_nan, finite_result);
+    let value = select(infinite, indefinite, result_or_nan);
+    let invalid_status = zext(invalid) : bits<32>;
+    let denormal_flag = const 32 : bits<32>;
+    let no_flags = const 0 : bits<32>;
+    let denormal_status = select(denormal_operand, denormal_flag, no_flags);
+    let status = binop or(invalid_status, denormal_status) : bits<32>;
+    expand simd_arithmetic_underflow(value, status, elem_bits, mant_bits, underflow_masked, flush_subnormals) -> (result, raised);
+}
+
+template xop_frcz_packed(elem_bits: width, log2_elem: width, mant_bits: width) {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<operand_width(0)>;
-    let truncated = vec_fp_unop_ex round(source) lanes(elem_bits, shr(operand_width(0), log2_elem)) round(static zero) status(trunc_status);
-    let internal_inexact = const 16 : bits<32>;
-    let trunc_keep = unop not(internal_inexact) : bits<32>;
-    let trunc_status = binop and(trunc_status, trunc_keep) : bits<32>;
-    let result = vec_fp_binop_ex sub(source, truncated) lanes(elem_bits, shr(operand_width(0), log2_elem)) round(control_reg MXCSR) status(sub_status);
-    let raised = binop or(trunc_status, sub_status) : bits<32>;
-    expand accumulate_mxcsr_status(raised);
+    expand xop_frcz_control() -> (daz, round_down, underflow_masked, flush_subnormals);
+    let result = const 0 : bits<operand_width(0)>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. shr(operand_width(0), log2_elem) {
+        let element = vec_extract(source, lane) : bits<elem_bits>;
+        let (fraction, step) = xop_frcz_lane(element, elem_bits, mant_bits, daz, round_down, underflow_masked, flush_subnormals);
+        let raised = binop or(raised, step) : bits<32>;
+        let result = vec_insert(result, fraction, lane);
+    }
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
     finish fallthrough;
 }
 
 // VFRCZSS/SD: the scalar fraction as above; bits [127:elem] of the destination
 // are cleared (not merged), and the YMM upper half with them.
-template xop_frcz_scalar(elem_bits: width) {
+template xop_frcz_scalar(elem_bits: width, mant_bits: width) {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<elem_bits>;
-    let truncated = fp_unop_ex round(source) : bits<elem_bits> round(static zero) status(trunc_status);
-    let internal_inexact = const 16 : bits<32>;
-    let trunc_keep = unop not(internal_inexact) : bits<32>;
-    let trunc_status = binop and(trunc_status, trunc_keep) : bits<32>;
-    let fraction = fp_binop_ex sub(source, truncated) : bits<elem_bits> round(control_reg MXCSR) status(sub_status);
-    let raised = binop or(trunc_status, sub_status) : bits<32>;
-    expand accumulate_mxcsr_status(raised);
+    expand xop_frcz_control() -> (daz, round_down, underflow_masked, flush_subnormals);
+    let (fraction, raised) = xop_frcz_lane(source, elem_bits, mant_bits, daz, round_down, underflow_masked, flush_subnormals);
+    expand complete_mxcsr_status(raised);
     let result = zext(fraction) : bits<128>;
     write operand 0 <- result;
     finish fallthrough;
@@ -384,6 +444,7 @@ template xop_frcz_scalar(elem_bits: width) {
 // selector's match bit 3: M2Z = 0x -> never zero; 10 -> zero when match = 1;
 // 11 -> zero when match = 0.
 template xop_permil2(elem_bits: width, log2_elem: width, log2_per_lane: width, index_shift: width, index_mask: width) {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     let selector = read operand 3 : bits<operand_width(0)>;
@@ -482,10 +543,10 @@ program VPSHAW route "VPSHAW" = xop_shift(16, 8, 1, 0);
 program VPSHAD route "VPSHAD" = xop_shift(32, 4, 1, 0);
 program VPSHAQ route "VPSHAQ" = xop_shift(64, 2, 1, 0);
 
-program VFRCZPS route "VFRCZPS" = xop_frcz_packed(32, 5);
-program VFRCZPD route "VFRCZPD" = xop_frcz_packed(64, 6);
-program VFRCZSS route "VFRCZSS" = xop_frcz_scalar(32);
-program VFRCZSD route "VFRCZSD" = xop_frcz_scalar(64);
+program VFRCZPS route "VFRCZPS" = xop_frcz_packed(32, 5, 23);
+program VFRCZPD route "VFRCZPD" = xop_frcz_packed(64, 6, 52);
+program VFRCZSS route "VFRCZSS" = xop_frcz_scalar(32, 23);
+program VFRCZSD route "VFRCZSD" = xop_frcz_scalar(64, 52);
 
 program VPERMIL2PS route "VPERMIL2PS" = xop_permil2(32, 5, 2, 0, 7);
 program VPERMIL2PD route "VPERMIL2PD" = xop_permil2(64, 6, 1, 1, 3);
@@ -502,6 +563,10 @@ form VPERMIL2PS_XMM_XMM_XMMM128_XMM_IMM4 for VPERMIL2PS {
     operand 3 read reg vector : bits<128>;
     operand 4 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPERMIL2PS_YMM_YMM_YMMM256_YMM_IMM4 for VPERMIL2PS {
@@ -516,6 +581,10 @@ form VPERMIL2PS_YMM_YMM_YMMM256_YMM_IMM4 for VPERMIL2PS {
     operand 3 read reg vector : bits<256>;
     operand 4 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPERMIL2PS_XMM_XMM_XMM_XMMM128_IMM4 for VPERMIL2PS {
@@ -530,6 +599,10 @@ form VPERMIL2PS_XMM_XMM_XMM_XMMM128_IMM4 for VPERMIL2PS {
     operand 3 read rm vector : bits<128>;
     operand 4 read imm any : bits<8>;
     memory operand 3 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPERMIL2PS_YMM_YMM_YMM_YMMM256_IMM4 for VPERMIL2PS {
@@ -544,6 +617,10 @@ form VPERMIL2PS_YMM_YMM_YMM_YMMM256_IMM4 for VPERMIL2PS {
     operand 3 read rm vector : bits<256>;
     operand 4 read imm any : bits<8>;
     memory operand 3 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPERMIL2PD_XMM_XMM_XMMM128_XMM_IMM4 for VPERMIL2PD {
@@ -558,6 +635,10 @@ form VPERMIL2PD_XMM_XMM_XMMM128_XMM_IMM4 for VPERMIL2PD {
     operand 3 read reg vector : bits<128>;
     operand 4 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPERMIL2PD_YMM_YMM_YMMM256_YMM_IMM4 for VPERMIL2PD {
@@ -572,6 +653,10 @@ form VPERMIL2PD_YMM_YMM_YMMM256_YMM_IMM4 for VPERMIL2PD {
     operand 3 read reg vector : bits<256>;
     operand 4 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPERMIL2PD_XMM_XMM_XMM_XMMM128_IMM4 for VPERMIL2PD {
@@ -586,6 +671,10 @@ form VPERMIL2PD_XMM_XMM_XMM_XMMM128_IMM4 for VPERMIL2PD {
     operand 3 read rm vector : bits<128>;
     operand 4 read imm any : bits<8>;
     memory operand 3 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPERMIL2PD_YMM_YMM_YMM_YMMM256_IMM4 for VPERMIL2PD {
@@ -600,6 +689,10 @@ form VPERMIL2PD_YMM_YMM_YMM_YMMM256_IMM4 for VPERMIL2PD {
     operand 3 read rm vector : bits<256>;
     operand 4 read imm any : bits<8>;
     memory operand 3 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSSWW_XMM_XMM_XMMM128_XMM for VPMACSSWW {
@@ -613,6 +706,10 @@ form VPMACSSWW_XMM_XMM_XMMM128_XMM for VPMACSSWW {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSSWD_XMM_XMM_XMMM128_XMM for VPMACSSWD {
@@ -626,6 +723,10 @@ form VPMACSSWD_XMM_XMM_XMMM128_XMM for VPMACSSWD {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSSDQL_XMM_XMM_XMMM128_XMM for VPMACSSDQL {
@@ -639,6 +740,10 @@ form VPMACSSDQL_XMM_XMM_XMMM128_XMM for VPMACSSDQL {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSSDD_XMM_XMM_XMMM128_XMM for VPMACSSDD {
@@ -652,6 +757,10 @@ form VPMACSSDD_XMM_XMM_XMMM128_XMM for VPMACSSDD {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSSDQH_XMM_XMM_XMMM128_XMM for VPMACSSDQH {
@@ -665,6 +774,10 @@ form VPMACSSDQH_XMM_XMM_XMMM128_XMM for VPMACSSDQH {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSWW_XMM_XMM_XMMM128_XMM for VPMACSWW {
@@ -678,6 +791,10 @@ form VPMACSWW_XMM_XMM_XMMM128_XMM for VPMACSWW {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSWD_XMM_XMM_XMMM128_XMM for VPMACSWD {
@@ -691,6 +808,10 @@ form VPMACSWD_XMM_XMM_XMMM128_XMM for VPMACSWD {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSDQL_XMM_XMM_XMMM128_XMM for VPMACSDQL {
@@ -704,6 +825,10 @@ form VPMACSDQL_XMM_XMM_XMMM128_XMM for VPMACSDQL {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSDD_XMM_XMM_XMMM128_XMM for VPMACSDD {
@@ -717,6 +842,10 @@ form VPMACSDD_XMM_XMM_XMMM128_XMM for VPMACSDD {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMACSDQH_XMM_XMM_XMMM128_XMM for VPMACSDQH {
@@ -730,6 +859,10 @@ form VPMACSDQH_XMM_XMM_XMMM128_XMM for VPMACSDQH {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCMOV_XMM_XMM_XMMM128_XMM for VPCMOV {
@@ -743,6 +876,10 @@ form VPCMOV_XMM_XMM_XMMM128_XMM for VPCMOV {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCMOV_YMM_YMM_YMMM256_YMM for VPCMOV {
@@ -756,6 +893,10 @@ form VPCMOV_YMM_YMM_YMMM256_YMM for VPCMOV {
     operand 2 read rm vector : bits<256>;
     operand 3 read reg vector : bits<256>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCMOV_XMM_XMM_XMM_XMMM128 for VPCMOV {
@@ -769,6 +910,10 @@ form VPCMOV_XMM_XMM_XMM_XMMM128 for VPCMOV {
     operand 2 read reg vector : bits<128>;
     operand 3 read rm vector : bits<128>;
     memory operand 3 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCMOV_YMM_YMM_YMM_YMMM256 for VPCMOV {
@@ -782,6 +927,10 @@ form VPCMOV_YMM_YMM_YMM_YMMM256 for VPCMOV {
     operand 2 read reg vector : bits<256>;
     operand 3 read rm vector : bits<256>;
     memory operand 3 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPPERM_XMM_XMM_XMMM128_XMM for VPPERM {
@@ -795,6 +944,10 @@ form VPPERM_XMM_XMM_XMMM128_XMM for VPPERM {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPPERM_XMM_XMM_XMM_XMMM128 for VPPERM {
@@ -808,6 +961,10 @@ form VPPERM_XMM_XMM_XMM_XMMM128 for VPPERM {
     operand 2 read reg vector : bits<128>;
     operand 3 read rm vector : bits<128>;
     memory operand 3 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMADCSSWD_XMM_XMM_XMMM128_XMM for VPMADCSSWD {
@@ -821,6 +978,10 @@ form VPMADCSSWD_XMM_XMM_XMMM128_XMM for VPMADCSSWD {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPMADCSWD_XMM_XMM_XMMM128_XMM for VPMADCSWD {
@@ -834,6 +995,10 @@ form VPMADCSWD_XMM_XMM_XMMM128_XMM for VPMADCSWD {
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTB_XMM_XMMM128_IMM8 for VPROTB {
@@ -846,6 +1011,10 @@ form VPROTB_XMM_XMMM128_IMM8 for VPROTB {
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTW_XMM_XMMM128_IMM8 for VPROTW {
@@ -858,6 +1027,10 @@ form VPROTW_XMM_XMMM128_IMM8 for VPROTW {
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTD_XMM_XMMM128_IMM8 for VPROTD {
@@ -870,6 +1043,10 @@ form VPROTD_XMM_XMMM128_IMM8 for VPROTD {
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTQ_XMM_XMMM128_IMM8 for VPROTQ {
@@ -882,6 +1059,10 @@ form VPROTQ_XMM_XMMM128_IMM8 for VPROTQ {
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMB_XMM_XMM_XMMM128_IMM8 for VPCOMB {
@@ -895,6 +1076,10 @@ form VPCOMB_XMM_XMM_XMMM128_IMM8 for VPCOMB {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMW_XMM_XMM_XMMM128_IMM8 for VPCOMW {
@@ -908,6 +1093,10 @@ form VPCOMW_XMM_XMM_XMMM128_IMM8 for VPCOMW {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMD_XMM_XMM_XMMM128_IMM8 for VPCOMD {
@@ -921,6 +1110,10 @@ form VPCOMD_XMM_XMM_XMMM128_IMM8 for VPCOMD {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMQ_XMM_XMM_XMMM128_IMM8 for VPCOMQ {
@@ -934,6 +1127,10 @@ form VPCOMQ_XMM_XMM_XMMM128_IMM8 for VPCOMQ {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMUB_XMM_XMM_XMMM128_IMM8 for VPCOMUB {
@@ -947,6 +1144,10 @@ form VPCOMUB_XMM_XMM_XMMM128_IMM8 for VPCOMUB {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMUW_XMM_XMM_XMMM128_IMM8 for VPCOMUW {
@@ -960,6 +1161,10 @@ form VPCOMUW_XMM_XMM_XMMM128_IMM8 for VPCOMUW {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMUD_XMM_XMM_XMMM128_IMM8 for VPCOMUD {
@@ -973,6 +1178,10 @@ form VPCOMUD_XMM_XMM_XMMM128_IMM8 for VPCOMUD {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPCOMUQ_XMM_XMM_XMMM128_IMM8 for VPCOMUQ {
@@ -986,6 +1195,10 @@ form VPCOMUQ_XMM_XMM_XMMM128_IMM8 for VPCOMUQ {
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VFRCZPS_XMM_XMMM128 for VFRCZPS {
@@ -997,8 +1210,11 @@ form VFRCZPS_XMM_XMMM128 for VFRCZPS {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds the subtraction and its status is accumulated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VFRCZPS_YMM_YMMM256 for VFRCZPS {
@@ -1010,8 +1226,11 @@ form VFRCZPS_YMM_YMMM256 for VFRCZPS {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds the subtraction and its status is accumulated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VFRCZPD_XMM_XMMM128 for VFRCZPD {
@@ -1023,8 +1242,11 @@ form VFRCZPD_XMM_XMMM128 for VFRCZPD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds the subtraction and its status is accumulated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VFRCZPD_YMM_YMMM256 for VFRCZPD {
@@ -1036,8 +1258,11 @@ form VFRCZPD_YMM_YMMM256 for VFRCZPD {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds the subtraction and its status is accumulated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VFRCZSS_XMM_XMMM32 for VFRCZSS {
@@ -1049,8 +1274,11 @@ form VFRCZSS_XMM_XMMM32 for VFRCZSS {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds the subtraction and its status is accumulated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VFRCZSD_XMM_XMMM64 for VFRCZSD {
@@ -1062,8 +1290,11 @@ form VFRCZSD_XMM_XMMM64 for VFRCZSD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    // MXCSR.RC rounds the subtraction and its status is accumulated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTB_XMM_XMMM128_XMM for VPROTB {
@@ -1076,6 +1307,10 @@ form VPROTB_XMM_XMMM128_XMM for VPROTB {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTB_XMM_XMM_XMMM128 for VPROTB {
@@ -1088,6 +1323,10 @@ form VPROTB_XMM_XMM_XMMM128 for VPROTB {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTW_XMM_XMMM128_XMM for VPROTW {
@@ -1100,6 +1339,10 @@ form VPROTW_XMM_XMMM128_XMM for VPROTW {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTW_XMM_XMM_XMMM128 for VPROTW {
@@ -1112,6 +1355,10 @@ form VPROTW_XMM_XMM_XMMM128 for VPROTW {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTD_XMM_XMMM128_XMM for VPROTD {
@@ -1124,6 +1371,10 @@ form VPROTD_XMM_XMMM128_XMM for VPROTD {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTD_XMM_XMM_XMMM128 for VPROTD {
@@ -1136,6 +1387,10 @@ form VPROTD_XMM_XMM_XMMM128 for VPROTD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTQ_XMM_XMMM128_XMM for VPROTQ {
@@ -1148,6 +1403,10 @@ form VPROTQ_XMM_XMMM128_XMM for VPROTQ {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPROTQ_XMM_XMM_XMMM128 for VPROTQ {
@@ -1160,6 +1419,10 @@ form VPROTQ_XMM_XMM_XMMM128 for VPROTQ {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLB_XMM_XMMM128_XMM for VPSHLB {
@@ -1172,6 +1435,10 @@ form VPSHLB_XMM_XMMM128_XMM for VPSHLB {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLB_XMM_XMM_XMMM128 for VPSHLB {
@@ -1184,6 +1451,10 @@ form VPSHLB_XMM_XMM_XMMM128 for VPSHLB {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLW_XMM_XMMM128_XMM for VPSHLW {
@@ -1196,6 +1467,10 @@ form VPSHLW_XMM_XMMM128_XMM for VPSHLW {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLW_XMM_XMM_XMMM128 for VPSHLW {
@@ -1208,6 +1483,10 @@ form VPSHLW_XMM_XMM_XMMM128 for VPSHLW {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLD_XMM_XMMM128_XMM for VPSHLD {
@@ -1220,6 +1499,10 @@ form VPSHLD_XMM_XMMM128_XMM for VPSHLD {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLD_XMM_XMM_XMMM128 for VPSHLD {
@@ -1232,6 +1515,10 @@ form VPSHLD_XMM_XMM_XMMM128 for VPSHLD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLQ_XMM_XMMM128_XMM for VPSHLQ {
@@ -1244,6 +1531,10 @@ form VPSHLQ_XMM_XMMM128_XMM for VPSHLQ {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHLQ_XMM_XMM_XMMM128 for VPSHLQ {
@@ -1256,6 +1547,10 @@ form VPSHLQ_XMM_XMM_XMMM128 for VPSHLQ {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAB_XMM_XMMM128_XMM for VPSHAB {
@@ -1268,6 +1563,10 @@ form VPSHAB_XMM_XMMM128_XMM for VPSHAB {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAB_XMM_XMM_XMMM128 for VPSHAB {
@@ -1280,6 +1579,10 @@ form VPSHAB_XMM_XMM_XMMM128 for VPSHAB {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAW_XMM_XMMM128_XMM for VPSHAW {
@@ -1292,6 +1595,10 @@ form VPSHAW_XMM_XMMM128_XMM for VPSHAW {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAW_XMM_XMM_XMMM128 for VPSHAW {
@@ -1304,6 +1611,10 @@ form VPSHAW_XMM_XMM_XMMM128 for VPSHAW {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAD_XMM_XMMM128_XMM for VPSHAD {
@@ -1316,6 +1627,10 @@ form VPSHAD_XMM_XMMM128_XMM for VPSHAD {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAD_XMM_XMM_XMMM128 for VPSHAD {
@@ -1328,6 +1643,10 @@ form VPSHAD_XMM_XMM_XMMM128 for VPSHAD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAQ_XMM_XMMM128_XMM for VPSHAQ {
@@ -1340,6 +1659,10 @@ form VPSHAQ_XMM_XMMM128_XMM for VPSHAQ {
     operand 1 read rm vector : bits<128>;
     operand 2 read reg vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPSHAQ_XMM_XMM_XMMM128 for VPSHAQ {
@@ -1352,6 +1675,10 @@ form VPSHAQ_XMM_XMM_XMMM128 for VPSHAQ {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDBW_XMM_XMMM128 for VPHADDBW {
@@ -1363,6 +1690,10 @@ form VPHADDBW_XMM_XMMM128 for VPHADDBW {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDBD_XMM_XMMM128 for VPHADDBD {
@@ -1374,6 +1705,10 @@ form VPHADDBD_XMM_XMMM128 for VPHADDBD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDBQ_XMM_XMMM128 for VPHADDBQ {
@@ -1385,6 +1720,10 @@ form VPHADDBQ_XMM_XMMM128 for VPHADDBQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDWD_XMM_XMMM128 for VPHADDWD {
@@ -1396,6 +1735,10 @@ form VPHADDWD_XMM_XMMM128 for VPHADDWD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDWQ_XMM_XMMM128 for VPHADDWQ {
@@ -1407,6 +1750,10 @@ form VPHADDWQ_XMM_XMMM128 for VPHADDWQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDDQ_XMM_XMMM128 for VPHADDDQ {
@@ -1418,6 +1765,10 @@ form VPHADDDQ_XMM_XMMM128 for VPHADDDQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDUBW_XMM_XMMM128 for VPHADDUBW {
@@ -1429,6 +1780,10 @@ form VPHADDUBW_XMM_XMMM128 for VPHADDUBW {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDUBD_XMM_XMMM128 for VPHADDUBD {
@@ -1440,6 +1795,10 @@ form VPHADDUBD_XMM_XMMM128 for VPHADDUBD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDUBQ_XMM_XMMM128 for VPHADDUBQ {
@@ -1451,6 +1810,10 @@ form VPHADDUBQ_XMM_XMMM128 for VPHADDUBQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDUWD_XMM_XMMM128 for VPHADDUWD {
@@ -1462,6 +1825,10 @@ form VPHADDUWD_XMM_XMMM128 for VPHADDUWD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDUWQ_XMM_XMMM128 for VPHADDUWQ {
@@ -1473,6 +1840,10 @@ form VPHADDUWQ_XMM_XMMM128 for VPHADDUWQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHADDUDQ_XMM_XMMM128 for VPHADDUDQ {
@@ -1484,6 +1855,10 @@ form VPHADDUDQ_XMM_XMMM128 for VPHADDUDQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHSUBBW_XMM_XMMM128 for VPHSUBBW {
@@ -1495,6 +1870,10 @@ form VPHSUBBW_XMM_XMMM128 for VPHSUBBW {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHSUBWD_XMM_XMMM128 for VPHSUBWD {
@@ -1506,6 +1885,10 @@ form VPHSUBWD_XMM_XMMM128 for VPHSUBWD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VPHSUBDQ_XMM_XMMM128 for VPHSUBDQ {
@@ -1517,4 +1900,8 @@ form VPHSUBDQ_XMM_XMMM128 for VPHSUBDQ {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

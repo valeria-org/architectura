@@ -17,26 +17,29 @@
 
 use std::path::PathBuf;
 
-fn repo_root() -> PathBuf {
+fn source_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("archsem-lang is a direct workspace member")
-        .to_path_buf()
+        .expect("architectura-lang is a direct workspace member")
+        .join("architectura/semantics/x86/scalar_shifts_bitops.asem")
 }
 
 #[test]
 fn scalar_shifts_bitops_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/scalar_shifts_bitops.asem"))
-            .expect("read scalar_shifts_bitops.asem");
-    let generated = architectura_lang::compile_to_rust("scalar_shifts_bitops.asem", &source)
-        .unwrap_or_else(|diagnostics| {
-            panic!(
-                "scalar_shifts_bitops.asem must compile:\n{}",
-                diagnostics.render()
-            )
-        });
+    let path = source_path();
+    let source = std::fs::read_to_string(&path).expect("read scalar_shifts_bitops.asem");
+    let loader = architectura_lang::FileLoader::new("scalar_shifts_bitops.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "scalar_shifts_bitops.asem",
+        &source,
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| {
+        panic!(
+            "scalar_shifts_bitops.asem must compile:\n{}",
+            diagnostics.render()
+        )
+    });
 
     assert!(
         !generated.trim().is_empty(),
@@ -46,12 +49,16 @@ fn scalar_shifts_bitops_asem_reproduces_checked_in_module() {
 
 #[test]
 fn scalar_shifts_bitops_still_defines_the_expected_routes() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/scalar_shifts_bitops.asem"))
-            .expect("read scalar_shifts_bitops.asem");
-    let unit = architectura_lang::compile("scalar_shifts_bitops.asem", &source)
-        .unwrap_or_else(|diagnostics| panic!("must compile:\n{}", diagnostics.render()));
+    let path = source_path();
+    let source = std::fs::read_to_string(&path).expect("read scalar_shifts_bitops.asem");
+    let loader = architectura_lang::FileLoader::new("scalar_shifts_bitops.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "scalar_shifts_bitops.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| panic!("must compile:\n{}", diagnostics.render()));
 
     let mut routes: Vec<&str> = unit
         .programs

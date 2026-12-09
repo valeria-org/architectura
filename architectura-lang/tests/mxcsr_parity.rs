@@ -1,163 +1,191 @@
-//! Migration parity for the x86 MXCSR memory-transfer family.
-//!
-//! LDMXCSR/STMXCSR (and their decoder V-route aliases) are generated from
-//! `architectura/semantics/x86/mxcsr.asem`. This test checks that the checked-in generated
-//! module is reproducible and that each route retains the handwritten slot/op
-//! structure and system-register identity. LDMXCSR adds the architectural
-//! reserved-bit `#GP(0)` check ahead of the register write, which the retired
-//! handwritten stream did not model. STMXCSR likewise masks the reserved bits
-//! out of the stored image ("The reserved bits in the MXCSR register are stored
-//! as 0s."), which the handwritten stream also did not model — see the note on
-//! `STMXCSR_EXPECTED`.
+//! Contract parity for the x86 MXCSR memory-transfer family.
 
 use std::path::PathBuf;
 
-use architectura_core::display_sem_program;
-use architectura_core::vm::{EffectSpec, ImmExprRef::Lit, MicroOpRef::*, RegRef::Named};
-use architectura_core::{FaultClass, FaultKindRef, FaultTrigger, RegisterId, SemProgram};
+use architectura_core::vm::{
+    EffectSpec, ImmExprRef::Lit, MicroOpRef, MicroOpRef::*, RegRef::Named,
+};
+use architectura_core::{
+    BinOp as IntegerBinOp, CmpOp, FaultClass, FaultKindRef, FaultTrigger, RegisterId,
+};
 
+const CR0: RegisterId = RegisterId::system(528, 0);
+const CR4: RegisterId = RegisterId::system(532, 0);
+const XCR0: RegisterId = RegisterId::system(753, 0);
 const MXCSR: RegisterId = RegisterId::system(512, 0);
 const MXCSR_MASK: RegisterId = RegisterId::system(583, 0);
 
-/// LDMXCSR raises `#GP(0)` if the source sets a bit the executing CPU's
-/// `MXCSR_MASK` capability input reserves (bits 31:18 and 16 always, DAZ and
-/// AMD's MXCSR.MM (bit 17) where unsupported), ahead of the register write.
-static LDMXCSR_EXPECTED: SemProgram = SemProgram::new(
-    10,
-    &[
-        EffAddr { dst: 0, op: 0 },
-        Load {
-            dst: 1,
-            addr: 0,
-            w: Lit(32),
-        },
-        ReadReg {
-            dst: 2,
-            reg: Named(MXCSR_MASK),
-            w: Lit(32),
-        },
-        Const {
-            dst: 3,
-            val: Lit(0x2_FFFF),
-            w: Lit(32),
-        },
-        BinOp {
-            dst: 4,
-            op: architectura_core::BinOp::And,
-            a: 2,
-            b: 3,
-            w: Lit(32),
-        },
-        Const {
-            dst: 5,
-            val: Lit(0xFFFF_FFFF),
-            w: Lit(32),
-        },
-        BinOp {
-            dst: 6,
-            op: architectura_core::BinOp::Xor,
-            a: 4,
-            b: 5,
-            w: Lit(32),
-        },
-        BinOp {
-            dst: 7,
-            op: architectura_core::BinOp::And,
-            a: 1,
-            b: 6,
-            w: Lit(32),
-        },
-        Const {
-            dst: 8,
-            val: Lit(0),
-            w: Lit(32),
-        },
-        Cmp {
-            dst: 9,
-            op: architectura_core::CmpOp::Ne,
-            a: 7,
-            b: 8,
-        },
-        TrapIf {
-            cond: 9,
-            kind: FaultKindRef {
+fn after_activation<'ops, 'program>(
+    ops: &'ops [MicroOpRef<'program>],
+    vex: bool,
+) -> &'ops [MicroOpRef<'program>] {
+    let task_switch = ops
+        .iter()
+        .position(|op| matches!(op, TrapIf { kind, .. } if kind.name == "#NM"))
+        .expect("MXCSR transfer must check CR0.TS");
+    let checks = &ops[..=task_switch];
+    let faults: Vec<_> = checks
+        .iter()
+        .filter_map(|op| match op {
+            TrapIf { kind, .. } => Some((kind.name, kind.trigger, kind.class)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        faults,
+        [
+            ("#UD", FaultTrigger::Undefined, FaultClass::Fault),
+            ("#NM", FaultTrigger::FloatingPoint, FaultClass::Fault),
+        ]
+    );
+    let controls: Vec<_> = checks
+        .iter()
+        .filter_map(|op| match op {
+            ReadReg {
+                reg: Named(register),
+                w: Lit(64),
+                ..
+            } => Some(*register),
+            _ => None,
+        })
+        .collect();
+    let expected_controls: &[RegisterId] = if vex { &[CR0, CR4, XCR0] } else { &[CR0, CR4] };
+    assert_eq!(controls.as_slice(), expected_controls);
+    assert!(
+        checks.iter().all(|op| matches!(
+            op,
+            ReadReg { .. }
+                | Const { .. }
+                | BinOp { .. }
+                | UnOp { .. }
+                | Trunc { .. }
+                | Cmp { .. }
+                | TrapIf { .. }
+        )),
+        "activation checks must precede the memory access"
+    );
+    &ops[task_switch + 1..]
+}
+
+fn assert_load(ops: &[MicroOpRef<'_>]) {
+    // Intersect the CPU mask with the architecturally admissible bits. Test
+    // the decoded m32 value against its complement before writing MXCSR.
+    let [ReadOp {
+        dst: value,
+        op: 0,
+        w: Lit(32),
+    }, ReadReg {
+        dst: cpu_mask,
+        reg: Named(MXCSR_MASK),
+        w: Lit(32),
+    }, Const {
+        dst: architectural_mask,
+        val: Lit(0x0002_ffff),
+        w: Lit(32),
+    }, BinOp {
+        dst: valid,
+        op: IntegerBinOp::And,
+        a: valid_a,
+        b: valid_b,
+        w: Lit(32),
+    }, Const {
+        dst: ones,
+        val: Lit(0xffff_ffff),
+        w: Lit(32),
+    }, BinOp {
+        dst: reserved,
+        op: IntegerBinOp::Xor,
+        a: inverse_a,
+        b: inverse_b,
+        w: Lit(32),
+    }, BinOp {
+        dst: set_bits,
+        op: IntegerBinOp::And,
+        a: test_a,
+        b: test_b,
+        w: Lit(32),
+    }, Const {
+        dst: zero,
+        val: Lit(0),
+        w: Lit(32),
+    }, Cmp {
+        dst: nonzero,
+        op: CmpOp::Ne,
+        a: compare_a,
+        b: compare_b,
+    }, TrapIf {
+        cond,
+        kind:
+            FaultKindRef {
                 name: "#GP",
                 trigger: FaultTrigger::Undefined,
                 class: FaultClass::Fault,
             },
-        },
-        WriteReg {
-            reg: Named(MXCSR),
-            src: 1,
-            w: Lit(32),
-        },
-        Return(EffectSpec::FallThrough),
-    ],
-);
+    }, WriteReg {
+        reg: Named(MXCSR),
+        src: written,
+        w: Lit(32),
+    }, Return(EffectSpec::FallThrough)] = ops
+    else {
+        panic!("expected m32 load, reserved-bit check, and MXCSR write: {ops:?}");
+    };
+    assert_eq!((*valid_a, *valid_b), (*cpu_mask, *architectural_mask));
+    assert_eq!((*inverse_a, *inverse_b), (*valid, *ones));
+    assert_eq!((*test_a, *test_b), (*value, *reserved));
+    assert_eq!((*compare_a, *compare_b), (*set_bits, *zero));
+    assert_eq!(cond, nonzero);
+    assert_eq!(written, value);
+}
 
-/// STMXCSR masks the reserved bits out of the stored image.
-///
-/// This expectation was deliberately advanced away from the retired handwritten
-/// stream, which stored the raw register. stmxcsr.pdf: "The reserved bits in the
-/// MXCSR register are stored as 0s." Reproducing the old stream exactly would
-/// have reproduced a defect — the same call `architectura/semantics/x86/opmask_test.asem`
-/// records making when a preserved flag kept a stale value where the
-/// architecture zeroes it.
-///
-/// LDMXCSR faults on reserved bits, but it is not MXCSR's only writer — FXRSTOR
-/// and XRSTOR load it from a memory image — so the guarantee has to be expressed
-/// in the store rather than inferred from what else may have written it. Bit 17
-/// (AMD MXCSR.MM) is defined exactly where the `MXCSR_MASK` capability input
-/// admits it, so the stored image keeps it under that mask.
-static STMXCSR_EXPECTED: SemProgram = SemProgram::new(
-    8,
-    &[
-        EffAddr { dst: 0, op: 0 },
-        ReadReg {
-            dst: 1,
-            reg: Named(MXCSR),
-            w: Lit(32),
-        },
-        ReadReg {
-            dst: 2,
-            reg: Named(MXCSR_MASK),
-            w: Lit(32),
-        },
-        Const {
-            dst: 3,
-            val: Lit(0x2_0000),
-            w: Lit(32),
-        },
-        BinOp {
-            dst: 4,
-            op: architectura_core::BinOp::And,
-            a: 2,
-            b: 3,
-            w: Lit(32),
-        },
-        Const {
-            dst: 5,
-            val: Lit(0x0000_FFFF),
-            w: Lit(32),
-        },
-        BinOp {
-            dst: 6,
-            op: architectura_core::BinOp::Or,
-            a: 5,
-            b: 4,
-            w: Lit(32),
-        },
-        BinOp {
-            dst: 7,
-            op: architectura_core::BinOp::And,
-            a: 1,
-            b: 6,
-            w: Lit(32),
-        },
-        Store { addr: 0, src: 7 },
-        Return(EffectSpec::FallThrough),
-    ],
-);
+fn assert_store(ops: &[MicroOpRef<'_>]) {
+    // Standard low bits are stored directly. AMD MXCSR.MM is admitted by
+    // the CPU mask, and every other high bit stores as zero.
+    let [ReadReg {
+        dst: value,
+        reg: Named(MXCSR),
+        w: Lit(32),
+    }, ReadReg {
+        dst: cpu_mask,
+        reg: Named(MXCSR_MASK),
+        w: Lit(32),
+    }, Const {
+        dst: mm_bit,
+        val: Lit(0x0002_0000),
+        w: Lit(32),
+    }, BinOp {
+        dst: mm,
+        op: IntegerBinOp::And,
+        a: mm_a,
+        b: mm_b,
+        w: Lit(32),
+    }, Const {
+        dst: low_mask,
+        val: Lit(0x0000_ffff),
+        w: Lit(32),
+    }, BinOp {
+        dst: defined,
+        op: IntegerBinOp::Or,
+        a: defined_a,
+        b: defined_b,
+        w: Lit(32),
+    }, BinOp {
+        dst: stored,
+        op: IntegerBinOp::And,
+        a: stored_a,
+        b: stored_b,
+        w: Lit(32),
+    }, WriteOp {
+        op: 0,
+        src: written,
+    }, Return(EffectSpec::FallThrough)] = ops
+    else {
+        panic!("expected MXCSR mask and decoded m32 store: {ops:?}");
+    };
+    assert_eq!((*mm_a, *mm_b), (*cpu_mask, *mm_bit));
+    assert_eq!((*defined_a, *defined_b), (*low_mask, *mm));
+    assert_eq!((*stored_a, *stored_b), (*value, *defined));
+    assert_eq!(written, stored);
+}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -188,7 +216,7 @@ fn mxcsr_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_mxcsr_program_matches_the_handwritten_stream() {
+fn each_mxcsr_program_checks_activation_then_transfers_m32() {
     let root = repo_root();
     let source =
         std::fs::read_to_string(root.join("architectura/semantics/x86/mxcsr.asem")).unwrap();
@@ -203,22 +231,23 @@ fn each_mxcsr_program_matches_the_handwritten_stream() {
     )
     .unwrap_or_else(|diagnostics| panic!("must compile:\n{}", diagnostics.render()));
 
-    for (route, expected) in [
-        ("LDMXCSR", &LDMXCSR_EXPECTED),
-        ("VLDMXCSR", &LDMXCSR_EXPECTED),
-        ("STMXCSR", &STMXCSR_EXPECTED),
-        ("VSTMXCSR", &STMXCSR_EXPECTED),
+    for (route, vex, load) in [
+        ("LDMXCSR", false, true),
+        ("VLDMXCSR", true, true),
+        ("STMXCSR", false, false),
+        ("VSTMXCSR", true, false),
     ] {
         let program = unit
             .programs
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        assert_eq!(
-            format!("{}", display_sem_program(&program.program.as_program())),
-            format!("{}", display_sem_program(expected)),
-            "{route} differs from the handwritten stream"
-        );
+        let transfer = after_activation(program.program.ops(), vex);
+        if load {
+            assert_load(transfer);
+        } else {
+            assert_store(transfer);
+        }
     }
     assert_eq!(unit.programs.len(), 4);
 }

@@ -24,12 +24,14 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn opmask_test_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/opmask_test.asem"))
-        .expect("read opmask_test.asem");
-    let generated = architectura_lang::compile_to_rust("opmask_test.asem", &source).unwrap_or_else(
-        |diagnostics| panic!("opmask_test.asem must compile:\n{}", diagnostics.render()),
-    );
+    let path = repo_root().join("architectura/semantics/x86/opmask_test.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask_test.asem");
+    let loader = architectura_lang::FileLoader::new("opmask_test.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("opmask_test.asem", &source, &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!("opmask_test.asem must compile:\n{}", diagnostics.render())
+            });
 
     assert!(
         !generated.trim().is_empty(),
@@ -39,13 +41,18 @@ fn opmask_test_asem_reproduces_checked_in_module() {
 
 #[test]
 fn opmask_test_still_defines_exactly_eight_programs() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/opmask_test.asem"))
-        .expect("read opmask_test.asem");
-    let unit =
-        architectura_lang::compile("opmask_test.asem", &source).unwrap_or_else(|diagnostics| {
-            panic!("opmask_test.asem must compile:\n{}", diagnostics.render())
-        });
+    let path = repo_root().join("architectura/semantics/x86/opmask_test.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask_test.asem");
+    let loader = architectura_lang::FileLoader::new("opmask_test.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "opmask_test.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| {
+        panic!("opmask_test.asem must compile:\n{}", diagnostics.render())
+    });
 
     let mut routes: Vec<&str> = unit
         .programs

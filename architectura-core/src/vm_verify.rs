@@ -349,6 +349,10 @@ pub enum VerifyErrorKind {
     /// A preserved-form program is not exactly one zero-operand
     /// `OpaqueIntrinsic` followed by `Return(FallThrough)` at the root.
     MalformedPreservedForm,
+    /// An instruction prologue must be a read-only sequence of guarded faults.
+    InvalidInstructionPrologue {
+        reason: &'static str,
+    },
     CompoundMemberCount {
         members: usize,
     },
@@ -4063,6 +4067,7 @@ impl<'a> Verifier<'a> {
                     w,
                     event,
                     failure_ordering,
+                    ..
                 } => {
                     self.report.requires_atomic_contracts = true;
                     if event.privilege == crate::MemoryPrivilegePolicy::Unprivileged {
@@ -6642,6 +6647,7 @@ mod tests {
                     failure_ordering: CompareExchangeFailureOrderingSource::Explicit(
                         CompareExchangeFailureOrdering::NotApplicable,
                     ),
+                    writeback_on_failure: false,
                 },
                 Return(EffectSpecRef::FallThrough),
             ],

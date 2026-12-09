@@ -138,7 +138,7 @@ opaque intrinsic sysenter_transition {
     reason: external_environment;
     inputs: ();
     outputs: (control_target unknown, value unknown);
-    registers: (all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber);
+    registers: (all_flags conservative_clobber, register(RFLAGS_CONTROL) : bits<64> conservative_clobber, register(CS) : bits<16> conservative_clobber, register(SS) : bits<16> conservative_clobber);
     memory: none;
     faults: unknown;
     control: indirect_jump output(0) mode dynamic;
@@ -161,7 +161,7 @@ opaque intrinsic sysexit_transition {
     reason: external_environment;
     inputs: (control_target, value);
     outputs: ();
-    registers: ();
+    registers: (register(CS) : bits<16> conservative_clobber, register(SS) : bits<16> conservative_clobber);
     memory: none;
     faults: unknown;
     control: indirect_jump input(0) mode dynamic;
@@ -171,7 +171,7 @@ opaque intrinsic sysexit_transition {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, ordering, faults, control);
+        facets: (external, ordering, faults, control, registers);
         approximation: unknown;
         evidence: (none);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
@@ -291,31 +291,25 @@ template sysret_legacy() {
     jump indirect(target) mode dynamic;
 }
 
-// SYSENTER lands in the mode IA32_EFER.LMA selects (64-bit under IA-32e,
-// 32-bit protected mode otherwise), so from 32-bit code its mode is not fixed.
-// 64-bit SYSCALL keeps the default: it lands in 64-bit mode. (The legacy-mode
-// SYSCALL above reloads CS and is mode-dynamic.)
+// SYSENTER uses full MSR addresses in IA-32e mode, including from
+// compatibility code. In legacy protected mode it uses the low 32 bits
+// even from a 16-bit code segment. The boundary returns the effective
+// target and stack pointer, zero-extended on a legacy transition.
 template sysenter() {
-    opaque (target, stack_pointer) = sysenter_transition() : bits<addr_width>;
-    write reg RSP <- stack_pointer : bits<addr_width>;
+    opaque (target, stack_pointer) = sysenter_transition() : bits<64>;
+    write reg RSP <- stack_pointer : bits<64>;
     jump indirect(target) mode dynamic;
 }
 
-// SYSEXIT without REX.W returns to 32-bit code: RSP <- ECX and RIP <- EDX,
-// zero-extended in 64-bit mode. SYSEXITQ (REX.W) returns to 64-bit code with
-// the whole of RCX/RDX.
+// SYSEXIT reads ECX and EDX in every source mode. SYSEXITQ (REX.W)
+// uses the whole of RCX and RDX and returns to 64-bit code.
 template sysexit() {
-    static if long_mode {
-        let target_low = read reg RDX : bits<32>;
-        let target = zext(target_low) : bits<64>;
-        let stack_low = read reg RCX : bits<32>;
-        let stack_pointer = zext(stack_low) : bits<64>;
-    } else {
-        let target = read reg RDX : bits<addr_width>;
-        let stack_pointer = read reg RCX : bits<addr_width>;
-    }
+    let target_low = read reg RDX : bits<32>;
+    let target = zext(target_low) : bits<64>;
+    let stack_low = read reg RCX : bits<32>;
+    let stack_pointer = zext(stack_low) : bits<64>;
     opaque () = sysexit_transition(target, stack_pointer) : bits<1>;
-    write reg RSP <- stack_pointer : bits<addr_width>;
+    write reg RSP <- stack_low : bits<32>;
     jump indirect(target) mode dynamic;
 }
 
@@ -424,9 +418,9 @@ form SYSENTER for SYSENTER {
     family legacy;
     modes(16, 32, 64);
     lowering system_transition;
-    // This form admits every mode, so the stack pointer's touched width
-    // follows the mode rather than being single-valued.
-    implicit "RSP" reg write gpr;
+    implicit "RSP" reg write gpr : bits<64>;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "SS" reg write segment : bits<16>;
 }
 form SYSEXITD for SYSEXIT {
     decoder "Sysexitd";
@@ -438,6 +432,8 @@ form SYSEXITD for SYSEXIT {
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
     implicit "RSP" reg write gpr : bits<32>;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "SS" reg write segment : bits<16>;
 }
 form SYSEXITQ for SYSEXITQ {
     decoder "Sysexitq";
@@ -447,6 +443,8 @@ form SYSEXITQ for SYSEXITQ {
     implicit "RCX" reg read gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<64>;
     implicit "RSP" reg write gpr : bits<64>;
+    implicit "CS" reg write segment : bits<16>;
+    implicit "SS" reg write segment : bits<16>;
 }
 form IRETW for IRET {
     decoder "Iretw";

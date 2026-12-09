@@ -1,0 +1,164 @@
+language asem 1.0;
+module x86.amx_fp;
+import "amx_state.asem";
+
+fragment amx_fp32_flush_subnormal(value: bits<32>) -> (flushed) {
+    let magnitude = value[30:0];
+    let tiny = cmp ult(magnitude, (const 0x0080_0000 : bits<31>));
+    let sign = binop and(value, (const 0x8000_0000 : bits<32>)) : bits<32>;
+    let flushed = select(tiny, sign, value);
+}
+
+fragment amx_fp32_finish(value: bits<32>, status: bits<32>) -> (finished) {
+    // The underflow bit also covers a tiny result that rounds to minimum normal.
+    let underflow = status[3:3];
+    let sign = binop and(value, (const 0x8000_0000 : bits<32>)) : bits<32>;
+    let result = select(underflow, sign, value);
+    expand amx_fp32_flush_subnormal(result) -> (finished);
+}
+
+fragment amx_fp32_prefer_nan(value: bits<32>, fallback: bits<32>) -> (selected) {
+    let magnitude = value[30:0];
+    let is_nan = cmp ugt(magnitude, (const 0x7f80_0000 : bits<31>));
+    let quieted = binop or(value, (const 0x0040_0000 : bits<32>)) : bits<32>;
+    let selected = select(is_nan, quieted, fallback);
+}
+
+// Each operation uses round-to-nearest-even and flushes tiny outputs.
+// The floating-point status is internal. NaN propagation follows operand order.
+fragment amx_fp32_fma(a: bits<32>, b: bits<32>, c: bits<32>, negate_product: const) -> (result) {
+    static if negate_product {
+        let multiplicand = binop xor(a, (const 0x8000_0000 : bits<32>)) : bits<32>;
+    } else {
+        let multiplicand = snapshot(a) : bits<32>;
+    }
+    let computed = fp_fma_ex(multiplicand, b, c) : bits<32> round(static nearest) status(raised);
+    expand amx_fp32_finish(computed, raised) -> (flushed);
+    expand amx_fp32_prefer_nan(c, flushed) -> (with_c);
+    expand amx_fp32_prefer_nan(b, with_c) -> (with_b);
+    expand amx_fp32_prefer_nan(a, with_b) -> (result);
+}
+
+fragment amx_fp32_add(a: bits<32>, b: bits<32>) -> (result) {
+    let computed = fp_binop_ex add(a, b) : bits<32> round(static nearest) status(raised);
+    expand amx_fp32_finish(computed, raised) -> (flushed);
+    expand amx_fp32_prefer_nan(b, flushed) -> (with_b);
+    expand amx_fp32_prefer_nan(a, with_b) -> (result);
+}
+
+fragment amx_fp32_final_sum(destination: bits<32>, even: bits<32>, odd: bits<32>, daz: const)
+    -> (result) {
+    expand amx_fp32_add(even, odd) -> (sum);
+    static if daz {
+        expand amx_fp32_flush_subnormal(destination) -> (addend);
+    } else {
+        let addend = snapshot(destination) : bits<32>;
+    }
+    expand amx_fp32_add(addend, sum) -> (result);
+}
+
+fragment amx_fp16_to_fp32(value: bits<16>) -> (converted) {
+    let widened = fp_convert_ex(value) from bits<16> to bits<32> round(static nearest);
+    let magnitude = value[14:0];
+    let is_nan = cmp ugt(magnitude, (const 0x7c00 : bits<15>));
+    let sign = zext(value[15:15]) : bits<32>;
+    let sign = binop shl(sign, (const 31 : bits<32>)) : bits<32>;
+    let fraction = zext(value[9:0]) : bits<32>;
+    let payload = binop shl(fraction, (const 13 : bits<32>)) : bits<32>;
+    let nan = binop or(sign, (const 0x7fc0_0000 : bits<32>)) : bits<32>;
+    let nan = binop or(nan, payload) : bits<32>;
+    let converted = select(is_nan, nan, widened);
+}
+
+fragment amx_bf16_to_fp32(value: bits<16>) -> (converted) {
+    let widened = zext(value) : bits<32>;
+    let wide_bits = binop shl(widened, (const 16 : bits<32>)) : bits<32>;
+    expand amx_fp32_flush_subnormal(wide_bits) -> (converted);
+}
+
+fragment amx_fp_widen(value: bits<16>, fp16: const) -> (converted) {
+    static if fp16 {
+        expand amx_fp16_to_fp32(value) -> (converted);
+    } else {
+        expand amx_bf16_to_fp32(value) -> (converted);
+    }
+}
+
+// Split each source dword once, so every product reuses the widened values.
+fragment amx_fp_widen_tile(tile: bits<8192>, fp16: const) -> (even, odd) {
+    let even = const 0 : bits<8192>;
+    let odd = const 0 : bits<8192>;
+    static for element in 0 .. 256 {
+        let pair = vec_extract(tile, element) : bits<32>;
+        let even_half = pair[15:0];
+        let odd_half = pair[31:16];
+        expand amx_fp_widen(even_half, fp16) -> (even_value);
+        expand amx_fp_widen(odd_half, fp16) -> (odd_value);
+        let even = vec_insert(even, even_value, element);
+        let odd = vec_insert(odd, odd_value, element);
+    }
+}
+
+// Intel SDM Vol. 2, TDPBF16PS and TDPFP16PS. K contributes in increasing
+// order to two separate FP32 sums, then the horizontal sum is added to C.
+fragment amx_fp_dot(fp16: const) {
+    expand amx_require_dot_tiles() -> (config, c_rows, c_dwords, a_dwords);
+    let old_destination = read operand 0 : bits<8192>;
+    let tile_a = read operand 1 : bits<8192>;
+    let tile_b = read operand 2 : bits<8192>;
+    expand amx_fp_widen_tile(tile_a, fp16) -> (a_even_tile, a_odd_tile);
+    expand amx_fp_widen_tile(tile_b, fp16) -> (b_even_tile, b_odd_tile);
+    let zero_row = const 0 : bits<512>;
+    let zero_dword = const 0 : bits<32>;
+    let result = const 0 : bits<8192>;
+    static for row in 0 .. 16 {
+        let old_row = vec_extract(old_destination, row) : bits<512>;
+        let a_even_row = vec_extract(a_even_tile, row) : bits<512>;
+        let a_odd_row = vec_extract(a_odd_tile, row) : bits<512>;
+        let even_sums = const 0 : bits<512>;
+        let odd_sums = const 0 : bits<512>;
+        static for group in 0 .. 16 {
+            let group_index = const group : bits<14>;
+            let group_active = cmp ult(group_index, a_dwords);
+            let b_even_row = vec_extract(b_even_tile, group) : bits<512>;
+            let b_odd_row = vec_extract(b_odd_tile, group) : bits<512>;
+            let a_even = vec_extract(a_even_row, group) : bits<32>;
+            let a_odd = vec_extract(a_odd_row, group) : bits<32>;
+            static for column in 0 .. 16 {
+                let b_even = vec_extract(b_even_row, column) : bits<32>;
+                let b_odd = vec_extract(b_odd_row, column) : bits<32>;
+                let old_even = vec_extract(even_sums, column) : bits<32>;
+                let old_odd = vec_extract(odd_sums, column) : bits<32>;
+                expand amx_fp32_fma(a_even, b_even, old_even, 0) -> (even_product);
+                expand amx_fp32_fma(a_odd, b_odd, old_odd, 0) -> (odd_product);
+                let even = select(group_active, even_product, old_even);
+                let odd = select(group_active, odd_product, old_odd);
+                let even_sums = vec_insert(even_sums, even, column);
+                let odd_sums = vec_insert(odd_sums, odd, column);
+            }
+        }
+        let row_result = const 0 : bits<512>;
+        static for column in 0 .. 16 {
+            let old = vec_extract(old_row, column) : bits<32>;
+            let even = vec_extract(even_sums, column) : bits<32>;
+            let odd = vec_extract(odd_sums, column) : bits<32>;
+            // Bochs' Intel SDE comparison preserves the FP16 instruction's
+            // FP32 destination subnormals on input to the final addition.
+            static if fp16 {
+                expand amx_fp32_final_sum(old, even, odd, 0) -> (sum);
+            } else {
+                expand amx_fp32_final_sum(old, even, odd, 1) -> (sum);
+            }
+            let column_index = const column : bits<14>;
+            let column_active = cmp ult(column_index, c_dwords);
+            let out = select(column_active, sum, zero_dword);
+            let row_result = vec_insert(row_result, out, column);
+        }
+        let row_index = const row : bits<8>;
+        let row_active = cmp ult(row_index, c_rows);
+        let row_result = select(row_active, row_result, zero_row);
+        let result = vec_insert(result, row_result, row);
+    }
+    write operand 0 <- result;
+    expand amx_clear_start_row(config);
+}

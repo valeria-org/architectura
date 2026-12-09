@@ -103,7 +103,12 @@ impl LlvmEmitter {
                 Ok(lowered) => lowered,
                 Err(error) => {
                     let args = event_args(&[addr, expected, desired], &event);
-                    return self.opaque_compare_exchange(&request, error, &args);
+                    return self.opaque_compare_exchange(
+                        &request,
+                        error,
+                        &args,
+                        event.descriptor().writeback_on_failure,
+                    );
                 }
             };
             let ptr = LLVMBuildIntToPtr(self.builder, addr, self.ptr_type(), NONAME);

@@ -1,0 +1,63 @@
+language asem 1.0;
+module x86.amx_complex;
+
+import "registers.asem";
+import "amx_state.asem";
+import "amx_fp.asem";
+
+// Intel SDM Vol. 2, TCMMIMFP16PS and TCMMRLFP16PS. Each source dword
+// holds the real part below the imaginary part. Keep the two product sums
+// separate until the FP32 horizontal add, then add the destination.
+fragment amx_complex_dot(imaginary: const) {
+    expand amx_require_dot_tiles() -> (config, c_rows, c_dwords, a_dwords);
+    let destination = read operand 0 : bits<8192>;
+    let tile_a = read operand 1 : bits<8192>;
+    let tile_b = read operand 2 : bits<8192>;
+    expand amx_fp_widen_tile(tile_a, 1) -> (a_real_tile, a_imag_tile);
+    expand amx_fp_widen_tile(tile_b, 1) -> (b_real_tile, b_imag_tile);
+    let zero = const 0 : bits<32>;
+    let result = const 0 : bits<8192>;
+
+    static for row in 0 .. 16 {
+        let row_c = vec_extract(destination, row) : bits<512>;
+        let row_index = const row : bits<8>;
+        let active_row = cmp ult(row_index, c_rows);
+        let output_row = const 0 : bits<512>;
+        static for column in 0 .. 16 {
+            let column_index = const column : bits<14>;
+            let active_column = cmp ult(column_index, c_dwords);
+            let active_element = binop and(active_row, active_column) : bits<1>;
+            let even = const 0 : bits<32>;
+            let odd = const 0 : bits<32>;
+            static for group in 0 .. 16 {
+                let group_index = const group : bits<14>;
+                let active_group = cmp ult(group_index, a_dwords);
+                let a_real = vec_extract(a_real_tile, add(mul(row, 16), group)) : bits<32>;
+                let a_imag = vec_extract(a_imag_tile, add(mul(row, 16), group)) : bits<32>;
+                let b_real = vec_extract(b_real_tile, add(mul(group, 16), column)) : bits<32>;
+                let b_imag = vec_extract(b_imag_tile, add(mul(group, 16), column)) : bits<32>;
+                static if imaginary {
+                    // This order follows Bochs and its Intel SDE comparison
+                    // for NaN propagation in the subsequent addition.
+                    expand amx_fp32_fma(a_real, b_imag, even, 0) -> (even_product);
+                    expand amx_fp32_fma(a_imag, b_real, odd, 0) -> (odd_product);
+                } else {
+                    expand amx_fp32_fma(a_real, b_real, even, 0) -> (even_product);
+                    expand amx_fp32_fma(a_imag, b_imag, odd, 1) -> (odd_product);
+                }
+                let even = select(active_group, even_product, even);
+                let odd = select(active_group, odd_product, odd);
+            }
+            let addend = vec_extract(row_c, column) : bits<32>;
+            // Bochs preserves destination subnormals for the final add,
+            // citing Intel SDE. The shared arithmetic flushes output.
+            expand amx_fp32_final_sum(addend, even, odd, 0) -> (sum);
+            let output_element = select(active_element, sum, zero);
+            let output_row = vec_insert(output_row, output_element, column);
+        }
+        let result = vec_insert(result, output_row, row);
+    }
+
+    write operand 0 <- result;
+    expand amx_clear_start_row(config);
+}

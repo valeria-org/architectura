@@ -11,6 +11,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 type Expr = ImmExprRef<'static>;
 
 fn repo_root() -> PathBuf {
@@ -457,11 +459,11 @@ fn expected_vdbpsadbw() -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_special.asem"))
-            .expect("read packed_special.asem");
-    let generated = architectura_lang::compile_to_rust("packed_special.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/packed_special.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_special.asem");
+    let name = "packed_special.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
         .unwrap_or_else(|d| panic!("packed_special.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
@@ -471,16 +473,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn packed_special_routes_preserve_exact_handwritten_streams() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_special.asem"))
-            .expect("read packed_special.asem");
-    let unit = architectura_lang::compile("packed_special.asem", &source).unwrap_or_else(|d| {
-        panic!(
-            "packed_special.asem must compile and verify:\n{}",
-            d.render()
-        )
-    });
+    let path = repo_root().join("architectura/semantics/x86/packed_special.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_special.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, expected, slots) in [
         ("PHMINPOSUW", expected_phminposuw(), 11),

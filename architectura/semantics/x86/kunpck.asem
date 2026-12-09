@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.kunpck;
+import "avx_activation.asem";
 
 // AVX-512 opmask unpack family: KUNPCKBW, KUNPCKWD, KUNPCKDQ.
 //
@@ -16,6 +17,7 @@ module x86.kunpck;
 
 // dst <- (zext(operand1) << half) | zext(operand2).
 template kunpck(half: width) {
+    expand avx_require_state(1);
     let hi      = read operand 1 : bits<half>;
     let lo      = read operand 2 : bits<half>;
     let hi      = zext(hi) : bits<64>;

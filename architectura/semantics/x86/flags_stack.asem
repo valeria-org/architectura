@@ -178,9 +178,8 @@ template pushf_wide() {
 
 // The narrow POPF forms share the same privilege-gated control-state update.
 // `writable_mask` is the width-specific preserved control mask with RF/IF/IOPL
-// handled separately. `clear_rf` distinguishes the two operand sizes: a 32-bit
-// POPFD clears RF, while a 16-bit POPF writes only FLAGS[15:0] and therefore
-// leaves RF (bit 16) — and every other bit above 15 — untouched.
+// handled separately. Successful POPF clears RF even for the 16-bit form,
+// which otherwise loads only FLAGS[15:0] from the stack.
 // `virtual_flags` is set for the 16-bit form: under CR4.VME in virtual-8086
 // mode with IOPL < 3 it loads VIF from the image's IF, leaves IF and IOPL
 // alone, and is #GP(0) when the image sets TF or sets IF while VIP is pending.
@@ -189,7 +188,6 @@ template popf_narrow(
     stack_bits: width,
     stack_bytes: width,
     writable_mask: width,
-    clear_rf: width,
     virtual_flags: width
 ) {
     let (cpl, priv_v86_low_iopl) = flags_privilege();
@@ -259,13 +257,9 @@ template popf_narrow(
     let writable = const writable_mask : bits<64>;
     let writable_if = binop or(writable, if_update) : bits<64>;
     let writable_all = binop or(writable_if, iopl_update) : bits<64>;
-    static if clear_rf {
-        let rf_bit = const 65536 : bits<64>;
-        let no_rf = binop andnot(control, rf_bit) : bits<64>;
-        let retained = binop andnot(no_rf, writable_all) : bits<64>;
-    } else {
-        let retained = binop andnot(control, writable_all) : bits<64>;
-    }
+    let rf_bit = const 65536 : bits<64>;
+    let no_rf = binop andnot(control, rf_bit) : bits<64>;
+    let retained = binop andnot(no_rf, writable_all) : bits<64>;
     let incoming = binop and(value_wide, writable_all) : bits<64>;
     let updated = binop or(retained, incoming) : bits<64>;
     static if virtual_flags {
@@ -339,8 +333,8 @@ template popf_wide() {
 program PUSHF route "PUSHF" = pushf_narrow(16, 2, 29440, 1);
 program PUSHFD route "PUSHFD" = pushf_narrow(32, 4, 3961600, 0);
 program PUSHFQ route "PUSHFQ" = pushf_wide();
-program POPF route "POPF" = popf_narrow(16, 2, 16640, 0, 1);
-program POPFD route "POPFD" = popf_narrow(32, 4, 2375936, 1, 0);
+program POPF route "POPF" = popf_narrow(16, 2, 16640, 1);
+program POPFD route "POPFD" = popf_narrow(32, 4, 2375936, 0);
 program POPFQ route "POPFQ" = popf_wide();
 
 form PUSHF for PUSHF {

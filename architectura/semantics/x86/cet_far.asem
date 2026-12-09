@@ -1,0 +1,423 @@
+language asem 1.0;
+module x86.cet_far;
+import "cet_near.asem";
+
+// Stack writes during a privilege switch use destination permissions while
+// the source CS and CPL remain current. An inactive write has no memory or
+// fault effect. The guest service supplies paging at the explicit CPL.
+opaque intrinsic cet_far_ordinary_stack_write_if {
+    identity: "x86.stack.write_at_cpl_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, memory_data, value, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: range(16, 64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#PF" trigger page class fault condition input(3);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, memory, ordering, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+fault CET_FAR_SHADOW_STACK = "#GP" trigger undefined class fault;
+fault CET_FAR_RETURN_MISMATCH = "#CP" trigger undefined class fault;
+
+// The linear shadow-stack memory services own shadow-page access checks and
+// delivery of memory faults. A false predicate performs no access and returns
+// zero for a read or exchange. Frame writes use the destination CPL. The
+// non-64-bit frame read supplies a 32-bit address and uses the current CPL.
+opaque intrinsic cet_far_shadow_read64_legacy_if {
+    identity: "x86.shadow_stack.far_read64_legacy_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(32);
+            data_width: exact(64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(1);
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// Writes and exchanges carry the already calculated address in a 64-bit
+// value. Their mode input selects the 32- or 64-bit access contract.
+opaque intrinsic cet_far_shadow_write64_if {
+    identity: "x86.shadow_stack.far_write64_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, memory_data, value, predicate, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: range(32, 64);
+            data_width: exact(64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(4);
+        fault "#PF" trigger page class fault condition input(4);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// The token service takes the expected value, replacement, CPL, address mode,
+// and predicate. It returns the observed qword and atomically writes either
+// the replacement on a match or the observed value back on a mismatch.
+opaque intrinsic cet_far_shadow_token_exchange_if {
+    identity: "x86.shadow_stack.far_token_exchange_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, memory_data, memory_data, value, predicate, predicate);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event compare_exchange {
+            address: input(0);
+            data: (input(1), input(2));
+            result: output(0);
+            address_space: data;
+            address_width: range(32, 64);
+            data_width: exact(64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: sequentially_consistent;
+            atomicity: atomic(access, system, full_system);
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(5);
+        fault "#PF" trigger page class fault condition input(5);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// Callers enter this phase only for protected and IA-32e transfers.
+fragment cet_far_shadow_enabled(cpl: bits<8>) -> (enabled) {
+    let ring3 = const 3 : bits<8>;
+    let user = cmp eq(cpl, ring3);
+    let user_control = read reg IA32_U_CET : bits<64>;
+    let supervisor_control = read reg IA32_S_CET : bits<64>;
+    let control = select(user, user_control, supervisor_control);
+    let cr4 = read reg CR4 : bits<64>;
+    let enabled = binop and(cr4[CR4.CET], control[IA32_U_CET.SH_STK_EN]) : bits<1>;
+}
+
+fragment cet_far_shadow_active(cpl: bits<8>, transfer: bits<1>) -> (active) {
+    let (enabled) = cet_far_shadow_enabled(cpl);
+    let active = binop and(transfer, enabled) : bits<1>;
+}
+
+fragment cet_far_addr_for_mode(address: bits<64>, mode64: bits<1>) -> (linear) {
+    let low = trunc(address) : bits<32>;
+    let legacy = zext(low) : bits<64>;
+    let linear = select(mode64, address, legacy);
+}
+
+fragment cet_far_check_low_ssp(ssp: bits<64>, to64: bits<1>, active: bits<1>) {
+    let legacy = binop andnot(active, to64) : bits<1>;
+    let above_4g = cmp ne(ssp[63:32], (const 0 : bits<32>));
+    let bad = binop and(legacy, above_4g) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault CET_FAR_SHADOW_STACK when bad code error;
+}
+
+fragment cet_far_check_restored_ssp(ssp: bits<64>, to64: bits<1>, active: bits<1>) {
+    expand cet_far_check_low_ssp(ssp, to64, active);
+    let cr4 = read reg CR4 : bits<64>;
+    let shift = select(cr4[12:12], (const 7 : bits<64>), (const 16 : bits<64>));
+    let shifted = binop shl(ssp, shift) : bits<64>;
+    let canonical = binop ashr(shifted, shift) : bits<64>;
+    let noncanonical = cmp ne(ssp, canonical);
+    let in64 = binop and(active, to64) : bits<1>;
+    let bad = binop and(in64, noncanonical) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault CET_FAR_SHADOW_STACK when bad code error;
+}
+
+// LA_adjust uses the implemented width rather than the current paging width.
+fragment cet_canonicalize_cpuid_ssp(ssp: bits<64>) -> (canonical) {
+    let max_width = read reg MAX_LINEAR_ADDRESS_BITS : bits<8>;
+    let width = zext(max_width) : bits<64>;
+    let shift = binop sub((const 64 : bits<64>), width) : bits<64>;
+    let shifted = binop shl(ssp, shift) : bits<64>;
+    let canonical = binop ashr(shifted, shift) : bits<64>;
+}
+
+// The old SSP is saved before alignment. Each qword is a separate access,
+// in CS, LIP, old-SSP order. The returned pointer is committed by the caller.
+fragment cet_far_write_frame(stack: bits<64>, old_ssp: bits<64>, old_cs: bits<16>,
+                             old_lip: bits<64>, cpl: bits<8>, to64: bits<1>,
+                             active: bits<1>) -> (candidate) {
+    let cs_raw = binop sub(stack, (const 8 : bits<64>)) : bits<64>;
+    let lip_raw = binop sub(stack, (const 16 : bits<64>)) : bits<64>;
+    let ssp_raw = binop sub(stack, (const 24 : bits<64>)) : bits<64>;
+    let (cs_addr) = cet_far_addr_for_mode(cs_raw, to64);
+    let (lip_addr) = cet_far_addr_for_mode(lip_raw, to64);
+    let (candidate) = cet_far_addr_for_mode(ssp_raw, to64);
+    let cs_value = zext(old_cs) : bits<64>;
+    opaque () = cet_far_shadow_write64_if(cs_addr, cs_value, cpl, to64, active) : bits<1>;
+    opaque () = cet_far_shadow_write64_if(lip_addr, old_lip, cpl, to64, active) : bits<1>;
+    opaque () = cet_far_shadow_write64_if(candidate, old_ssp, cpl, to64, active) : bits<1>;
+}
+
+// Normal stack accesses and destination checks precede this phase. The
+// alignment hole is written only if the incoming SSP is four bytes off an
+// eight-byte boundary. The near dword store service uses current CPL.
+fragment cet_far_call_same(level: bits<8>, old_cs: bits<16>, old_lip: bits<64>,
+                           to64: bits<1>, transfer: bits<1>) -> (next_ssp, active) {
+    let (active) = cet_far_shadow_active(level, transfer);
+    let old_ssp = read reg SSP : bits<64>;
+    expand cet_far_check_low_ssp(old_ssp, to64, active);
+    let misaligned = cmp ne(old_ssp[1:0], (const 0 : bits<2>));
+    let bad_alignment = binop and(active, misaligned) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault CET_FAR_SHADOW_STACK when bad_alignment code error;
+    let pad = binop and(active, old_ssp[2:2]) : bits<1>;
+    let pad64 = binop and(pad, to64) : bits<1>;
+    let pad32 = binop andnot(pad, to64) : bits<1>;
+    let padding_addr = binop sub(old_ssp, (const 4 : bits<64>)) : bits<64>;
+    let padding_legacy = trunc(padding_addr) : bits<32>;
+    let padding = const 0 : bits<32>;
+    opaque () = cet_near_shadow_write32_if(padding_addr, padding, pad64) : bits<1>;
+    opaque () = cet_near_shadow_write32_if(padding_legacy, padding, pad32) : bits<1>;
+    let stack = binop and(old_ssp, (const ~7 : bits<64>)) : bits<64>;
+    expand cet_far_write_frame(stack, old_ssp, old_cs, old_lip, level, to64, active) -> (next_ssp);
+}
+
+fragment cet_far_check_frame_alignment(ssp: bits<64>, active: bits<1>) {
+    let unaligned = cmp ne(ssp[2:0], (const 0 : bits<3>));
+    let bad = binop and(active, unaligned) : bits<1>;
+    let error = const 2 : bits<32>;
+    fault CET_FAR_RETURN_MISMATCH when bad code error;
+}
+
+fragment cet_far_read_frame(ssp: bits<64>, cs: bits<16>, lip: bits<64>,
+                            active: bits<1>) -> (previous, after) {
+    let cs_addr = binop add(ssp, (const 16 : bits<64>)) : bits<64>;
+    let lip_addr = binop add(ssp, (const 8 : bits<64>)) : bits<64>;
+    let after_raw = binop add(ssp, (const 24 : bits<64>)) : bits<64>;
+    // Intel RET pseudocode reads CS, LIP, and previous SSP in this order;
+    // all three accesses precede comparison of any loaded value.
+    static if long_mode {
+        opaque (shadow_cs) = cet_near_shadow_read64_if(cs_addr, active) : bits<64>;
+        opaque (shadow_lip) = cet_near_shadow_read64_if(lip_addr, active) : bits<64>;
+        opaque (previous) = cet_near_shadow_read64_if(ssp, active) : bits<64>;
+        let after = snapshot(after_raw) : bits<64>;
+    } else {
+        let cs_low = trunc(cs_addr) : bits<32>;
+        let lip_low = trunc(lip_addr) : bits<32>;
+        let ssp_low = trunc(ssp) : bits<32>;
+        opaque (shadow_cs) = cet_far_shadow_read64_legacy_if(cs_low, active) : bits<64>;
+        opaque (shadow_lip) = cet_far_shadow_read64_legacy_if(lip_low, active) : bits<64>;
+        opaque (previous) = cet_far_shadow_read64_legacy_if(ssp_low, active) : bits<64>;
+        let after_low = trunc(after_raw) : bits<32>;
+        let after = zext(after_low) : bits<64>;
+    }
+    let cs_value = zext(cs) : bits<64>;
+    let bad_cs = cmp ne(cs_value, shadow_cs);
+    let bad_lip = cmp ne(lip, shadow_lip);
+    let invalid_address = cmp ne(previous[1:0], (const 0 : bits<2>));
+    let mismatch = binop or(bad_cs, bad_lip) : bits<1>;
+    let invalid = binop or(mismatch, invalid_address) : bits<1>;
+    let bad = binop and(active, invalid) : bits<1>;
+    let error = const 2 : bits<32>;
+    fault CET_FAR_RETURN_MISMATCH when bad code error;
+}
+
+fragment cet_far_ret_same(level: bits<8>, cs: bits<16>, lip: bits<64>,
+                          to64: bits<1>, transfer: bits<1>) -> (next_ssp, active) {
+    let (active) = cet_far_shadow_active(level, transfer);
+    let ssp = read reg SSP : bits<64>;
+    expand cet_far_check_frame_alignment(ssp, active);
+    expand cet_far_read_frame(ssp, cs, lip, active) -> (next_ssp, after);
+    expand cet_far_check_restored_ssp(next_ssp, to64, active);
+}
+
+fragment cet_far_commit_ssp(next_ssp: bits<64>, active: bits<1>) {
+    when active {
+        write reg SSP <- next_ssp : bits<64>;
+    }
+}
+
+fragment cet_far_supervisor_ssp(level: bits<8>) -> (ssp) {
+    let level0 = cmp eq(level, (const 0 : bits<8>));
+    let level1 = cmp eq(level, (const 1 : bits<8>));
+    let pl0 = read reg IA32_PL0_SSP : bits<64>;
+    let pl1 = read reg IA32_PL1_SSP : bits<64>;
+    let pl2 = read reg IA32_PL2_SSP : bits<64>;
+    let pl12 = select(level1, pl1, pl2);
+    let ssp = select(level0, pl0, pl12);
+}
+
+// A more-privileged CALL first acquires the destination token. A fault
+// while writing its record leaves the token busy and the old SSP current.
+fragment cet_far_call_switch(level: bits<8>, new_cpl: bits<8>, old_ss_dpl: bits<8>,
+                             old_cs: bits<16>, old_lip: bits<64>, ia32e: bits<1>,
+                             to64: bits<1>, transfer: bits<1>)
+                             -> (next_ssp, load_shadow, saved_pl3_ssp, save_pl3) {
+    let (source_active) = cet_far_shadow_active(level, transfer);
+    let (load_shadow) = cet_far_shadow_active(new_cpl, transfer);
+    let from_user = cmp eq(level, (const 3 : bits<8>));
+    let save_pl3 = binop and(source_active, from_user) : bits<1>;
+    let old_ssp = read reg SSP : bits<64>;
+    static if long_mode {
+        let (saved_pl3_ssp) = cet_canonicalize_cpuid_ssp(old_ssp);
+    } else {
+        let (canonical_pl3_ssp) = cet_canonicalize_cpuid_ssp(old_ssp);
+        let saved_pl3_ssp = select(ia32e, canonical_pl3_ssp, old_ssp);
+    }
+
+    let (token) = cet_far_supervisor_ssp(new_cpl);
+    let unaligned = cmp ne(token[2:0], (const 0 : bits<3>));
+    let source_supervisor_stack = cmp ne(old_ss_dpl, (const 3 : bits<8>));
+    let push_frame = binop and(load_shadow, source_supervisor_stack) : bits<1>;
+    let frame_bottom = binop sub(token, (const 24 : bits<64>)) : bits<64>;
+    let separate_regions = cmp ne(token[63:5], frame_bottom[63:5]);
+    // Intel SDM Vol. 1 §18.2.3 requires the aligned region when a frame is pushed.
+    let frame_crosses_region = binop and(source_supervisor_stack, separate_regions) : bits<1>;
+    let invalid = binop or(unaligned, frame_crosses_region) : bits<1>;
+    let bad = binop and(load_shadow, invalid) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault CET_FAR_SHADOW_STACK when bad code error;
+    expand cet_far_check_low_ssp(token, to64, load_shadow);
+    let busy_token = binop or(token, (const 1 : bits<64>)) : bits<64>;
+    opaque (observed) = cet_far_shadow_token_exchange_if(token, token, busy_token, new_cpl, to64, load_shadow) : bits<64>;
+    let mismatch = cmp ne(observed, token);
+    let bad_token = binop and(load_shadow, mismatch) : bits<1>;
+    fault CET_FAR_SHADOW_STACK when bad_token code error;
+
+    expand cet_far_write_frame(token, old_ssp, old_cs, old_lip, new_cpl, to64, push_frame) -> (frame_ssp);
+    let next_ssp = select(push_frame, frame_ssp, token);
+}
+
+fragment cet_far_commit_call_switch(next_ssp: bits<64>, load_shadow: bits<1>,
+                                    saved_pl3_ssp: bits<64>, save_pl3: bits<1>) {
+    when save_pl3 {
+        write reg IA32_PL3_SSP <- saved_pl3_ssp : bits<64>;
+    }
+    expand cet_far_commit_ssp(next_ssp, load_shadow);
+}
+
+// A far return to CPL 3 uses its saved pointer instead of reading a
+// CS:LIP:SSP record, but still verifies alignment of the active old stack.
+// The old supervisor token sits immediately after a popped record.
+fragment cet_far_ret_switch(level: bits<8>, destination: bits<8>, cs: bits<16>,
+                            lip: bits<64>, to64: bits<1>, transfer: bits<1>)
+                            -> (next_ssp, load_shadow, token_addr, release_token) {
+    let (release_token) = cet_far_shadow_active(level, transfer);
+    let (load_shadow) = cet_far_shadow_active(destination, transfer);
+    let to_user = cmp eq(destination, (const 3 : bits<8>));
+    let pop_frame = binop andnot(release_token, to_user) : bits<1>;
+    let ssp = read reg SSP : bits<64>;
+    expand cet_far_check_frame_alignment(ssp, release_token);
+    expand cet_far_read_frame(ssp, cs, lip, pop_frame) -> (previous, after);
+    let saved_pl3_ssp = read reg IA32_PL3_SSP : bits<64>;
+    let next_ssp = select(to_user, saved_pl3_ssp, previous);
+    expand cet_far_check_restored_ssp(next_ssp, to64, load_shadow);
+    let token_addr = select(pop_frame, after, ssp);
+}
+
+// Release uses the source supervisor privilege and address mode. A token
+// mismatch does not fault or alter its contents. Schedule this after the
+// earlier transfer checks, before committing any candidate register value.
+fragment cet_far_commit_ret_switch(level: bits<8>, next_ssp: bits<64>, load_shadow: bits<1>,
+                                   token_addr: bits<64>, release_token: bits<1>) {
+    static if long_mode {
+        let source64 = const 1 : bits<1>;
+    } else {
+        let source64 = const 0 : bits<1>;
+    }
+    let (token) = cet_far_addr_for_mode(token_addr, source64);
+    let busy_token = binop or(token, (const 1 : bits<64>)) : bits<64>;
+    opaque (observed) = cet_far_shadow_token_exchange_if(token, busy_token, token, level, source64, release_token) : bits<64>;
+    expand cet_far_commit_ssp(next_ssp, load_shadow);
+}

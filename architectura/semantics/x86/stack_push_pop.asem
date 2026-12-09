@@ -1,5 +1,35 @@
 language asem 1.0;
 module x86.stack_push_pop;
+import "privilege.asem";
+import "segmentation_arch.asem";
+import "apx_activation.asem";
+
+fault APX_STACK_UNALIGNED = "#GP" trigger alignment class fault;
+fault REX2_STACK_ALIGNMENT = "#AC" trigger alignment class fault;
+
+// APX-LEGACY-PUSH-POP uses the ordinary scalar stack access. Bochs checks
+// the starting address, alignment, and any split-page address in that order.
+fragment check_rex2_stack_address(address: bits<64>, last_byte: const) {
+    let code = const 0 : bits<32>;
+    // The shared canonical-address check models untagged linear addresses.
+    expand non_canonical(address) -> (first_bad);
+    fault SS_FAULT when first_bad code code;
+
+    expand current_privilege() -> (cpl);
+    let user = cmp eq(cpl, (const 3 : bits<16>));
+    let cr0 = read reg CR0 : bits<64>;
+    let control = read reg RFLAGS_CONTROL : bits<64>;
+    let enabled = binop and(cr0[CR0.AM], control[RFLAGS_CONTROL.AC]) : bits<1>;
+    let checked = binop and(enabled, user) : bits<1>;
+    let offset = binop and(address, (const last_byte : bits<64>)) : bits<64>;
+    let misaligned = cmp ne(offset, (const 0 : bits<64>));
+    let alignment_fault = binop and(checked, misaligned) : bits<1>;
+    fault REX2_STACK_ALIGNMENT when alignment_fault code code;
+
+    let last = binop add(address, (const last_byte : bits<64>)) : bits<64>;
+    expand non_canonical(last) -> (last_bad);
+    fault SS_FAULT when last_bad code code;
+}
 
 // PUSH/POP migrated from the shared Pattern::Push and Pattern::Pop routes.
 //
@@ -17,11 +47,18 @@ module x86.stack_push_pop;
 // already declare are the same widths `dst_width` reports, which is why the
 // forms need no change.
 
-template push() {
+template push(rex2: width) {
+    static if rex2 {
+        expand require_apx();
+    }
     let value = read operand 0 : bits<dst_width>;
     let sp = read reg stack_pointer : bits<addr_width>;
     let slot = const shr(dst_width, 3) : bits<addr_width>;
     let new_sp = binop sub(sp, slot) : bits<addr_width>;
+    static if rex2 {
+        let address = zext(new_sp) : bits<64>;
+        expand check_rex2_stack_address(address, sub(shr(dst_width, 3), 1));
+    }
     store(new_sp, value);
     write reg stack_pointer <- new_sp : bits<addr_width>;
     finish fallthrough;
@@ -30,8 +67,15 @@ template push() {
 // POP loads through the *old* stack pointer and only then advances it, and the
 // destination is written last: `POP rsp` must end with the loaded value, not
 // with the incremented pointer.
-template pop() {
+template pop(rex2: width) {
+    static if rex2 {
+        expand require_apx();
+    }
     let sp = read reg stack_pointer : bits<addr_width>;
+    static if rex2 {
+        let address = zext(sp) : bits<64>;
+        expand check_rex2_stack_address(address, sub(shr(dst_width, 3), 1));
+    }
     let value = load(sp) : bits<dst_width>;
     let slot = const shr(dst_width, 3) : bits<addr_width>;
     let new_sp = binop add(sp, slot) : bits<addr_width>;
@@ -43,8 +87,212 @@ template pop() {
 // Note: For `POP [rsp + disp]`, `WriteOp(0)` evaluates the memory operand's
 // effective address using the post-increment `stack_pointer`, so `new_sp` must
 // be written before `write operand 0` in the current `WriteOp` contract.
-program PUSH route "PUSH" = push();
-program POP @allow(fault_after_commit) route "POP" = pop();
+program PUSH route "PUSH" = push(0);
+program POP @allow(fault_after_commit) route "POP" = pop(0);
+
+// APX §9.2 and §9.4 define the W=1 hint with the same stack behavior as
+// 64-bit register PUSH and POP. W=0, including the 16-bit form, also needs APX.
+program PUSH_REX2 route "PUSH_REX2" = push(1);
+program POP_REX2 @allow(fault_after_commit) route "POP_REX2" = pop(1);
+program PUSHP route "PUSHP" = push(1);
+program POPP @allow(fault_after_commit) route "POPP" = pop(1);
+
+fragment apx_stack_pair_address(address: bits<64>) {
+    let error = const 0 : bits<32>;
+    let unaligned = cmp ne(address[3:0], (const 0 : bits<4>));
+    fault APX_STACK_UNALIGNED when unaligned code error;
+    // The shared canonical-address check models untagged linear addresses.
+    expand non_canonical(address) -> (noncanonical);
+    fault SS_FAULT when noncanonical code error;
+}
+
+// Intel APX §9 and QEMU stage both halves in one ordinary 16-byte access.
+// The PPX hint on PUSH2P and POP2P leaves architectural state unchanged
+// relative to the corresponding instructions without the hint.
+template apx_push_pair() {
+    expand require_apx();
+    let first = read operand 0 : bits<64>;
+    let second = read operand 1 : bits<64>;
+    let sp = read reg stack_pointer : bits<64>;
+    let new_sp = binop sub(sp, (const 16 : bits<64>)) : bits<64>;
+    expand apx_stack_pair_address(new_sp);
+    let low = zext(second) : bits<128>;
+    let image = vec_insert(low, first, 1);
+    store(new_sp, image);
+    write reg stack_pointer <- new_sp : bits<64>;
+    finish fallthrough;
+}
+
+template apx_pop_pair() {
+    expand require_apx();
+    let sp = read reg stack_pointer : bits<64>;
+    expand apx_stack_pair_address(sp);
+    let image = load(sp) : bits<128>;
+    let new_sp = binop add(sp, (const 16 : bits<64>)) : bits<64>;
+    write operand 0 <- image[63:0];
+    write operand 1 <- image[127:64];
+    write reg stack_pointer <- new_sp : bits<64>;
+    finish fallthrough;
+}
+
+program PUSH2 route "PUSH2" = apx_push_pair();
+program PUSH2P route "PUSH2P" = apx_push_pair();
+program POP2 @allow(fault_after_commit) route "POP2" = apx_pop_pair();
+program POP2P @allow(fault_after_commit) route "POP2P" = apx_pop_pair();
+
+form PUSH2_R64_R64 for PUSH2 {
+    decoder "APX_PUSH2";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH2P_R64_R64 for PUSH2P {
+    decoder "APX_PUSH2P";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form POP2_R64_R64 for POP2 {
+    decoder "APX_POP2";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 write reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POP2P_R64_R64 for POP2P {
+    decoder "APX_POP2P";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 write reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+
+form PUSH_REX2_R16 for PUSH_REX2 {
+    decoder "APX_PUSH_R16";
+    family legacy;
+    modes(64);
+    features(apx_f);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<16>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSH_REX2_R64 for PUSH_REX2 {
+    decoder "APX_PUSH_R64";
+    family legacy;
+    modes(64);
+    features(apx_f);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form PUSHP_R64 for PUSHP {
+    decoder "APX_PUSHP";
+    family legacy;
+    modes(64);
+    features(apx_f);
+    lowering stack_push;
+    operand 0 read reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory write;
+    memory implicit "STACK" write may_fault may_alias nonatomic;
+}
+form POP_REX2_R16 for POP_REX2 {
+    decoder "APX_POP_R16";
+    family legacy;
+    modes(64);
+    features(apx_f);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POP_REX2_R64 for POP_REX2 {
+    decoder "APX_POP_R64";
+    family legacy;
+    modes(64);
+    features(apx_f);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
+form POPP_R64 for POPP {
+    decoder "APX_POPP";
+    family legacy;
+    modes(64);
+    features(apx_f);
+    lowering stack_pop;
+    operand 0 write reg gpr : bits<64>;
+    implicit "RSP" reg read_write gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "STACK" memory read;
+    memory implicit "STACK" read may_fault may_alias nonatomic;
+}
 
 // The general-purpose register, r/m, and immediate encodings.  The segment
 // register pushes/pops (`Pushw_ES`, `Popd_DS`, ...) are not admitted here: their

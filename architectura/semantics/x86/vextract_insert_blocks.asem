@@ -1,11 +1,12 @@
 language asem 1.0;
 module x86.vextract_insert_blocks;
+import "avx_activation.asem";
 
 // Explicit AVX-512 block extract/insert programs, originally ported from the
 // `vextract_block!` and `vinsert_block!` definitions in
 // archsem-x86/src/programs.rs.
 //
-// Two properties the original port dropped are modelled here.
+// The block index, destination mask and memory fault policy are independent.
 //
 //  1. The block index is imm8 taken modulo the number of blocks the operand
 //     actually holds: for a 128-bit block that is imm8[0] at VL=256 and
@@ -32,6 +33,7 @@ module x86.vextract_insert_blocks;
 //     present but read-only page under masked-off elements only.
 
 template vextract_block(block: width, elem_bits: width) {
+    expand avx_require_state(1);
     static if operand_is_memory(0) {
         let address = effective_address operand 0;
         probe_write(address) : bits<block>;
@@ -62,8 +64,9 @@ template vextract_block(block: width, elem_bits: width) {
     }
 }
 
-// VINSERT's destination is always a register, so it needs no memory branch.
+// E6NF reads the entire memory source independently of the destination mask.
 template vinsert_block(block: width, elem_bits: width) {
+    expand avx_require_state(1);
     let dst  = read operand 1 : bits<operand_width(0)>;
     let elem = read operand 2 : bits<block>;
     let dst  = vec_insert(
@@ -83,8 +86,10 @@ template vinsert_block(block: width, elem_bits: width) {
 // two or four blocks the field width is blocks/2 and the field mask
 // blocks-1, and `block div (blocks/2)` is 1 exactly for the SRC2 half.
 // EVEX.b replicates one SRC2 element before selection; `{k1}{z}` predicates
-// the destination at the instruction's element width.
+// the destination at the instruction's element width. E4NF reads SRC2
+// independently of the mask.
 template vshuf_blocks(elem_bits: width, elem_log2: width) {
+    expand avx_require_state(1);
     let src1 = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
         let scalar = read operand 2 : bits<elem_bits>;
@@ -143,6 +148,10 @@ form VEXTRACTF32X4_XMMM128_YMM for VEXTRACTF32X4 {
     family evex;
     modes(32, 64);
     features(avx512f, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<256>;
@@ -157,6 +166,10 @@ form VEXTRACTF32X4_XMMM128_ZMM for VEXTRACTF32X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<512>;
@@ -171,6 +184,10 @@ form VEXTRACTF32X8_YMMM256_ZMM for VEXTRACTF32X8 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<512>;
@@ -185,6 +202,10 @@ form VEXTRACTI32X4_XMMM128_YMM for VEXTRACTI32X4 {
     family evex;
     modes(32, 64);
     features(avx512f, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<256>;
@@ -199,6 +220,10 @@ form VEXTRACTI32X4_XMMM128_ZMM for VEXTRACTI32X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<512>;
@@ -213,6 +238,10 @@ form VEXTRACTI32X8_YMMM256_ZMM for VEXTRACTI32X8 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<512>;
@@ -227,6 +256,10 @@ form VINSERTF32X4_YMM_XMMM128 for VINSERTF32X4 {
     family evex;
     modes(32, 64);
     features(avx512f, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -243,6 +276,10 @@ form VEXTRACTF64X2_XMMM128_YMM for VEXTRACTF64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<256>;
@@ -257,6 +294,10 @@ form VEXTRACTF64X2_XMMM128_ZMM for VEXTRACTF64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<512>;
@@ -271,6 +312,10 @@ form VEXTRACTF64X4_YMMM256_ZMM for VEXTRACTF64X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<512>;
@@ -285,6 +330,10 @@ form VEXTRACTI64X2_XMMM128_YMM for VEXTRACTI64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<256>;
@@ -299,6 +348,10 @@ form VEXTRACTI64X2_XMMM128_ZMM for VEXTRACTI64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<512>;
@@ -313,6 +366,10 @@ form VEXTRACTI64X4_YMMM256_ZMM for VEXTRACTI64X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_extract;
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<512>;
@@ -327,6 +384,10 @@ form VINSERTF64X2_YMM_XMMM128 for VINSERTF64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -343,6 +404,10 @@ form VINSERTF64X2_ZMM_XMMM128 for VINSERTF64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -359,6 +424,10 @@ form VINSERTF64X4_ZMM_YMMM256 for VINSERTF64X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -375,6 +444,10 @@ form VINSERTI64X2_YMM_XMMM128 for VINSERTI64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -391,6 +464,10 @@ form VINSERTI64X2_ZMM_XMMM128 for VINSERTI64X2 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -407,6 +484,10 @@ form VINSERTI64X4_ZMM_YMMM256 for VINSERTI64X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -423,6 +504,10 @@ form VINSERTF32X4_ZMM_XMMM128 for VINSERTF32X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -439,6 +524,10 @@ form VINSERTF32X8_ZMM_YMMM256 for VINSERTF32X8 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -455,6 +544,10 @@ form VINSERTI32X4_YMM_XMMM128 for VINSERTI32X4 {
     family evex;
     modes(32, 64);
     features(avx512f, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -471,6 +564,10 @@ form VINSERTI32X4_ZMM_XMMM128 for VINSERTI32X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -487,6 +584,10 @@ form VINSERTI32X8_ZMM_YMMM256 for VINSERTI32X8 {
     family evex;
     modes(32, 64);
     features(avx512dq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_insert;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -503,6 +604,10 @@ form VSHUFF32X4_YMM for VSHUFF32X4 {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -519,6 +624,10 @@ form VSHUFF32X4_ZMM for VSHUFF32X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -534,6 +643,10 @@ form VSHUFF64X2_YMM for VSHUFF64X2 {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -550,6 +663,10 @@ form VSHUFF64X2_ZMM for VSHUFF64X2 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -565,6 +682,10 @@ form VSHUFI32X4_YMM for VSHUFI32X4 {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -581,6 +702,10 @@ form VSHUFI32X4_ZMM for VSHUFI32X4 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -596,6 +721,10 @@ form VSHUFI64X2_YMM for VSHUFI64X2 {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -612,6 +741,10 @@ form VSHUFI64X2_ZMM for VSHUFI64X2 {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_block_shuffle;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;

@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.palignr;
+import "avx_activation.asem";
 
 // PALIGNR and VPALIGNR: byte-align the concatenation of src1 and src2 within
 // each 128-bit lane. This is the declarative form of the 13-slot `palignr!`
@@ -7,6 +8,8 @@ module x86.palignr;
 // retains the original immediate arithmetic and source ordering.
 
 template palignr_sse() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src1 = read operand 0 : bits<128>;
     let src2 = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -39,7 +42,9 @@ template palignr_sse() {
     finish fallthrough;
 }
 
-template palignr_avx() {
+// EVEX E4NF.nb accesses the full memory source regardless of the write mask.
+template palignr_avx(evex: width) {
+    expand avx_require_state(evex);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -73,7 +78,8 @@ template palignr_avx() {
 }
 
 program PALIGNR route "PALIGNR" = palignr_sse();
-program VPALIGNR route "VPALIGNR" = palignr_avx();
+program VPALIGNR route "VPALIGNR" = palignr_avx(0);
+program VPALIGNR_EVEX route "VPALIGNR.evex" = palignr_avx(1);
 
 form PALIGNR_XMM_XMMM128_IMM8 for PALIGNR {
     decoder "Palignr_xmm_xmmm128_imm8";
@@ -84,6 +90,11 @@ form PALIGNR_XMM_XMMM128_IMM8 for PALIGNR {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VPALIGNR_XMM_XMM_XMMM128_IMM8 for VPALIGNR {
     decoder "VEX_Vpalignr_xmm_xmm_xmmm128_imm8";
@@ -95,6 +106,12 @@ form VPALIGNR_XMM_XMM_XMMM128_IMM8 for VPALIGNR {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPALIGNR_YMM_YMM_YMMM256_IMM8 for VPALIGNR {
     decoder "VEX_Vpalignr_ymm_ymm_ymmm256_imm8";
@@ -106,8 +123,14 @@ form VPALIGNR_YMM_YMM_YMMM256_IMM8 for VPALIGNR {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPALIGNR_XMM_K1Z_XMM_XMMM128_IMM8 for VPALIGNR {
+form VPALIGNR_XMM_K1Z_XMM_XMMM128_IMM8 for VPALIGNR_EVEX {
     decoder "EVEX_Vpalignr_xmm_k1z_xmm_xmmm128_imm8";
     family evex;
     modes(32, 64);
@@ -120,8 +143,12 @@ form VPALIGNR_XMM_K1Z_XMM_XMMM128_IMM8 for VPALIGNR {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPALIGNR_YMM_K1Z_YMM_YMMM256_IMM8 for VPALIGNR {
+form VPALIGNR_YMM_K1Z_YMM_YMMM256_IMM8 for VPALIGNR_EVEX {
     decoder "EVEX_Vpalignr_ymm_k1z_ymm_ymmm256_imm8";
     family evex;
     modes(32, 64);
@@ -134,8 +161,12 @@ form VPALIGNR_YMM_K1Z_YMM_YMMM256_IMM8 for VPALIGNR {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPALIGNR_ZMM_K1Z_ZMM_ZMMM512_IMM8 for VPALIGNR {
+form VPALIGNR_ZMM_K1Z_ZMM_ZMMM512_IMM8 for VPALIGNR_EVEX {
     decoder "EVEX_Vpalignr_zmm_k1z_zmm_zmmm512_imm8";
     family evex;
     modes(32, 64);
@@ -148,4 +179,8 @@ form VPALIGNR_ZMM_K1Z_ZMM_ZMMM512_IMM8 for VPALIGNR {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

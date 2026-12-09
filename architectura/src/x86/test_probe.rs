@@ -106,9 +106,10 @@ fn signed(value: u128, bits: u16) -> i128 {
 
 impl Probe {
     pub(crate) fn write_memory(&mut self, addr: u64, value: u128, bytes: u64) {
+        let value_bytes = value.to_le_bytes();
         for i in 0..bytes {
-            self.memory
-                .insert(addr.wrapping_add(i), (value >> (8 * i)) as u8);
+            let byte = value_bytes.get(i as usize).copied().unwrap_or(0);
+            self.memory.insert(addr.wrapping_add(i), byte);
         }
     }
     pub(crate) fn read_memory(&self, addr: u64, bytes: u64) -> Option<u128> {

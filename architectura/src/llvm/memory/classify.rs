@@ -212,6 +212,7 @@ pub(crate) fn classify_atomic_event<V>(
     let descriptor_supported = descriptor.kind == expected_kind
         && descriptor.bindings == MemoryEventBindings::ABSENT
         && descriptor.false_status == FalseStatusValue::NotApplicable
+        && !descriptor.writeback_on_failure
         && if expected_kind == MemoryEventKind::CompareExchange {
             matches!(
                 descriptor.compare_exchange_failure_ordering,

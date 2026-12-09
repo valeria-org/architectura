@@ -1,13 +1,17 @@
 language asem 1.0;
 module x86.avx_fixed_shifts;
+import "avx_activation.asem";
 
 // Exact translations of the explicit AVX/EVEX packed fixed-shift streams in
 // archsem-x86/src/programs.rs.  The count path deliberately keeps both the
 // immediate and vector-count forms: the latter is the decoded source shape
 // used by the existing handwritten stream.  Arithmetic shifts use the sign
 // fill candidate for out-of-range counts; logical shifts use zero.
+// The m128 count is always read in full, even with an all-zero EVEX mask.
+// With an immediate count, EVEX can suppress inactive data-source elements.
 
-template avx_packed_shift<Op: binop>(elem_bits: width, log2_lanes: width, sign_shift: width) {
+template avx_packed_shift<Op: binop>(elem_bits: width, log2_lanes: width, sign_shift: width, evex: width) {
+    expand avx_require_state(evex);
     static if has_broadcast {
         let scalar = read operand 1 : bits<elem_bits>;
         let source = vec_broadcast(scalar)
@@ -47,7 +51,8 @@ template avx_packed_shift<Op: binop>(elem_bits: width, log2_lanes: width, sign_s
     finish fallthrough;
 }
 
-template avx_packed_shift_arithmetic(elem_bits: width, log2_lanes: width, sign_shift: width) {
+template avx_packed_shift_arithmetic(elem_bits: width, log2_lanes: width, sign_shift: width, evex: width) {
+    expand avx_require_state(evex);
     static if has_broadcast {
         let scalar = read operand 1 : bits<elem_bits>;
         let source = vec_broadcast(scalar)
@@ -87,7 +92,8 @@ template avx_packed_shift_arithmetic(elem_bits: width, log2_lanes: width, sign_s
     finish fallthrough;
 }
 
-template avx_byte_shift_dq<Op: binop>() {
+template avx_byte_shift_dq<Op: binop>(evex: width) {
+    expand avx_require_state(evex);
     let source = read operand 1 : bits<operand_width(0)>;
     let shift_bits = const mul(imm_of_operand(2), 8) : bits<128>;
     let lane_width = const 128 : bits<128>;
@@ -105,17 +111,27 @@ template avx_byte_shift_dq<Op: binop>() {
     finish fallthrough;
 }
 
-program VPSLLW route "VPSLLW" = avx_packed_shift<shl>(16, 4, 15);
-program VPSLLD route "VPSLLD" = avx_packed_shift<shl>(32, 5, 31);
-program VPSLLQ route "VPSLLQ" = avx_packed_shift<shl>(64, 6, 63);
-program VPSRLW route "VPSRLW" = avx_packed_shift<lshr>(16, 4, 15);
-program VPSRLD route "VPSRLD" = avx_packed_shift<lshr>(32, 5, 31);
-program VPSRLQ route "VPSRLQ" = avx_packed_shift<lshr>(64, 6, 63);
-program VPSRAW route "VPSRAW" = avx_packed_shift_arithmetic(16, 4, 15);
-program VPSRAD route "VPSRAD" = avx_packed_shift_arithmetic(32, 5, 31);
-program VPSRAQ route "VPSRAQ" = avx_packed_shift_arithmetic(64, 6, 63);
-program VPSLLDQ route "VPSLLDQ" = avx_byte_shift_dq<shl>();
-program VPSRLDQ route "VPSRLDQ" = avx_byte_shift_dq<lshr>();
+program VPSLLW route "VPSLLW" = avx_packed_shift<shl>(16, 4, 15, 0);
+program VPSLLW_EVEX route "VPSLLW.evex" = avx_packed_shift<shl>(16, 4, 15, 1);
+program VPSLLD route "VPSLLD" = avx_packed_shift<shl>(32, 5, 31, 0);
+program VPSLLD_EVEX route "VPSLLD.evex" = avx_packed_shift<shl>(32, 5, 31, 1);
+program VPSLLQ route "VPSLLQ" = avx_packed_shift<shl>(64, 6, 63, 0);
+program VPSLLQ_EVEX route "VPSLLQ.evex" = avx_packed_shift<shl>(64, 6, 63, 1);
+program VPSRLW route "VPSRLW" = avx_packed_shift<lshr>(16, 4, 15, 0);
+program VPSRLW_EVEX route "VPSRLW.evex" = avx_packed_shift<lshr>(16, 4, 15, 1);
+program VPSRLD route "VPSRLD" = avx_packed_shift<lshr>(32, 5, 31, 0);
+program VPSRLD_EVEX route "VPSRLD.evex" = avx_packed_shift<lshr>(32, 5, 31, 1);
+program VPSRLQ route "VPSRLQ" = avx_packed_shift<lshr>(64, 6, 63, 0);
+program VPSRLQ_EVEX route "VPSRLQ.evex" = avx_packed_shift<lshr>(64, 6, 63, 1);
+program VPSRAW route "VPSRAW" = avx_packed_shift_arithmetic(16, 4, 15, 0);
+program VPSRAW_EVEX route "VPSRAW.evex" = avx_packed_shift_arithmetic(16, 4, 15, 1);
+program VPSRAD route "VPSRAD" = avx_packed_shift_arithmetic(32, 5, 31, 0);
+program VPSRAD_EVEX route "VPSRAD.evex" = avx_packed_shift_arithmetic(32, 5, 31, 1);
+program VPSRAQ route "VPSRAQ" = avx_packed_shift_arithmetic(64, 6, 63, 1);
+program VPSLLDQ route "VPSLLDQ" = avx_byte_shift_dq<shl>(0);
+program VPSLLDQ_EVEX route "VPSLLDQ.evex" = avx_byte_shift_dq<shl>(1);
+program VPSRLDQ route "VPSRLDQ" = avx_byte_shift_dq<lshr>(0);
+program VPSRLDQ_EVEX route "VPSRLDQ.evex" = avx_byte_shift_dq<lshr>(1);
 
 form VPSLLW_XMM_XMM_IMM8 for VPSLLW {
     decoder "VEX_Vpsllw_xmm_xmm_imm8";
@@ -123,6 +139,10 @@ form VPSLLW_XMM_XMM_IMM8 for VPSLLW {
     modes(32, 64);
     // VEX.128 fixed shifts are AVX; only the 256-bit forms need AVX2.
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -134,6 +154,10 @@ form VPSLLW_YMM_YMM_IMM8 for VPSLLW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -145,6 +169,10 @@ form VPSRLW_XMM_XMM_IMM8 for VPSRLW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -156,17 +184,25 @@ form VPSRLW_YMM_YMM_IMM8 for VPSRLW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSRLW_XMM_K1Z_XMMM128_IMM8 for VPSRLW {
+form EVEX_VPSRLW_XMM_K1Z_XMMM128_IMM8 for VPSRLW_EVEX {
     decoder "EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -176,11 +212,15 @@ form EVEX_VPSRLW_XMM_K1Z_XMMM128_IMM8 for VPSRLW {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLW_YMM_K1Z_YMMM256_IMM8 for VPSRLW {
+form EVEX_VPSRLW_YMM_K1Z_YMMM256_IMM8 for VPSRLW_EVEX {
     decoder "EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -190,11 +230,15 @@ form EVEX_VPSRLW_YMM_K1Z_YMMM256_IMM8 for VPSRLW {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLW_ZMM_K1Z_ZMMM512_IMM8 for VPSRLW {
+form EVEX_VPSRLW_ZMM_K1Z_ZMMM512_IMM8 for VPSRLW_EVEX {
     decoder "EVEX_Vpsrlw_zmm_k1z_zmmm512_imm8";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -209,6 +253,10 @@ form VPSRAW_XMM_XMM_IMM8 for VPSRAW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -220,17 +268,25 @@ form VPSRAW_YMM_YMM_IMM8 for VPSRAW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSRAW_XMM_K1Z_XMMM128_IMM8 for VPSRAW {
+form EVEX_VPSRAW_XMM_K1Z_XMMM128_IMM8 for VPSRAW_EVEX {
     decoder "EVEX_Vpsraw_xmm_k1z_xmmm128_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -240,11 +296,15 @@ form EVEX_VPSRAW_XMM_K1Z_XMMM128_IMM8 for VPSRAW {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAW_YMM_K1Z_YMMM256_IMM8 for VPSRAW {
+form EVEX_VPSRAW_YMM_K1Z_YMMM256_IMM8 for VPSRAW_EVEX {
     decoder "EVEX_Vpsraw_ymm_k1z_ymmm256_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -254,11 +314,15 @@ form EVEX_VPSRAW_YMM_K1Z_YMMM256_IMM8 for VPSRAW {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAW_ZMM_K1Z_ZMMM512_IMM8 for VPSRAW {
+form EVEX_VPSRAW_ZMM_K1Z_ZMMM512_IMM8 for VPSRAW_EVEX {
     decoder "EVEX_Vpsraw_zmm_k1z_zmmm512_imm8";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -268,11 +332,15 @@ form EVEX_VPSRAW_ZMM_K1Z_ZMMM512_IMM8 for VPSRAW {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLW_XMM_K1Z_XMMM128_IMM8 for VPSLLW {
+form EVEX_VPSLLW_XMM_K1Z_XMMM128_IMM8 for VPSLLW_EVEX {
     decoder "EVEX_Vpsllw_xmm_k1z_xmmm128_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -282,11 +350,15 @@ form EVEX_VPSLLW_XMM_K1Z_XMMM128_IMM8 for VPSLLW {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLW_YMM_K1Z_YMMM256_IMM8 for VPSLLW {
+form EVEX_VPSLLW_YMM_K1Z_YMMM256_IMM8 for VPSLLW_EVEX {
     decoder "EVEX_Vpsllw_ymm_k1z_ymmm256_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -296,11 +368,15 @@ form EVEX_VPSLLW_YMM_K1Z_YMMM256_IMM8 for VPSLLW {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLW_ZMM_K1Z_ZMMM512_IMM8 for VPSLLW {
+form EVEX_VPSLLW_ZMM_K1Z_ZMMM512_IMM8 for VPSLLW_EVEX {
     decoder "EVEX_Vpsllw_zmm_k1z_zmmm512_imm8";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -315,6 +391,10 @@ form VPSRLD_XMM_XMM_IMM8 for VPSRLD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -326,17 +406,25 @@ form VPSRLD_YMM_YMM_IMM8 for VPSRLD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSRLD_XMM_K1Z_XMMM128B32_IMM8 for VPSRLD {
+form EVEX_VPSRLD_XMM_K1Z_XMMM128B32_IMM8 for VPSRLD_EVEX {
     decoder "EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -348,11 +436,15 @@ form EVEX_VPSRLD_XMM_K1Z_XMMM128B32_IMM8 for VPSRLD {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLD_YMM_K1Z_YMMM256B32_IMM8 for VPSRLD {
+form EVEX_VPSRLD_YMM_K1Z_YMMM256B32_IMM8 for VPSRLD_EVEX {
     decoder "EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -364,11 +456,15 @@ form EVEX_VPSRLD_YMM_K1Z_YMMM256B32_IMM8 for VPSRLD {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSRLD {
+form EVEX_VPSRLD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSRLD_EVEX {
     decoder "EVEX_Vpsrld_zmm_k1z_zmmm512b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -385,6 +481,10 @@ form VPSRAD_XMM_XMM_IMM8 for VPSRAD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -396,17 +496,25 @@ form VPSRAD_YMM_YMM_IMM8 for VPSRAD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSRAD_XMM_K1Z_XMMM128B32_IMM8 for VPSRAD {
+form EVEX_VPSRAD_XMM_K1Z_XMMM128B32_IMM8 for VPSRAD_EVEX {
     decoder "EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -418,11 +526,15 @@ form EVEX_VPSRAD_XMM_K1Z_XMMM128B32_IMM8 for VPSRAD {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAD_YMM_K1Z_YMMM256B32_IMM8 for VPSRAD {
+form EVEX_VPSRAD_YMM_K1Z_YMMM256B32_IMM8 for VPSRAD_EVEX {
     decoder "EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -434,11 +546,15 @@ form EVEX_VPSRAD_YMM_K1Z_YMMM256B32_IMM8 for VPSRAD {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSRAD {
+form EVEX_VPSRAD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSRAD_EVEX {
     decoder "EVEX_Vpsrad_zmm_k1z_zmmm512b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -455,6 +571,10 @@ form EVEX_VPSRAQ_XMM_K1Z_XMMM128B64_IMM8 for VPSRAQ {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -471,6 +591,10 @@ form EVEX_VPSRAQ_YMM_K1Z_YMMM256B64_IMM8 for VPSRAQ {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -487,6 +611,10 @@ form EVEX_VPSRAQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSRAQ {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -503,6 +631,10 @@ form VPSLLD_XMM_XMM_IMM8 for VPSLLD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -514,17 +646,25 @@ form VPSLLD_YMM_YMM_IMM8 for VPSLLD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSLLD_XMM_K1Z_XMMM128B32_IMM8 for VPSLLD {
+form EVEX_VPSLLD_XMM_K1Z_XMMM128B32_IMM8 for VPSLLD_EVEX {
     decoder "EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -536,11 +676,15 @@ form EVEX_VPSLLD_XMM_K1Z_XMMM128B32_IMM8 for VPSLLD {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLD_YMM_K1Z_YMMM256B32_IMM8 for VPSLLD {
+form EVEX_VPSLLD_YMM_K1Z_YMMM256B32_IMM8 for VPSLLD_EVEX {
     decoder "EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -552,11 +696,15 @@ form EVEX_VPSLLD_YMM_K1Z_YMMM256B32_IMM8 for VPSLLD {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSLLD {
+form EVEX_VPSLLD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSLLD_EVEX {
     decoder "EVEX_Vpslld_zmm_k1z_zmmm512b32_imm8";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -573,6 +721,10 @@ form VPSRLQ_XMM_XMM_IMM8 for VPSRLQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -584,17 +736,25 @@ form VPSRLQ_YMM_YMM_IMM8 for VPSRLQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSRLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSRLQ {
+form EVEX_VPSRLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSRLQ_EVEX {
     decoder "EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -606,11 +766,15 @@ form EVEX_VPSRLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSRLQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSRLQ {
+form EVEX_VPSRLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSRLQ_EVEX {
     decoder "EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -622,11 +786,15 @@ form EVEX_VPSRLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSRLQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSRLQ {
+form EVEX_VPSRLQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSRLQ_EVEX {
     decoder "EVEX_Vpsrlq_zmm_k1z_zmmm512b64_imm8";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -643,6 +811,10 @@ form VPSRLDQ_XMM_XMM_IMM8 for VPSRLDQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -654,17 +826,25 @@ form VPSRLDQ_YMM_YMM_IMM8 for VPSRLDQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSRLDQ_XMM_XMMM128_IMM8 for VPSRLDQ {
+form EVEX_VPSRLDQ_XMM_XMMM128_IMM8 for VPSRLDQ_EVEX {
     decoder "EVEX_Vpsrldq_xmm_xmmm128_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -673,11 +853,15 @@ form EVEX_VPSRLDQ_XMM_XMMM128_IMM8 for VPSRLDQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLDQ_YMM_YMMM256_IMM8 for VPSRLDQ {
+form EVEX_VPSRLDQ_YMM_YMMM256_IMM8 for VPSRLDQ_EVEX {
     decoder "EVEX_Vpsrldq_ymm_ymmm256_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -686,11 +870,15 @@ form EVEX_VPSRLDQ_YMM_YMMM256_IMM8 for VPSRLDQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLDQ_ZMM_ZMMM512_IMM8 for VPSRLDQ {
+form EVEX_VPSRLDQ_ZMM_ZMMM512_IMM8 for VPSRLDQ_EVEX {
     decoder "EVEX_Vpsrldq_zmm_zmmm512_imm8";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -704,6 +892,10 @@ form VPSLLQ_XMM_XMM_IMM8 for VPSLLQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -715,17 +907,25 @@ form VPSLLQ_YMM_YMM_IMM8 for VPSLLQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSLLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSLLQ {
+form EVEX_VPSLLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSLLQ_EVEX {
     decoder "EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -737,11 +937,15 @@ form EVEX_VPSLLQ_XMM_K1Z_XMMM128B64_IMM8 for VPSLLQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSLLQ {
+form EVEX_VPSLLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSLLQ_EVEX {
     decoder "EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -753,11 +957,15 @@ form EVEX_VPSLLQ_YMM_K1Z_YMMM256B64_IMM8 for VPSLLQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSLLQ {
+form EVEX_VPSLLQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPSLLQ_EVEX {
     decoder "EVEX_Vpsllq_zmm_k1z_zmmm512b64_imm8";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -774,6 +982,10 @@ form VPSLLDQ_XMM_XMM_IMM8 for VPSLLDQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -785,17 +997,25 @@ form VPSLLDQ_YMM_YMM_IMM8 for VPSLLDQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read imm any : bits<8>;
 }
 
-form EVEX_VPSLLDQ_XMM_XMMM128_IMM8 for VPSLLDQ {
+form EVEX_VPSLLDQ_XMM_XMMM128_IMM8 for VPSLLDQ_EVEX {
     decoder "EVEX_Vpslldq_xmm_xmmm128_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -804,11 +1024,15 @@ form EVEX_VPSLLDQ_XMM_XMMM128_IMM8 for VPSLLDQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLDQ_YMM_YMMM256_IMM8 for VPSLLDQ {
+form EVEX_VPSLLDQ_YMM_YMMM256_IMM8 for VPSLLDQ_EVEX {
     decoder "EVEX_Vpslldq_ymm_ymmm256_imm8";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -817,11 +1041,15 @@ form EVEX_VPSLLDQ_YMM_YMMM256_IMM8 for VPSLLDQ {
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLDQ_ZMM_ZMMM512_IMM8 for VPSLLDQ {
+form EVEX_VPSLLDQ_ZMM_ZMMM512_IMM8 for VPSLLDQ_EVEX {
     decoder "EVEX_Vpslldq_zmm_zmmm512_imm8";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -835,6 +1063,10 @@ form VPSRLW_XMM_XMM_XMMM128 for VPSRLW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -846,17 +1078,25 @@ form VPSRLW_YMM_YMM_XMMM128 for VPSRLW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSRLW_XMM_K1Z_XMM_XMMM128 for VPSRLW {
+form EVEX_VPSRLW_XMM_K1Z_XMM_XMMM128 for VPSRLW_EVEX {
     decoder "EVEX_Vpsrlw_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -865,11 +1105,15 @@ form EVEX_VPSRLW_XMM_K1Z_XMM_XMMM128 for VPSRLW {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLW_YMM_K1Z_YMM_XMMM128 for VPSRLW {
+form EVEX_VPSRLW_YMM_K1Z_YMM_XMMM128 for VPSRLW_EVEX {
     decoder "EVEX_Vpsrlw_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -878,11 +1122,15 @@ form EVEX_VPSRLW_YMM_K1Z_YMM_XMMM128 for VPSRLW {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLW_ZMM_K1Z_ZMM_XMMM128 for VPSRLW {
+form EVEX_VPSRLW_ZMM_K1Z_ZMM_XMMM128 for VPSRLW_EVEX {
     decoder "EVEX_Vpsrlw_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -896,6 +1144,10 @@ form VPSRLD_XMM_XMM_XMMM128 for VPSRLD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -907,17 +1159,25 @@ form VPSRLD_YMM_YMM_XMMM128 for VPSRLD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSRLD_XMM_K1Z_XMM_XMMM128 for VPSRLD {
+form EVEX_VPSRLD_XMM_K1Z_XMM_XMMM128 for VPSRLD_EVEX {
     decoder "EVEX_Vpsrld_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -926,11 +1186,15 @@ form EVEX_VPSRLD_XMM_K1Z_XMM_XMMM128 for VPSRLD {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLD_YMM_K1Z_YMM_XMMM128 for VPSRLD {
+form EVEX_VPSRLD_YMM_K1Z_YMM_XMMM128 for VPSRLD_EVEX {
     decoder "EVEX_Vpsrld_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -939,11 +1203,15 @@ form EVEX_VPSRLD_YMM_K1Z_YMM_XMMM128 for VPSRLD {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLD_ZMM_K1Z_ZMM_XMMM128 for VPSRLD {
+form EVEX_VPSRLD_ZMM_K1Z_ZMM_XMMM128 for VPSRLD_EVEX {
     decoder "EVEX_Vpsrld_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -957,6 +1225,10 @@ form VPSRLQ_XMM_XMM_XMMM128 for VPSRLQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -968,17 +1240,25 @@ form VPSRLQ_YMM_YMM_XMMM128 for VPSRLQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSRLQ_XMM_K1Z_XMM_XMMM128 for VPSRLQ {
+form EVEX_VPSRLQ_XMM_K1Z_XMM_XMMM128 for VPSRLQ_EVEX {
     decoder "EVEX_Vpsrlq_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -987,11 +1267,15 @@ form EVEX_VPSRLQ_XMM_K1Z_XMM_XMMM128 for VPSRLQ {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLQ_YMM_K1Z_YMM_XMMM128 for VPSRLQ {
+form EVEX_VPSRLQ_YMM_K1Z_YMM_XMMM128 for VPSRLQ_EVEX {
     decoder "EVEX_Vpsrlq_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1000,11 +1284,15 @@ form EVEX_VPSRLQ_YMM_K1Z_YMM_XMMM128 for VPSRLQ {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRLQ_ZMM_K1Z_ZMM_XMMM128 for VPSRLQ {
+form EVEX_VPSRLQ_ZMM_K1Z_ZMM_XMMM128 for VPSRLQ_EVEX {
     decoder "EVEX_Vpsrlq_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1018,6 +1306,10 @@ form VPSRAW_XMM_XMM_XMMM128 for VPSRAW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1029,17 +1321,25 @@ form VPSRAW_YMM_YMM_XMMM128 for VPSRAW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSRAW_XMM_K1Z_XMM_XMMM128 for VPSRAW {
+form EVEX_VPSRAW_XMM_K1Z_XMM_XMMM128 for VPSRAW_EVEX {
     decoder "EVEX_Vpsraw_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1048,11 +1348,15 @@ form EVEX_VPSRAW_XMM_K1Z_XMM_XMMM128 for VPSRAW {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAW_YMM_K1Z_YMM_XMMM128 for VPSRAW {
+form EVEX_VPSRAW_YMM_K1Z_YMM_XMMM128 for VPSRAW_EVEX {
     decoder "EVEX_Vpsraw_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1061,11 +1365,15 @@ form EVEX_VPSRAW_YMM_K1Z_YMM_XMMM128 for VPSRAW {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAW_ZMM_K1Z_ZMM_XMMM128 for VPSRAW {
+form EVEX_VPSRAW_ZMM_K1Z_ZMM_XMMM128 for VPSRAW_EVEX {
     decoder "EVEX_Vpsraw_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1079,6 +1387,10 @@ form VPSRAD_XMM_XMM_XMMM128 for VPSRAD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1090,17 +1402,25 @@ form VPSRAD_YMM_YMM_XMMM128 for VPSRAD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSRAD_XMM_K1Z_XMM_XMMM128 for VPSRAD {
+form EVEX_VPSRAD_XMM_K1Z_XMM_XMMM128 for VPSRAD_EVEX {
     decoder "EVEX_Vpsrad_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1109,11 +1429,15 @@ form EVEX_VPSRAD_XMM_K1Z_XMM_XMMM128 for VPSRAD {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAD_YMM_K1Z_YMM_XMMM128 for VPSRAD {
+form EVEX_VPSRAD_YMM_K1Z_YMM_XMMM128 for VPSRAD_EVEX {
     decoder "EVEX_Vpsrad_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1122,11 +1446,15 @@ form EVEX_VPSRAD_YMM_K1Z_YMM_XMMM128 for VPSRAD {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSRAD_ZMM_K1Z_ZMM_XMMM128 for VPSRAD {
+form EVEX_VPSRAD_ZMM_K1Z_ZMM_XMMM128 for VPSRAD_EVEX {
     decoder "EVEX_Vpsrad_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1140,6 +1468,10 @@ form EVEX_VPSRAQ_XMM_K1Z_XMM_XMMM128 for VPSRAQ {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1153,6 +1485,10 @@ form EVEX_VPSRAQ_YMM_K1Z_YMM_XMMM128 for VPSRAQ {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1166,6 +1502,10 @@ form EVEX_VPSRAQ_ZMM_K1Z_ZMM_XMMM128 for VPSRAQ {
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_shift;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1179,6 +1519,10 @@ form VPSLLW_XMM_XMM_XMMM128 for VPSLLW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1190,17 +1534,25 @@ form VPSLLW_YMM_YMM_XMMM128 for VPSLLW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSLLW_XMM_K1Z_XMM_XMMM128 for VPSLLW {
+form EVEX_VPSLLW_XMM_K1Z_XMM_XMMM128 for VPSLLW_EVEX {
     decoder "EVEX_Vpsllw_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1209,11 +1561,15 @@ form EVEX_VPSLLW_XMM_K1Z_XMM_XMMM128 for VPSLLW {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLW_YMM_K1Z_YMM_XMMM128 for VPSLLW {
+form EVEX_VPSLLW_YMM_K1Z_YMM_XMMM128 for VPSLLW_EVEX {
     decoder "EVEX_Vpsllw_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1222,11 +1578,15 @@ form EVEX_VPSLLW_YMM_K1Z_YMM_XMMM128 for VPSLLW {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLW_ZMM_K1Z_ZMM_XMMM128 for VPSLLW {
+form EVEX_VPSLLW_ZMM_K1Z_ZMM_XMMM128 for VPSLLW_EVEX {
     decoder "EVEX_Vpsllw_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1240,6 +1600,10 @@ form VPSLLD_XMM_XMM_XMMM128 for VPSLLD {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1251,17 +1615,25 @@ form VPSLLD_YMM_YMM_XMMM128 for VPSLLD {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSLLD_XMM_K1Z_XMM_XMMM128 for VPSLLD {
+form EVEX_VPSLLD_XMM_K1Z_XMM_XMMM128 for VPSLLD_EVEX {
     decoder "EVEX_Vpslld_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1270,11 +1642,15 @@ form EVEX_VPSLLD_XMM_K1Z_XMM_XMMM128 for VPSLLD {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLD_YMM_K1Z_YMM_XMMM128 for VPSLLD {
+form EVEX_VPSLLD_YMM_K1Z_YMM_XMMM128 for VPSLLD_EVEX {
     decoder "EVEX_Vpslld_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1283,11 +1659,15 @@ form EVEX_VPSLLD_YMM_K1Z_YMM_XMMM128 for VPSLLD {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLD_ZMM_K1Z_ZMM_XMMM128 for VPSLLD {
+form EVEX_VPSLLD_ZMM_K1Z_ZMM_XMMM128 for VPSLLD_EVEX {
     decoder "EVEX_Vpslld_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -1301,6 +1681,10 @@ form VPSLLQ_XMM_XMM_XMMM128 for VPSLLQ {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1312,17 +1696,25 @@ form VPSLLQ_YMM_YMM_XMMM128 for VPSLLQ {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<128>;
 }
 
-form EVEX_VPSLLQ_XMM_K1Z_XMM_XMMM128 for VPSLLQ {
+form EVEX_VPSLLQ_XMM_K1Z_XMM_XMMM128 for VPSLLQ_EVEX {
     decoder "EVEX_Vpsllq_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -1331,11 +1723,15 @@ form EVEX_VPSLLQ_XMM_K1Z_XMM_XMMM128 for VPSLLQ {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLQ_YMM_K1Z_YMM_XMMM128 for VPSLLQ {
+form EVEX_VPSLLQ_YMM_K1Z_YMM_XMMM128 for VPSLLQ_EVEX {
     decoder "EVEX_Vpsllq_ymm_k1z_ymm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -1344,11 +1740,15 @@ form EVEX_VPSLLQ_YMM_K1Z_YMM_XMMM128 for VPSLLQ {
     memory operand 2 read may_fault may_alias nonatomic;
 }
 
-form EVEX_VPSLLQ_ZMM_K1Z_ZMM_XMMM128 for VPSLLQ {
+form EVEX_VPSLLQ_ZMM_K1Z_ZMM_XMMM128 for VPSLLQ_EVEX {
     decoder "EVEX_Vpsllq_zmm_k1z_zmm_xmmm128";
     family evex;
     modes(32, 64);
     features(avx512f);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering shift_left;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;

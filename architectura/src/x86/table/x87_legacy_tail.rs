@@ -132,10 +132,10 @@ pub(super) const ENTRIES: &[SemEntry] = &[
     SemEntry::native("FSTENV"),
     SemEntry::native("FNSTENV"),
     SemEntry::native("FLDENV"),
-    // BF16 converts + segment loads — opaque.
+    // BF16 conversions and dot product.
     SemEntry::native("VCVTNEPS2BF16"),
-    SemEntry::sys("VCVTNE2PS2BF16", &[]),
-    SemEntry::sys("VDPBF16PS", &[]),
+    SemEntry::native("VCVTNE2PS2BF16"),
+    SemEntry::native("VDPBF16PS"),
     // iced names XLAT/XLATB `XLATB`; the generated program loads one byte into AL.
     SemEntry::native("XLATB"),
     // Far pointer loads, generated from `semantics/x86/segmentation.asem` like

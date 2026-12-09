@@ -6,17 +6,18 @@ import "choices.asem";
 // Zhaoxin GMI "CCS" (Chinese Cryptography Standard) instructions:
 //   CCS_HASH     F3 0F A6 E8   SM3 hash (GB/T 32905 / GM/T 0004-2012)
 //   CCS_ENCRYPT  F3 0F A7 F0   SM4 block cipher (GB/T 32907 / GM/T 0002-2012)
-// Source: Zhaoxin "GMI 使用手册" rev 1.0 (2016-05-23) §1.1/§1.2 register tables and
-// §2 sample code. The iced codes `Ccs_*_16/_32/_64` differ only in address size.
+// Sources: Zhaoxin GMI Instruction Set Reference, March 2026, pp. 1–2 and
+// §§2.1–2.2, and the vendor's OpenSSL-ZX-GMI engine. The iced codes
+// `Ccs_*_16/_32/_64` differ only in address size.
 //
 // Default routes ("CCS_HASH", "CCS_ENCRYPT") are structured opaque boundaries; the
 // register updates the manual fixes from register inputs alone stay outside the
 // opaque. `OpaqueExpansion::crypto` selects the exact routes ("*.ir"): a REP loop
 // whose body performs exactly one SM3 compression or one SM4 block.
 //
-// What the manual does not document, and how it is modeled:
-//   * CCS_HASH with EBX != 0x20, or with EAX neither -1 nor a resumable byte count
-//     (EAX <=u ECX), and CCS_ENCRYPT with a control word that does not select SM4
+// Instruction model and remaining implementation details:
+//   * CCS_HASH with rBX != 0x20, or with rAX neither -1 nor a resumable byte count
+//     (rAX <=u rCX), and CCS_ENCRYPT with a control word that does not select SM4
 //     (bits 5:1 != 10000b), selects zero or several modes (bits 10:6 not one-hot;
 //     the Wikipedia summary calls several modes undefined), or requests MAC
 //     (bit 11: "MAC only for CBC and CFB", with no MAC output location given):
@@ -24,40 +25,30 @@ import "choices.asem";
 //     committed only when its predicate holds.
 //   * Choice keys (Vendor sub-range 9385-9392, all `implementation_defined scope
 //     machine_profile`):
-//       9385  SM3 digest at [rDI] is stored as big-endian words (GB/T 32905 byte
-//             string) = 1, or as little-endian 32-bit integers (VIA PHE §4.3
-//             convention that CCS_HASH's XSHA-shaped interface mirrors) = 0.
-//       9386  SM4 CTR counter step: 1 = VIA ACE convention (bytes 14..15 are a 16-bit
-//             big-endian counter, padlock guide §3.1), 0 = whole 128-bit big-endian
-//             counter + 1 (GB/T 17964 / SP 800-38A).
+//       9385  SM3 digest at [rDI]: 1 = documented big-endian 32-bit words,
+//             0 = alternate little-endian word profile.
+//       9386  SM4 CTR counter step: 1 = documented 16-bit big-endian counter
+//             (OpenSSL-ZX-GMI uses bytes 14..15), 0 = whole 128-bit counter.
 //       9387  CCS_HASH requires a 16-byte aligned rDI (#GP otherwise) as REP XSHA does
 //             (padlock guide §4.1); the GMI sample deliberately copies the digest into
 //             a 16-byte aligned buffer, but the table states no requirement.
 //       9388  CCS_HASH treats [rDI, rDI+128) as its PHE-style work buffer (the GMI
 //             sample allocates exactly 128 aligned bytes for a 32-byte digest):
 //             bytes 32..127 receive unspecified values.
-//   * IV / chaining state: the GMI table lists no EDX output. Each REP iteration
-//     re-reads [rDX] and writes the next sequential IV back to it, the contract
-//     Zhaoxin documents for its PadLock REP XCRYPT CBC/CFB/OFB/CTR ("EAX unchanged.
-//     The memory will contain the updated initialization vector"). The SM4 key is
-//     the 128-bit raw key at [rBX] ("EBX 指向 key"); the round keys are expanded in
-//     every iteration from that memory, as a restarted (interrupted) REP instruction
-//     must do anyway.
+//   * Each SM4 chaining iteration re-reads [rDX] and stores the updated IV as
+//     OpenSSL-ZX-GMI expects. The expanded route takes the 128-bit raw key at
+//     [rBX], as the vendor engine supplies it. The newer documentation also
+//     describes supplying reversed extended keys for decryption, with the
+//     key format selection and key reload state unspecified.
 //   * Data, key and IV words are big-endian byte strings as GB/T 32905/32907 define;
 //     SM3 message words are converted exactly as REP XSHA converts (padlock §4.1).
-//   * CCS_HASH padding mode (EAX = 0) follows REP XSHA: EAX counts bytes already
-//     hashed (VIA §4.1 resume protocol), ECX is the total byte count and is
-//     unchanged, the final iteration hashes the FIPS/GB-style padded tail (one or
-//     two compressions) and leaves EAX = ECX. Block mode (EAX = -1): ECX counts
-//     64-byte blocks and reaches 0; EAX unchanged.
-//   * Widths: SM3 EAX/EBX/ECX are 32-bit as in REP XSHA; rSI/rDI and every SM4
-//     pointer/count register follow the address size (REP XCRYPT, padlock §3.1).
-//     A register the manual leaves unchanged is never rewritten, so in long mode
-//     its upper half survives; written 32-bit values zero-extend as GPR writes do.
-//     CCS_ENCRYPT reads only EAX[11:0] as its control word: the 64-bit sample loads
-//     it with `movq 16(%rdx),%rax`, so wider bits are not interpreted.
-//   * Memory is addressed through the flat rSI/rDI/rBX/rDX offsets, as the string
-//     operations do for ES:rDI.
+//   * CCS_HASH padding mode (rAX = 0) leaves rCX as the total byte count and
+//     tracks progress in rAX. The last iteration hashes the padded tail and
+//     leaves rAX = rCX. Block mode (rAX = -1) counts 64-byte blocks in rCX.
+//     A zero count is a NOP in both SM3 modes and in SM4.
+//   * Implicit GPRs follow the address size. A written 32-bit value zero-extends
+//     in long mode. Both instructions use ES for their implicit addresses.
+//     This module currently models the flat address case.
 
 // CCS_HASH with a documented selection: SM3 over [rSI] chained through the
 // 32-byte digest at [rDI]. Register effects are modeled outside the boundary.
@@ -65,7 +56,7 @@ opaque intrinsic ccs_hash_sm3 {
     identity: "x86.zhaoxin.ccs_hash.sm3";
     revision: 0;
     reason: architecture_intrinsic;
-    // rSI, rDI, EAX, ECX, documented-selection predicate (no-op when 0).
+    // rSI, rDI, rAX, rCX, active documented selection.
     inputs: (address, address, value, value, predicate);
     outputs: ();
     registers: ();
@@ -132,14 +123,14 @@ opaque intrinsic ccs_hash_sm3 {
     };
 }
 
-// CCS_HASH outside the documented selections (EBX != 0x20, or EAX >u ECX with
-// EAX != -1). The manual defines no behaviour; every edge is unknown. Committed
+// CCS_HASH outside the documented selections (rBX != 0x20, or rAX >u rCX with
+// rAX != -1). The manual defines no behaviour; every edge is unknown. Committed
 // only when the predicate (last input) is 1, a no-op otherwise.
 opaque intrinsic ccs_hash_undocumented {
     identity: "x86.zhaoxin.ccs_hash.undocumented";
     revision: 0;
     reason: missing_semantic_model;
-    // EAX, EBX, ECX, rSI, rDI, predicate.
+    // rAX, rBX, rCX, rSI, rDI, predicate.
     inputs: (value, value, value, address, address, predicate);
     outputs: ();
     registers: (all_registers conservative_clobber);
@@ -288,150 +279,119 @@ opaque intrinsic ccs_encrypt_undocumented {
     };
 }
 
-// Reads CCS_HASH's inputs and classifies them. Binds eax/ebx/ecx (32-bit),
-// rsi/rdi (address size), block_mode, documented, undocumented.
-fragment CCS_HASH_SELECT() -> (eax, ebx, ecx, rsi, rdi, block_mode, documented, undocumented) {
-    let eax = read reg RAX : bits<32>;
-    let ebx = read reg RBX : bits<32>;
-    let ecx = read reg RCX : bits<32>;
+fragment ccs_hash_progress() -> (rax, rcx, block_mode) {
+    let rax = read reg RAX : bits<addr_width>;
+    let rcx = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let all_ones = unop not(zero) : bits<addr_width>;
+    let block_mode = cmp eq(rax, all_ones);
+}
+
+fragment CCS_HASH_SELECT() -> (rax, rbx, rcx, rsi, rdi, block_mode, run, undocumented) {
+    expand ccs_hash_progress() -> (rax, rcx, block_mode);
+    let rbx = read reg RBX : bits<addr_width>;
     let rsi = read reg RSI : bits<addr_width>;
     let rdi = read reg RDI : bits<addr_width>;
-    let sm3_function = const 32 : bits<32>;
-    let selected = cmp eq(ebx, sm3_function);
-    let all_ones = const 4294967295 : bits<32>;
-    let block_mode = cmp eq(eax, all_ones);
-    let resumable = cmp ule(eax, ecx);
+    let sm3_function = const 32 : bits<addr_width>;
+    let selected = cmp eq(rbx, sm3_function);
+    let resumable = cmp ule(rax, rcx);
     let mode_ok = binop or(block_mode, resumable) : bits<1>;
     let documented = binop and(selected, mode_ok) : bits<1>;
     let undocumented = unop not(documented) : bits<1>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(rcx, zero);
+    let run = binop and(documented, nonzero) : bits<1>;
 }
 
-// Classifies CCS_ENCRYPT's control word EAX[11:0]. Binds cw, rbx, rcx, rdx,
-// rsi, rdi, documented, undocumented.
-fragment CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, documented, undocumented) {
-    let cw = read reg RAX : bits<32>;
+fragment CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, run, undocumented) {
+    let cw = read reg RAX : bits<addr_width>;
     let rbx = read reg RBX : bits<addr_width>;
     let rcx = read reg RCX : bits<addr_width>;
     let rdx = read reg RDX : bits<addr_width>;
     let rsi = read reg RSI : bits<addr_width>;
     let rdi = read reg RDI : bits<addr_width>;
-    // Bits 5:1 = 10000b enable SM4.
-    let algorithm_mask = const 62 : bits<32>;
-    let algorithm = binop and(cw, algorithm_mask) : bits<32>;
-    let sm4_algorithm = const 32 : bits<32>;
+    // Bits 10:6 and bit 0 vary. Bit 11 selects MAC, which remains opaque.
+    let varying = const 0x7c1 : bits<addr_width>;
+    let fixed_mask = unop not(varying) : bits<addr_width>;
+    let algorithm = binop and(cw, fixed_mask) : bits<addr_width>;
+    let sm4_algorithm = const 32 : bits<addr_width>;
     let is_sm4 = cmp eq(algorithm, sm4_algorithm);
     // Bits 10:6: exactly one of ECB/CBC/CFB/OFB/CTR.
-    let six = const 6 : bits<32>;
-    let modes = binop lshr(cw, six) : bits<32>;
-    let five_bits = const 31 : bits<32>;
-    let modes = binop and(modes, five_bits) : bits<32>;
-    let zero_word = const 0 : bits<32>;
-    let one_word = const 1 : bits<32>;
-    let any_mode = cmp ne(modes, zero_word);
-    let lower = binop sub(modes, one_word) : bits<32>;
-    let overlap = binop and(modes, lower) : bits<32>;
-    let single_mode = cmp eq(overlap, zero_word);
+    let mode_mask = const 0x7c0 : bits<addr_width>;
+    let modes = binop and(cw, mode_mask) : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let one = const 1 : bits<addr_width>;
+    let any_mode = cmp ne(modes, zero);
+    let lower = binop sub(modes, one) : bits<addr_width>;
+    let overlap = binop and(modes, lower) : bits<addr_width>;
+    let single_mode = cmp eq(overlap, zero);
     let one_mode = binop and(any_mode, single_mode) : bits<1>;
-    // Bit 11: MAC.
-    let mac_bit = const 2048 : bits<32>;
-    let mac = binop and(cw, mac_bit) : bits<32>;
-    let no_mac = cmp eq(mac, zero_word);
     let documented = binop and(is_sm4, one_mode) : bits<1>;
-    let documented = binop and(documented, no_mac) : bits<1>;
     let undocumented = unop not(documented) : bits<1>;
+    let nonzero = cmp ne(rcx, zero);
+    let run = binop and(documented, nonzero) : bits<1>;
 }
-template ccs_hash() {
-    expand CCS_HASH_SELECT() -> (eax, ebx, ecx, rsi, rdi, block_mode, documented, undocumented);
-    opaque () = ccs_hash_undocumented(eax, ebx, ecx, rsi, rdi, undocumented) : bits<1>;
-    opaque () = ccs_hash_sm3(rsi, rdi, eax, ecx, documented) : bits<1>;
-    // Padding mode: EAX := ECX, ECX unchanged, rSI += ECX - EAX.
-    // Block mode: EAX unchanged, ECX := 0, rSI += 64 * ECX (nothing when ECX = 0).
-    let zero_word = const 0 : bits<32>;
-    let any_blocks = cmp ne(ecx, zero_word);
+subprogram CCS_ONCE_LATCH {
+    let repeat = const 0 : bits<1>;
+    finish loop_latch repeat;
+}
+
+subprogram CCS_HASH_OPAQUE_BODY {
+    expand CCS_HASH_SELECT() -> (rax, rbx, rcx, rsi, rdi, block_mode, run, undocumented);
+    opaque () = ccs_hash_undocumented(rax, rbx, rcx, rsi, rdi, undocumented) : bits<1>;
+    opaque () = ccs_hash_sm3(rsi, rdi, rax, rcx, run) : bits<1>;
+    // Padding mode: rAX := rCX, rSI += rCX - rAX.
+    // Block mode: rCX := 0, rSI += 64 * rCX.
+    let zero = const 0 : bits<addr_width>;
     let padding_mode = unop not(block_mode) : bits<1>;
-    let eax_changed = binop and(documented, padding_mode) : bits<1>;
-    let ecx_changed = binop and(documented, block_mode) : bits<1>;
-    let ecx_changed = binop and(ecx_changed, any_blocks) : bits<1>;
-    let advances = select(block_mode, any_blocks, documented);
-    let advances = binop and(advances, documented) : bits<1>;
-    let count64 = zext(ecx) : bits<64>;
-    let six64 = const 6 : bits<64>;
-    let block_bytes = binop shl(count64, six64) : bits<64>;
-    let pending = binop sub(ecx, eax) : bits<32>;
-    let pending64 = zext(pending) : bits<64>;
-    let step64 = select(block_mode, block_bytes, pending64);
-    let step = vec_resize unsigned(step64) from(64) lanes(addr_width, 1);
+    let write_progress = binop and(run, padding_mode) : bits<1>;
+    let write_count = binop and(run, block_mode) : bits<1>;
+    let six = const 6 : bits<addr_width>;
+    let block_bytes = binop shl(rcx, six) : bits<addr_width>;
+    let pending = binop sub(rcx, rax) : bits<addr_width>;
+    let step = select(block_mode, block_bytes, pending);
     let next_rsi = binop add(rsi, step) : bits<addr_width>;
-    static if long_mode {
-        let rax_parent = read reg RAX : bits<64>;
-        let rax_wide = zext(ecx) : bits<64>;
-        let rax_parent = select(eax_changed, rax_wide, rax_parent);
-        write reg RAX <- rax_parent : bits<64>;
-    } else {
-        let rax_kept = select(eax_changed, ecx, eax);
-        write reg RAX <- rax_kept : bits<32>;
+    when write_progress {
+        write reg RAX <- rcx : bits<addr_width>;
     }
-    static if long_mode {
-        let rcx_parent = read reg RCX : bits<64>;
-        let rcx_wide = zext(zero_word) : bits<64>;
-        let rcx_parent = select(ecx_changed, rcx_wide, rcx_parent);
-        write reg RCX <- rcx_parent : bits<64>;
-    } else {
-        let rcx_kept = select(ecx_changed, zero_word, ecx);
-        write reg RCX <- rcx_kept : bits<32>;
+    when write_count {
+        write reg RCX <- zero : bits<addr_width>;
     }
-    static if long_mode {
-        let rsi_parent = read reg RSI : bits<64>;
-        let rsi_wide = vec_resize unsigned(next_rsi) from(addr_width) lanes(64, 1);
-        let rsi_parent = select(advances, rsi_wide, rsi_parent);
-        write reg RSI <- rsi_parent : bits<64>;
-    } else {
-        let rsi_kept = select(advances, next_rsi, rsi);
-        write reg RSI <- rsi_kept : bits<addr_width>;
+    when run {
+        write reg RSI <- next_rsi : bits<addr_width>;
     }
     finish fallthrough;
 }
 
-template ccs_encrypt() {
-    expand CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, documented, undocumented);
+subprogram CCS_ENCRYPT_OPAQUE_BODY {
+    expand CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, run, undocumented);
     opaque () = ccs_encrypt_undocumented(cw, rbx, rcx, rdx, rsi, rdi, undocumented) : bits<1>;
-    opaque () = ccs_encrypt_sm4(cw, rbx, rdx, rsi, rdi, rcx, documented) : bits<1>;
-    // ECX := 0; rSI and rDI advance by 16 * ECX (nothing when ECX = 0).
+    opaque () = ccs_encrypt_sm4(cw, rbx, rdx, rsi, rdi, rcx, run) : bits<1>;
+    // rCX := 0 and the pointers advance by 16 * rCX.
     let zero_count = const 0 : bits<addr_width>;
-    let any_blocks = cmp ne(rcx, zero_count);
-    let advances = binop and(documented, any_blocks) : bits<1>;
     let four = const 4 : bits<addr_width>;
     let bytes = binop shl(rcx, four) : bits<addr_width>;
     let next_rsi = binop add(rsi, bytes) : bits<addr_width>;
     let next_rdi = binop add(rdi, bytes) : bits<addr_width>;
-    static if long_mode {
-        let rcx_parent = read reg RCX : bits<64>;
-        let rcx_wide = vec_resize unsigned(zero_count) from(addr_width) lanes(64, 1);
-        let rcx_parent = select(advances, rcx_wide, rcx_parent);
-        write reg RCX <- rcx_parent : bits<64>;
-    } else {
-        let rcx_kept = select(advances, zero_count, rcx);
-        write reg RCX <- rcx_kept : bits<addr_width>;
-    }
-    static if long_mode {
-        let rsi_parent = read reg RSI : bits<64>;
-        let rsi_wide = vec_resize unsigned(next_rsi) from(addr_width) lanes(64, 1);
-        let rsi_parent = select(advances, rsi_wide, rsi_parent);
-        write reg RSI <- rsi_parent : bits<64>;
-    } else {
-        let rsi_kept = select(advances, next_rsi, rsi);
-        write reg RSI <- rsi_kept : bits<addr_width>;
-    }
-    static if long_mode {
-        let rdi_parent = read reg RDI : bits<64>;
-        let rdi_wide = vec_resize unsigned(next_rdi) from(addr_width) lanes(64, 1);
-        let rdi_parent = select(advances, rdi_wide, rdi_parent);
-        write reg RDI <- rdi_parent : bits<64>;
-    } else {
-        let rdi_kept = select(advances, next_rdi, rdi);
-        write reg RDI <- rdi_kept : bits<addr_width>;
+    when run {
+        write reg RCX <- zero_count : bits<addr_width>;
+        write reg RSI <- next_rsi : bits<addr_width>;
+        write reg RDI <- next_rdi : bits<addr_width>;
     }
     finish fallthrough;
+}
+
+// Skip the opaque body entirely for the documented zero-count NOP.
+template ccs_hash() {
+    expand CCS_HASH_SELECT() -> (rax, rbx, rcx, rsi, rdi, block_mode, run, undocumented);
+    let invoke = binop or(run, undocumented) : bits<1>;
+    finish rep invoke body CCS_HASH_OPAQUE_BODY latch CCS_ONCE_LATCH;
+}
+
+template ccs_encrypt() {
+    expand CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, run, undocumented);
+    let invoke = binop or(run, undocumented) : bits<1>;
+    finish rep invoke body CCS_ENCRYPT_OPAQUE_BODY latch CCS_ONCE_LATCH;
 }
 
 // ---------------------------------------------------------------------------
@@ -441,36 +401,30 @@ template ccs_encrypt() {
 // ---------------------------------------------------------------------------
 
 subprogram CCS_HASH_LATCH {
-    let eax = read reg RAX : bits<32>;
-    let ecx = read reg RCX : bits<32>;
-    let all_ones = const 4294967295 : bits<32>;
-    let block_mode = cmp eq(eax, all_ones);
-    let zero_word = const 0 : bits<32>;
-    let blocks_left = cmp ne(ecx, zero_word);
-    let bytes_left = cmp ne(eax, ecx);
+    expand ccs_hash_progress() -> (rax, rcx, block_mode);
+    let zero = const 0 : bits<addr_width>;
+    let blocks_left = cmp ne(rcx, zero);
+    let bytes_left = cmp ne(rax, rcx);
     let keep_going = select(block_mode, blocks_left, bytes_left);
     finish loop_latch keep_going;
 }
 subprogram CCS_HASH_BODY {
-    let eax = read reg RAX : bits<32>;
-    let ecx = read reg RCX : bits<32>;
+    expand ccs_hash_progress() -> (rax, rcx, block_mode);
     let rsi = read reg RSI : bits<addr_width>;
     let rdi = read reg RDI : bits<addr_width>;
-    let all_ones = const 4294967295 : bits<32>;
-    let block_mode = cmp eq(eax, all_ones);
     // Padding mode: bytes of the message not yet hashed.
-    let remaining = binop sub(ecx, eax) : bits<32>;
-    let sixty_four = const 64 : bits<32>;
+    let remaining = binop sub(rcx, rax) : bits<addr_width>;
+    let sixty_four = const 64 : bits<addr_width>;
     let more = cmp ugt(remaining, sixty_four);
     let full = binop or(block_mode, more) : bits<1>;
     let tail = unop not(full) : bits<1>;
-    let fifty_six = const 56 : bits<32>;
+    let fifty_six = const 56 : bits<addr_width>;
     let fits = cmp ult(remaining, fifty_six);
     let length_in_first = binop and(tail, fits) : bits<1>;
     let no_fit = unop not(fits) : bits<1>;
     let second_block = binop and(tail, no_fit) : bits<1>;
     // Message length in bits, big-endian in the last 8 bytes of the padded message.
-    let count64 = zext(ecx) : bits<64>;
+    let count64 = zext(rcx) : bits<64>;
     let three64 = const 3 : bits<64>;
     let bit_length = binop shl(count64, three64) : bits<64>;
     let thirty_two64 = const 32 : bits<64>;
@@ -484,13 +438,12 @@ subprogram CCS_HASH_BODY {
     let marker_byte = const 128 : bits<8>;
     let zero_byte = const 0 : bits<8>;
     static for i in 0 .. 64 {
-        let index = const i : bits<32>;
         let offset = const i : bits<addr_width>;
         let address = binop add(rsi, offset) : bits<addr_width>;
-        let in_message = cmp ult(index, remaining);
+        let in_message = cmp ult(offset, remaining);
         let take = binop or(full, in_message) : bits<1>;
         let byte = load_cond(address, take) : bits<8>;
-        let at_end = cmp eq(index, remaining);
+        let at_end = cmp eq(offset, remaining);
         let marker = binop and(tail, at_end) : bits<1>;
         let pad = select(marker, marker_byte, zero_byte);
         let byte = binop or(byte, pad) : bits<8>;
@@ -905,56 +858,37 @@ subprogram CCS_HASH_BODY {
     let digest = vec_insert(digest, word, 7);
     store(rdi, digest);
 
-    // Registers. Block mode: ECX -= 1, EAX untouched. Padding mode: EAX += 64,
-    // or EAX := ECX after the tail; ECX untouched. rSI += bytes consumed.
+    // Block mode decrements rCX. Padding mode advances rAX by bytes consumed.
     let padding_mode = unop not(block_mode) : bits<1>;
-    let advanced = binop add(eax, sixty_four) : bits<32>;
-    let next_eax = select(tail, ecx, advanced);
-    let one_word = const 1 : bits<32>;
-    let next_ecx = binop sub(ecx, one_word) : bits<32>;
+    let advanced = binop add(rax, sixty_four) : bits<addr_width>;
+    let next_rax = select(tail, rcx, advanced);
+    let one = const 1 : bits<addr_width>;
+    let next_rcx = binop sub(rcx, one) : bits<addr_width>;
     let consumed = select(tail, remaining, sixty_four);
-    let consumed64 = zext(consumed) : bits<64>;
-    let step = vec_resize unsigned(consumed64) from(64) lanes(addr_width, 1);
-    let next_rsi = binop add(rsi, step) : bits<addr_width>;
+    let next_rsi = binop add(rsi, consumed) : bits<addr_width>;
     write reg RSI <- next_rsi : bits<addr_width>;
-    static if long_mode {
-        let rax_parent = read reg RAX : bits<64>;
-        let rax_wide = zext(next_eax) : bits<64>;
-        let rax_parent = select(padding_mode, rax_wide, rax_parent);
-        write reg RAX <- rax_parent : bits<64>;
-    } else {
-        let rax_kept = select(padding_mode, next_eax, eax);
-        write reg RAX <- rax_kept : bits<32>;
+    when padding_mode {
+        write reg RAX <- next_rax : bits<addr_width>;
     }
-    static if long_mode {
-        let rcx_parent = read reg RCX : bits<64>;
-        let rcx_wide = zext(next_ecx) : bits<64>;
-        let rcx_parent = select(block_mode, rcx_wide, rcx_parent);
-        write reg RCX <- rcx_parent : bits<64>;
-    } else {
-        let rcx_kept = select(block_mode, next_ecx, ecx);
-        write reg RCX <- rcx_kept : bits<32>;
+    when block_mode {
+        write reg RCX <- next_rcx : bits<addr_width>;
     }
     finish fallthrough;
 }
 
 template ccs_hash_ir() {
-    expand CCS_HASH_SELECT() -> (eax, ebx, ecx, rsi, rdi, block_mode, documented, undocumented);
+    expand CCS_HASH_SELECT() -> (rax, rbx, rcx, rsi, rdi, block_mode, run, undocumented);
+    let documented = unop not(undocumented) : bits<1>;
+    require documented "undocumented CCS_HASH control or progress";
     // PHE-style 16-byte alignment of rDI (choice 9387).
     let aligned_buffer = choose ZHAOXIN_CCS_HASH_ALIGNED;
     let fifteen = const 15 : bits<addr_width>;
     let low_bits = binop and(rdi, fifteen) : bits<addr_width>;
     let zero_address = const 0 : bits<addr_width>;
     let misaligned = cmp ne(low_bits, zero_address);
-    let alignment_fault = binop and(documented, aligned_buffer) : bits<1>;
+    let alignment_fault = binop and(run, aligned_buffer) : bits<1>;
     let alignment_fault = binop and(alignment_fault, misaligned) : bits<1>;
     fault GP_UNALIGNED when alignment_fault;
-    opaque () = ccs_hash_undocumented(eax, ebx, ecx, rsi, rdi, undocumented) : bits<1>;
-    // Block mode with ECX = 0 does nothing; padding mode always hashes the tail.
-    let zero_word = const 0 : bits<32>;
-    let any_blocks = cmp ne(ecx, zero_word);
-    let run = select(block_mode, any_blocks, documented);
-    let run = binop and(run, documented) : bits<1>;
     // PHE-style 128-byte work buffer (choice 9388): bytes 32..127 unspecified.
     let work_buffer = choose ZHAOXIN_CCS_WORK_BUFFER;
     let clobber = binop and(run, work_buffer) : bits<1>;
@@ -977,7 +911,8 @@ subprogram CCS_ENCRYPT_LATCH {
     finish loop_latch keep_going;
 }
 subprogram CCS_ENCRYPT_BODY {
-    let cw = read reg RAX : bits<32>;
+    let control = read reg RAX : bits<addr_width>;
+    let cw = vec_resize unsigned(control) from(addr_width) lanes(32, 1);
     let rbx = read reg RBX : bits<addr_width>;
     let rcx = read reg RCX : bits<addr_width>;
     let rdx = read reg RDX : bits<addr_width>;
@@ -1262,6 +1197,7 @@ subprogram CCS_ENCRYPT_BODY {
     let carry = binop and(carry, wrapped) : bits<1>;
     let carry_word = zext(carry) : bits<32>;
     let n0 = binop add(c0, carry_word) : bits<32>;
+    // The short profile increments IV bytes 14–15 without carrying into 0–13.
     let high_half_mask = const 4294901760 : bits<32>;
     let low_half_mask = const 65535 : bits<32>;
     let kept = binop and(c3, high_half_mask) : bits<32>;
@@ -1296,11 +1232,9 @@ subprogram CCS_ENCRYPT_BODY {
 }
 
 template ccs_encrypt_ir() {
-    expand CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, documented, undocumented);
-    opaque () = ccs_encrypt_undocumented(cw, rbx, rcx, rdx, rsi, rdi, undocumented) : bits<1>;
-    let zero_count = const 0 : bits<addr_width>;
-    let any_blocks = cmp ne(rcx, zero_count);
-    let run = binop and(documented, any_blocks) : bits<1>;
+    expand CCS_ENCRYPT_SELECT() -> (cw, rbx, rcx, rdx, rsi, rdi, run, undocumented);
+    let documented = unop not(undocumented) : bits<1>;
+    require documented "undocumented CCS_ENCRYPT control";
     finish rep run body CCS_ENCRYPT_BODY latch CCS_ENCRYPT_LATCH;
 }
 
@@ -1314,11 +1248,11 @@ form CCS_HASH_A16 for CCS_HASH {
     modes(16, 32);
     features(padlock_gmi);
     lowering crypto;
-    implicit "RAX" reg read_write gpr : bits<32>;
-    implicit "RBX" reg read gpr : bits<32>;
-    implicit "RCX" reg read_write gpr : bits<32>;
-    implicit "RSI" reg read_write gpr : bits<64>;
-    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RAX" reg read_write gpr : bits<16>;
+    implicit "RBX" reg read gpr : bits<16>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+    implicit "RSI" reg read_write gpr : bits<16>;
+    implicit "RDI" reg read gpr : bits<16>;
     implicit "SRC" memory read;
     implicit "DIGEST" memory read_write;
     memory implicit "SRC" read may_fault may_alias nonatomic;
@@ -1335,8 +1269,8 @@ form CCS_HASH_A32 for CCS_HASH {
     implicit "RAX" reg read_write gpr : bits<32>;
     implicit "RBX" reg read gpr : bits<32>;
     implicit "RCX" reg read_write gpr : bits<32>;
-    implicit "RSI" reg read_write gpr : bits<64>;
-    implicit "RDI" reg read gpr : bits<64>;
+    implicit "RSI" reg read_write gpr : bits<32>;
+    implicit "RDI" reg read gpr : bits<32>;
     implicit "SRC" memory read;
     implicit "DIGEST" memory read_write;
     memory implicit "SRC" read may_fault may_alias nonatomic;
@@ -1350,9 +1284,9 @@ form CCS_HASH_A64 for CCS_HASH {
     modes(64);
     features(padlock_gmi);
     lowering crypto;
-    implicit "RAX" reg read_write gpr : bits<32>;
-    implicit "RBX" reg read gpr : bits<32>;
-    implicit "RCX" reg read_write gpr : bits<32>;
+    implicit "RAX" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<64>;
+    implicit "RCX" reg read_write gpr : bits<64>;
     implicit "RSI" reg read_write gpr : bits<64>;
     implicit "RDI" reg read gpr : bits<64>;
     implicit "SRC" memory read;
@@ -1368,12 +1302,12 @@ form CCS_ENCRYPT_A16 for CCS_ENCRYPT {
     modes(16, 32);
     features(padlock_gmi);
     lowering crypto;
-    implicit "RAX" reg read gpr : bits<32>;
-    implicit "RBX" reg read gpr : bits<64>;
-    implicit "RCX" reg read_write gpr : bits<64>;
-    implicit "RDX" reg read gpr : bits<64>;
-    implicit "RSI" reg read_write gpr : bits<64>;
-    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
+    implicit "RBX" reg read gpr : bits<16>;
+    implicit "RCX" reg read_write gpr : bits<16>;
+    implicit "RDX" reg read gpr : bits<16>;
+    implicit "RSI" reg read_write gpr : bits<16>;
+    implicit "RDI" reg read_write gpr : bits<16>;
     implicit "KEY" memory read;
     implicit "IV" memory read_write;
     implicit "SRC" memory read;
@@ -1392,11 +1326,11 @@ form CCS_ENCRYPT_A32 for CCS_ENCRYPT {
     features(padlock_gmi);
     lowering crypto;
     implicit "RAX" reg read gpr : bits<32>;
-    implicit "RBX" reg read gpr : bits<64>;
-    implicit "RCX" reg read_write gpr : bits<64>;
-    implicit "RDX" reg read gpr : bits<64>;
-    implicit "RSI" reg read_write gpr : bits<64>;
-    implicit "RDI" reg read_write gpr : bits<64>;
+    implicit "RBX" reg read gpr : bits<32>;
+    implicit "RCX" reg read_write gpr : bits<32>;
+    implicit "RDX" reg read gpr : bits<32>;
+    implicit "RSI" reg read_write gpr : bits<32>;
+    implicit "RDI" reg read_write gpr : bits<32>;
     implicit "KEY" memory read;
     implicit "IV" memory read_write;
     implicit "SRC" memory read;
@@ -1414,7 +1348,7 @@ form CCS_ENCRYPT_A64 for CCS_ENCRYPT {
     modes(64);
     features(padlock_gmi);
     lowering crypto;
-    implicit "RAX" reg read gpr : bits<32>;
+    implicit "RAX" reg read gpr : bits<64>;
     implicit "RBX" reg read gpr : bits<64>;
     implicit "RCX" reg read_write gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<64>;

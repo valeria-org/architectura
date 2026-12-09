@@ -2211,13 +2211,17 @@ impl Printer<'_> {
                 desired,
                 w,
                 event,
+                writeback_on_failure,
                 ..
             } => {
                 let ty = imm(w, 0);
                 let address = self.use_slot(*addr, 0);
                 let want = self.use_slot(*expected, 0);
                 let new = self.use_slot(*desired, 0);
-                let note = atomic_note(event);
+                let mut note = atomic_note(event);
+                if *writeback_on_failure {
+                    note.push_str(", writes back on failure");
+                }
                 self.multi(
                     depth,
                     &[*old, *ok],

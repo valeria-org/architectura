@@ -1,0 +1,67 @@
+language asem 1.0;
+module x86.apx_conditional_compare;
+import "apx_activation.asem";
+import "scalar_alu.asem";
+
+// Intel APX rev. 9 §3.1.3.2.1. SCC=10 is an unconditional comparison.
+// SCC=11 uses the always-false route. Both source reads precede the flag
+// update because a source memory operand can fault on either path.
+template apx_conditional_compare(compare: width, always_false: width) {
+    expand require_apx();
+    let active = const 1 : bits<1>;
+    static if operand_is_memory(0) {
+        expand check_apx_memory_operand(0, active);
+    }
+    static if operand_is_memory(1) {
+        expand check_apx_memory_operand(1, active);
+    }
+    let lhs = read operand 0 : bits<operand_width(0)>;
+    let rhs = read operand 1 : bits<operand_width(0)>;
+    let defaults = read operand 2 : bits<4>;
+    let default_cf = defaults[0:0];
+    let default_zf = defaults[1:1];
+    let default_sf = defaults[2:2];
+    let default_of = defaults[3:3];
+    static if always_false {
+        flags {
+            carry     <- default_cf;
+            parity    <- default_cf;
+            aux_carry <- 0;
+            zero      <- default_zf;
+            sign      <- default_sf;
+            overflow  <- default_of;
+        }
+    } else {
+        let taken = eval_cond insn_predicate;
+        static if compare {
+            let result = binop sub(lhs, rhs) : bits<operand_width(0)>;
+            flags over(result: result, a: lhs, b: rhs) : bits<operand_width(0)> {
+                carry     <- select(taken, borrow_sub, default_cf);
+                parity    <- select(taken, pf, default_cf);
+                aux_carry <- select(taken, aux_sub, 0);
+                zero      <- select(taken, zf, default_zf);
+                sign      <- select(taken, sf, default_sf);
+                overflow  <- select(taken, overflow_sub, default_of);
+            }
+        } else {
+            let result = binop and(lhs, rhs) : bits<operand_width(0)>;
+            let clear_aux = choose LOGIC_CLEARS_AUXILIARY_CARRY;
+            let unspecified_aux = unop not(clear_aux) : bits<1>;
+            let undefined_aux = binop and(taken, unspecified_aux) : bits<1>;
+            flags over(result: result, a: lhs, b: rhs) : bits<operand_width(0)> {
+                carry     <- select(taken, 0, default_cf);
+                parity    <- select(taken, pf, default_cf);
+                aux_carry <- select(undefined_aux, undefined, 0);
+                zero      <- select(taken, zf, default_zf);
+                sign      <- select(taken, sf, default_sf);
+                overflow  <- select(taken, 0, default_of);
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+program APX_CCMP route "APX_CCMP" = apx_conditional_compare(1, 0);
+program APX_CCMP_FALSE route "APX_CCMP_FALSE" = apx_conditional_compare(1, 1);
+program APX_CTEST route "APX_CTEST" = apx_conditional_compare(0, 0);
+program APX_CTEST_FALSE route "APX_CTEST_FALSE" = apx_conditional_compare(0, 1);

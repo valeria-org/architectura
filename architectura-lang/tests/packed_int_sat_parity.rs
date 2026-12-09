@@ -11,6 +11,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -46,12 +48,12 @@ fn packed_int_sat(op: BinOp, elem_bits: i64, lanes: i64) -> String {
 
 #[test]
 fn packed_int_sat_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_int_sat.asem"))
-            .expect("read packed_int_sat.asem");
-    let generated = architectura_lang::compile_to_rust("packed_int_sat.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_int_sat.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_int_sat.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_int_sat.asem");
+    let name = "packed_int_sat.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -61,12 +63,9 @@ fn packed_int_sat_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_exact_packed_int_sat_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_int_sat.asem"))
-            .expect("read packed_int_sat.asem");
-    let unit = architectura_lang::compile("packed_int_sat.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_int_sat.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_int_sat.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, op, elem_bits, lanes) in [
         ("PADDSB", BinOp::AddSatS, 8, 16),

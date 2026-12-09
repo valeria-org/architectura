@@ -18,6 +18,8 @@
 // was a separate crate.
 #![allow(clippy::duplicate_mod)]
 
+mod common;
+
 #[path = "support/x86_parity.rs"]
 mod x86_parity;
 

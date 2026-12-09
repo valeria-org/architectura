@@ -144,6 +144,14 @@ impl MemoryEnvironment for Env {
     ) -> Result<Option<BitVector>, EnvironmentError> {
         self.inner.store_memory(address, value, request)
     }
+
+    fn probe_store_memory(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+    ) -> Result<(), EnvironmentError> {
+        self.inner.probe_store_memory(address, request)
+    }
 }
 
 impl ChoiceEnvironment for Env {

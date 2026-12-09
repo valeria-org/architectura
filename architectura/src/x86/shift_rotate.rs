@@ -159,7 +159,8 @@ mod tests {
             }
             ValueRef::Choice(spec) => {
                 let bits = spec.request.bits;
-                (if high_choices { mask(bits) } else { 0 }, bits)
+                let vary = high_choices && spec.request.kind == ChoiceKind::Unspecified;
+                (if vary { mask(bits) } else { 0 }, bits)
             }
         }
     }
@@ -769,15 +770,28 @@ mod tests {
                     _ => None,
                 })
                 .collect();
+            let (unspecified, profiles): (Vec<_>, Vec<_>) = choices
+                .into_iter()
+                .partition(|request| request.kind == ChoiceKind::Unspecified);
             assert!(
-                !choices.is_empty(),
+                !unspecified.is_empty(),
                 "{mnemonic} must expose undefined outputs as choices"
             );
-            assert!(choices.iter().all(|request| {
+            assert!(unspecified.iter().all(|request| {
                 request.kind == ChoiceKind::Unspecified
                     && request.scope == ChoiceScope::ProducedValue
                     && request.correlation.is_none()
             }));
+            let has_scalar_profile = matches!(mnemonic, "SHL" | "SAL" | "SHR" | "SAR");
+            assert_eq!(profiles.len(), usize::from(has_scalar_profile));
+            for request in profiles {
+                assert_eq!(request.kind, ChoiceKind::ImplementationDefined);
+                assert_eq!(request.scope, ChoiceScope::MachineProfile);
+                assert_eq!(
+                    request.correlation,
+                    Some(architectura_core::ChoiceKey(8715))
+                );
+            }
             assert!(crate::x86::programs::program_for(mnemonic).is_some());
         }
     }

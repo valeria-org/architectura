@@ -1,17 +1,15 @@
 language asem 1.0;
 module x86.monitor_wait;
 import "registers.asem";
+import "choices.asem";
+import "privilege.asem";
 
-// Address-range monitoring and timed waits. The armed monitor, the C-state
-// selection, the wake events, and the OS time limit (IA32_UMWAIT_CONTROL) are
-// microarchitectural/environment state, so each instruction is a structured
-// boundary whose every architectural edge is explicit: the decoded or implicit
-// address/hint/extension/deadline registers are inputs, the monitored line is a
-// may-fault access to the data space (MONITOR is checked like a load for
-// segment and page faults), and the WAITPKG status is the carry flag.
-//
-// A wait always resumes at the next instruction (an interrupt that wakes it is
-// delivered *after* the instruction), so control is fall-through.
+fault WAIT_RESERVED_CONTROL = "#GP" trigger undefined class fault;
+
+// Address-range monitoring and timed waits. The flat routes delegate the
+// operation to the platform. The architectural routes check privilege and
+// command inputs, select guest exits, and calculate the WAITPKG delay and
+// carry flag. The platform supplies the monitor state, clock and wake events.
 
 // MONITOR: rAX (address size) is the effective address of the range, ECX the
 // extensions (must be zero, else #GP), EDX the hints. CPL > 0 without the
@@ -257,6 +255,164 @@ opaque intrinsic tpause_state {
     };
 }
 
+// The selector is MONITOR, MWAIT, MONITORX, MWAITX, UMONITOR, UMWAIT, TPAUSE
+// (0 through 6). Bits are: unavailable (#UD), AMD HWCR.MonMwaitUserEn,
+// CPUID.05H:ECX[1] absent, monitorless MWAIT supported, classic MONITOR
+// absent, Intel VM exit requested, and a matching address monitor armed.
+// Availability incorporates the relevant feature gates and guest controls.
+opaque intrinsic wait_context {
+    identity: "x86.wait.context";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// VMX handles MONITOR/MWAIT exiting, or RDTSC exiting for UMWAIT/TPAUSE.
+// The provider restores the host and reports the target only on the active
+// path. The instruction address and length identify the exit site.
+opaque intrinsic wait_vmx_exit {
+    identity: "x86.wait.vmx_exit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, value, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, registers, flags, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// With active set, check paging as for a one-byte read without transferring
+// data. Then apply SVM MONITOR interception or arm the address monitor.
+// The architectural segment model checks the active one-byte extent first.
+// The output flag selects a guest exit, with its restored host target.
+opaque intrinsic wait_monitor_effect {
+    identity: "x86.wait.monitor";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, address, value);
+    outputs: (status unknown, control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, registers, flags, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// An unintercepted MWAIT/MWAITX consumes its monitor state and uses the
+// given hint, interrupt override and timer. `enter` includes monitorless
+// MWAIT and otherwise means the matching monitor is armed. The provider
+// uses it to distinguish unconditional and conditional SVM interception.
+opaque intrinsic wait_legacy_effect {
+    identity: "x86.wait.legacy";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, predicate, value, predicate, value);
+    outputs: (status unknown, control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, registers, flags, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Sample the guest-visible TSC and IA32_UMWAIT_CONTROL on the active path.
+opaque intrinsic waitpkg_clock {
+    identity: "x86.wait.clock";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate);
+    outputs: (value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Apply WAITPKG's monitor reset and, if requested, wait for the bounded
+// delay in TSC ticks. The output says the scheduled timer caused the wake.
+// The shallow predicate selects C0.1. The inactive path has no effects.
+opaque intrinsic waitpkg_effect {
+    identity: "x86.wait.user";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, predicate, predicate, value);
+    outputs: (predicate unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
 template monitor() {
     let address = read reg RAX : bits<addr_width>;
     let extensions = read reg RCX : bits<32>;
@@ -336,6 +492,155 @@ template tpause() {
     finish fallthrough;
 }
 
+fragment wait_arch_context(kind: const) -> (operation, state, vmx, active) {
+    let operation = const kind : bits<3>;
+    opaque (state) = wait_context(operation) : bits<8>;
+    fault UD when state[0:0];
+    let vmx = snapshot(state[5:5]) : bits<1>;
+    let active = unop not(vmx) : bits<1>;
+}
+
+fragment wait_legacy_privilege(state: bits<8>, amd: bits<1>) {
+    let (outside) = outside_ring0();
+    let user_enabled = binop and(amd, state[1:1]) : bits<1>;
+    let denied = binop andnot(outside, user_enabled) : bits<1>;
+    static if mode16 {
+        let flags = read reg RFLAGS_CONTROL : bits<64>;
+        let denied = binop or(denied, flags[RFLAGS_CONTROL.VM]) : bits<1>;
+    }
+    fault UD when denied;
+}
+
+fragment wait_vmx_target(operation: bits<3>, vmx: bits<1>) -> (host_ip) {
+    let address = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = wait_vmx_exit(operation, vmx, address, length) : bits<64>;
+}
+
+fragment wait_extensions(amd: bits<1>) -> (extensions) {
+    let ecx = read reg RCX : bits<32>;
+    let low = zext(ecx) : bits<64>;
+    static if long_mode {
+        let rcx = read reg RCX : bits<64>;
+        let extensions = select(amd, low, rcx);
+    } else {
+        let extensions = snapshot(low) : bits<64>;
+    }
+}
+
+template monitor_arch(kind: width, xform: width, user: width) {
+    expand wait_arch_context(kind) -> (operation, state, vmx, active);
+    static if user {
+        let address = read operand 0 : bits<operand_width(0)>;
+        let hints = const 0 : bits<32>;
+    } else {
+        static if xform {
+            let amd = const 1 : bits<1>;
+        } else {
+            let amd = choose MONITOR_MWAIT_AMD_PROFILE;
+            expand wait_legacy_privilege(state, amd);
+        }
+        expand wait_extensions(amd) -> (extensions);
+        let reserved = cmp ne(extensions, (const 0 : bits<64>));
+        let invalid = binop and(active, reserved) : bits<1>;
+        fault WAIT_RESERVED_CONTROL when invalid code (const 0 : bits<32>);
+        let address = read reg RAX : bits<address_size>;
+        let hints = read reg RDX : bits<32>;
+    }
+    opaque (svm_status, svm_target) = wait_monitor_effect(operation, active, address, hints) : bits<64>;
+    let svm_exit = trunc(svm_status) : bits<1>;
+    expand wait_vmx_target(operation, vmx) -> (host_ip);
+    let target = select(vmx, host_ip, svm_target);
+    let exit = binop or(vmx, svm_exit) : bits<1>;
+    branch exit to indirect(target) mode dynamic;
+}
+
+template mwait_arch(kind: width, xform: width) {
+    expand wait_arch_context(kind) -> (operation, state, vmx, active);
+    static if xform {
+        let amd = const 1 : bits<1>;
+        let allowed_bits = const 3 : bits<64>;
+    } else {
+        let amd = choose MONITOR_MWAIT_AMD_PROFILE;
+        expand wait_legacy_privilege(state, amd);
+        let allowed_bits = select(amd, (const 1 : bits<64>), (const 5 : bits<64>));
+    }
+    expand wait_extensions(amd) -> (extensions);
+    let reserved = binop andnot(extensions, allowed_bits) : bits<64>;
+    let reserved_set = cmp ne(reserved, (const 0 : bits<64>));
+    let wake_masked = snapshot(extensions[0:0]) : bits<1>;
+    let no_masked_wake = binop and(wake_masked, state[2:2]) : bits<1>;
+    static if xform {
+        let monitorless = const 0 : bits<1>;
+        let invalid_mode = const 0 : bits<1>;
+        let timer = snapshot(extensions[1:1]) : bits<1>;
+        let requested = read reg RBX : bits<32>;
+        let timeout = select(timer, requested, (const 0 : bits<32>));
+    } else {
+        let monitorless = snapshot(extensions[2:2]) : bits<1>;
+        let unsupported = binop andnot(monitorless, state[3:3]) : bits<1>;
+        let no_classic_monitor = binop andnot(state[4:4], monitorless) : bits<1>;
+        let invalid_mode = binop or(unsupported, no_classic_monitor) : bits<1>;
+        let timeout = const 0 : bits<32>;
+    }
+    let bad_extensions = binop or(reserved_set, no_masked_wake) : bits<1>;
+    let invalid = binop or(bad_extensions, invalid_mode) : bits<1>;
+    let bad = binop and(active, invalid) : bits<1>;
+    fault WAIT_RESERVED_CONTROL when bad code (const 0 : bits<32>);
+    let armed = binop or(monitorless, state[6:6]) : bits<1>;
+    let enter = binop and(active, armed) : bits<1>;
+    let hints = read reg RAX : bits<32>;
+    opaque (svm_status, svm_target) = wait_legacy_effect(operation, active, enter, hints, wake_masked, timeout) : bits<64>;
+    let svm_exit = trunc(svm_status) : bits<1>;
+    expand wait_vmx_target(operation, vmx) -> (host_ip);
+    let target = select(vmx, host_ip, svm_target);
+    let exit = binop or(vmx, svm_exit) : bits<1>;
+    branch exit to indirect(target) mode dynamic;
+}
+
+// Compute the delay relative to the sampled TSC so the OS limit never
+// wraps when converted into an absolute deadline. An equal OS and
+// instruction deadline counts as the instruction's deadline.
+template waitpkg_arch(kind: width, pause: width) {
+    expand wait_arch_context(kind) -> (operation, state, vmx, active);
+    expand require_ring0_when_cr4(4);
+    let (control, low, high) = wait_control();
+    let reserved = cmp ugt(control, (const 1 : bits<32>));
+    let invalid = binop and(active, reserved) : bits<1>;
+    fault WAIT_RESERVED_CONTROL when invalid code (const 0 : bits<32>);
+    let deadline = vec_insert((zext(low) : bits<64>), high, 1);
+    static if pause {
+        let armed = const 1 : bits<1>;
+    } else {
+        let armed = snapshot(state[6:6]) : bits<1>;
+    }
+    let eligible = binop and(active, armed) : bits<1>;
+    opaque (now, settings) = waitpkg_clock(eligible) : bits<64>;
+    let pending = cmp ugt(deadline, now);
+    let enter = binop and(eligible, pending) : bits<1>;
+    let requested = binop sub(deadline, now) : bits<64>;
+    let limit = binop and(settings, (const 0xfffffffc : bits<64>)) : bits<64>;
+    let limited = cmp ne(limit, (const 0 : bits<64>));
+    let shorter = cmp ult(limit, requested);
+    let capped = binop and(limited, shorter) : bits<1>;
+    let duration = select(capped, limit, requested);
+    let duration = select(enter, duration, (const 0 : bits<64>));
+    let shallow = binop or(control[0:0], settings[0:0]) : bits<1>;
+    opaque (expired) = waitpkg_effect(operation, active, enter, shallow, duration) : bits<1>;
+    let reached_limit = binop and(expired, capped) : bits<1>;
+    let carry = binop and(enter, reached_limit) : bits<1>;
+    expand wait_vmx_target(operation, vmx) -> (host_ip);
+    flags {
+        carry     <- carry when active;
+        zero      <- 0 when active;
+        sign      <- 0 when active;
+        parity    <- 0 when active;
+        overflow  <- 0 when active;
+        aux_carry <- 0 when active;
+    }
+    branch vmx to indirect(host_ip) mode dynamic;
+}
+
 program MONITOR route "MONITOR" = monitor();
 program MONITORX route "MONITORX" = monitorx();
 program MWAIT route "MWAIT" = mwait();
@@ -343,6 +648,13 @@ program MWAITX route "MWAITX" = mwaitx();
 program UMONITOR route "UMONITOR" = umonitor();
 program UMWAIT route "UMWAIT" = umwait();
 program TPAUSE route "TPAUSE" = tpause();
+program MONITOR_ARCH route "MONITOR.arch" = monitor_arch(0, 0, 0);
+program MWAIT_ARCH route "MWAIT.arch" = mwait_arch(1, 0);
+program MONITORX_ARCH route "MONITORX.arch" = monitor_arch(2, 1, 0);
+program MWAITX_ARCH route "MWAITX.arch" = mwait_arch(3, 1);
+program UMONITOR_ARCH route "UMONITOR.arch" = monitor_arch(4, 0, 1);
+program UMWAIT_ARCH route "UMWAIT.arch" = waitpkg_arch(5, 0);
+program TPAUSE_ARCH route "TPAUSE.arch" = waitpkg_arch(6, 1);
 
 // MONITOR's address-size variants: rAX at the address size is the monitored address,
 // ECX the extensions and EDX the hints. The 16-bit address size is reachable

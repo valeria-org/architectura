@@ -1,10 +1,13 @@
 language asem 1.0;
 module x86.packed_compare;
+import "avx_activation.asem";
 
 // SSE packed integer min/max. Each route reproduces the explicit
 // packed_minmax! stream from archsem-x86/src/programs.rs: read both 128-bit
 // operands, build a zeroed result, then compare and select one lane at a time.
 template packed_min_unsigned(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = vec_binop umin(lhs, rhs) lanes(elem_bits, lane_count);
@@ -13,6 +16,8 @@ template packed_min_unsigned(elem_bits: width, lane_count: width) {
 }
 
 template packed_max_unsigned(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = vec_binop umax(lhs, rhs) lanes(elem_bits, lane_count);
@@ -21,6 +26,8 @@ template packed_max_unsigned(elem_bits: width, lane_count: width) {
 }
 
 template packed_min_signed(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = vec_binop smin(lhs, rhs) lanes(elem_bits, lane_count);
@@ -29,6 +36,8 @@ template packed_min_signed(elem_bits: width, lane_count: width) {
 }
 
 template packed_max_signed(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = vec_binop smax(lhs, rhs) lanes(elem_bits, lane_count);
@@ -39,6 +48,8 @@ template packed_max_signed(elem_bits: width, lane_count: width) {
 // SSE packed compares materialize each comparison as an all-ones or zero
 // element by sign-extending the one-bit comparison result.
 template packed_cmp_eq(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -54,6 +65,8 @@ template packed_cmp_eq(elem_bits: width, lane_count: width) {
 }
 
 template packed_cmp_sgt(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -71,6 +84,8 @@ template packed_cmp_sgt(elem_bits: width, lane_count: width) {
 // PABSB/W/D: per-lane signed absolute value, expressed exactly as
 // max(x, -x) from packed_abs!.
 template packed_abs(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src = read operand 1 : bits<128>;
     let negated = vec_unop neg(src) lanes(elem_bits, lane_count);
     let result = vec_binop smax(src, negated) lanes(elem_bits, lane_count);
@@ -109,6 +124,9 @@ form PMINUB_XMM_XMMM128 for PMINUB {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -118,6 +136,9 @@ form PMAXUB_XMM_XMMM128 for PMAXUB {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -127,6 +148,9 @@ form PCMPEQB_XMM_XMMM128 for PCMPEQB {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -136,6 +160,9 @@ form PCMPGTB_XMM_XMMM128 for PCMPGTB {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -145,6 +172,9 @@ form PABSB_XMM_XMMM128 for PABSB {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -154,6 +184,9 @@ form PCMPGTW_XMM_XMMM128 for PCMPGTW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -163,6 +196,9 @@ form PCMPGTD_XMM_XMMM128 for PCMPGTD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -172,6 +208,9 @@ form PCMPEQW_XMM_XMMM128 for PCMPEQW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -181,6 +220,9 @@ form PCMPEQD_XMM_XMMM128 for PCMPEQD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -190,6 +232,9 @@ form PMINSW_XMM_XMMM128 for PMINSW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -199,6 +244,9 @@ form PMAXSW_XMM_XMMM128 for PMAXSW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -208,6 +256,9 @@ form PABSW_XMM_XMMM128 for PABSW {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -217,6 +268,9 @@ form PABSD_XMM_XMMM128 for PABSD {
     family legacy;
     modes(16, 32, 64);
     features(ssse3);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -226,6 +280,9 @@ form PCMPEQQ_XMM_XMMM128 for PCMPEQQ {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -235,6 +292,9 @@ form PCMPGTQ_XMM_XMMM128 for PCMPGTQ {
     family legacy;
     modes(16, 32, 64);
     features(sse4_2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -244,6 +304,9 @@ form PMINSB_XMM_XMMM128 for PMINSB {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -253,6 +316,9 @@ form PMINSD_XMM_XMMM128 for PMINSD {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -262,6 +328,9 @@ form PMINUW_XMM_XMMM128 for PMINUW {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -271,6 +340,9 @@ form PMINUD_XMM_XMMM128 for PMINUD {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -280,6 +352,9 @@ form PMAXSB_XMM_XMMM128 for PMAXSB {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -289,6 +364,9 @@ form PMAXSD_XMM_XMMM128 for PMAXSD {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -298,6 +376,9 @@ form PMAXUW_XMM_XMMM128 for PMAXUW {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -307,6 +388,9 @@ form PMAXUD_XMM_XMMM128 for PMAXUD {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_compare;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;

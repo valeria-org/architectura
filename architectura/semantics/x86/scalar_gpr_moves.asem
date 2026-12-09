@@ -5,7 +5,7 @@ module x86.scalar_gpr_moves;
 // Pattern::LoadExtend, Pattern::Unary, Pattern::Lea, Pattern::Xchg, and
 // Pattern::CondSet routes.  None of these rows writes a status flag.
 
-// MOVZX/MOVSX/MOVSXD.
+// MOVZX/MOVSX.
 //
 // The extension *target* is operand 0's width, never `dst_width`: on a memory
 // source `dst_width` reports the SOURCE width, which would silently turn
@@ -28,17 +28,41 @@ template move_extend_sign() {
     finish fallthrough;
 }
 
-// BSWAP reverses the destination's bytes in place and writes no flags. With a
-// 16-bit operand the SDM leaves the result undefined ("use XCHG on the bytes
-// instead"), so that encoding writes an unspecified 16-bit value.
+// With a 16-bit destination, AMD MOVSXD reads a doubleword from memory
+// and writes its low word. Intel reads a word. Widths come from the decoder.
+template movsxd() {
+    let source = read operand 1 : bits<operand_width(1)>;
+    let result = vec_resize signed(source) from(operand_width(1)) lanes(operand_width(0), 1);
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+// Both vendor manuals leave BSWAP r16 undefined. Policy 0 gives the encoded
+// word an unspecified value. Policy 1 clears the word, as reported on Intel
+// Core 2 and AMD Zen 5 and implemented by Bochs. Policy 2 reverses and
+// zero-extends the full dword, as in QEMU TCG's BSWAP operand type y.
+choice BSWAP16_RESULT = implementation_defined scope machine_profile key 8716 values(0, 1, 2) : bits<2>;
+
+// BSWAP reverses bytes in place and writes no flags.
 template bswap() {
     static if operand_width(0) >= 32 {
         let source = read operand 0 : bits<dst_width>;
         let reversed = unop bswap(source) : bits<dst_width>;
         write operand 0 <- reversed;
     } else {
-        let undefined_result = choose unspecified : bits<16>;
-        write operand 0 <- undefined_result;
+        let policy = choose BSWAP16_RESULT;
+        let clear_word = cmp eq(policy, (const 1 : bits<2>));
+        let swap_dword = cmp eq(policy, (const 2 : bits<2>));
+        let unknown_word = choose unspecified : bits<16>;
+        let word = select(clear_word, (const 0 : bits<16>), unknown_word);
+
+        let previous = read decoded operand 0 parent bits<64>;
+        let dword = trunc(previous) : bits<32>;
+        let reversed = unop bswap(dword) : bits<32>;
+        let reversed_parent = zext(reversed) : bits<64>;
+        let with_word = vec_insert(previous, word, 0);
+        let result = select(swap_dword, reversed_parent, with_word);
+        write decoded operand 0 <- result : bits<64> parent bits<64> zero_extend;
     }
     finish fallthrough;
 }
@@ -84,7 +108,7 @@ template setcc() {
 
 program MOVZX  route "MOVZX"  = move_extend_zero();
 program MOVSX  route "MOVSX"  = move_extend_sign();
-program MOVSXD route "MOVSXD" = move_extend_sign();
+program MOVSXD route "MOVSXD" = movsxd();
 program BSWAP  route "BSWAP"  = bswap();
 program LEA    route "LEA"    = lea();
 program XCHG   route "XCHG"   = xchg();
@@ -201,8 +225,8 @@ form MOVSX_R64_RM16 for MOVSX {
 }
 
 // ── MOVSXD: 64-bit-mode-only sign-extending moves ────────────────────────────
-// `Movsxd_r16_rm16` and `Movsxd_r32_rm32` are the same-width degenerate
-// encodings, which copy rather than widen.
+// The r32 form copies a doubleword; the r16 encoding also admits an AMD m32
+// source, which is truncated to the destination word.
 form MOVSXD_R64_RM32 for MOVSXD {
     decoder "Movsxd_r64_rm32";
     family legacy;
@@ -228,18 +252,18 @@ form MOVSXD_R16_RM16 for MOVSXD {
     lowering sign_extend;
     operand 0 write reg gpr : bits<16> parent bits<64> preserve;
     operand 1 read rm gpr : bits<16>;
+    alternative operand 1 mem any : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
 }
 
 // ── BSWAP ────────────────────────────────────────────────────────────────────
-// `Bswap_r16`'s result is architecturally undefined: the program writes an
-// unspecified value and reads nothing, so its operand is write-only.
+// The selected profile determines whether the parent dword is also swapped.
 form BSWAP_R16 for BSWAP {
     decoder "Bswap_r16";
     family legacy;
     modes(16, 32, 64);
     lowering bit_manip;
-    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 0 read_write reg gpr : bits<16>;
 }
 form BSWAP_R32 for BSWAP {
     decoder "Bswap_r32";

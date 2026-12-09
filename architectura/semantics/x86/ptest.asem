@@ -1,11 +1,14 @@
 language asem 1.0;
 module x86.ptest;
+import "avx_activation.asem";
 
 // PTEST and VPTEST use whole-register bitwise tests.  Keep the bindings in
 // the same order as the hand-written `ptest!` stream: the first comparison
 // drives ZF, the reversed AndNot comparison drives CF, and the remaining
 // flags are explicitly cleared.
 template ptest_fixed() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs      = read operand 0 : bits<128>;
     let rhs      = read operand 1 : bits<128>;
     let zeroes   = const 0 : bits<128>;
@@ -25,6 +28,7 @@ template ptest_fixed() {
 }
 
 template vptest() {
+    expand avx_require_state(0);
     let lhs      = read operand 0 : bits<operand_width(0)>;
     let rhs      = read operand 1 : bits<operand_width(0)>;
     let zeroes   = const 0 : bits<operand_width(0)>;
@@ -51,6 +55,9 @@ form PTEST_XMM_XMMM128 for PTEST {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering vector_test;
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -60,6 +67,10 @@ form VPTEST_XMM_XMMM128 for VPTEST {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_test;
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -73,6 +84,10 @@ form VPTEST_YMM_YMMM256 for VPTEST {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_test;
     operand 0 read reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;

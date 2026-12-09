@@ -1,11 +1,14 @@
 language asem 1.0;
 module x86.packed_mulhi;
+import "avx_activation.asem";
 
 // SSE packed widening-multiply family. These routes reproduce the former
 // `packed_mulhi!` and PMULUDQ streams from archsem-x86/src/programs.rs,
 // including the explicit high-half shift/truncation and even-dword selection.
 
 template packed_mulhi<Op: binop>(elem_bits: width, wide_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -25,6 +28,8 @@ template packed_mulhi<Op: binop>(elem_bits: width, wide_bits: width, lane_count:
 }
 
 template pmuludq() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -47,6 +52,9 @@ form PMULHW_XMM_XMMM128 for PMULHW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_multiply;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -57,6 +65,9 @@ form PMULHUW_XMM_XMMM128 for PMULHUW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_multiply;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -67,6 +78,9 @@ form PMULUDQ_XMM_XMMM128 for PMULUDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_multiply;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;

@@ -18,6 +18,8 @@ pub const RBP: u32 = 5;
 pub const RSI: u32 = 6;
 pub const RDI: u32 = 7;
 pub const R11: u32 = 11;
+/// The legacy GPRs and the upper sixteen registers introduced by Intel APX.
+pub const GPR_COUNT: u16 = 32;
 
 // Per-bit flag cids.
 pub const CF: u32 = 1;
@@ -65,6 +67,8 @@ pub const MXCSR: u32 = 0x200;
 pub const RFLAGS_CONTROL: u32 = 0x201;
 /// Privileged control registers `CR0`..`CR15`.
 pub const CR_BASE: u32 = 0x210;
+/// Protection key rights for user pages (two bits per protection key).
+pub const PKRU: u32 = 0x2dc;
 /// Debug registers `DR0`..`DR15`.
 pub const DR_BASE: u32 = 0x220;
 /// Segment-selector registers `ES`, `CS`, `SS`, `DS`, `FS`, and `GS`.
@@ -77,6 +81,47 @@ pub const KERNEL_GS_BASE: u32 = 0x242;
 pub const SSP: u32 = 0x243;
 /// Whether CET shadow-stack semantics are enabled for the current privilege level.
 pub const SHSTK_ENABLED: u32 = 0x244;
+/// CET control and tracker state for CPL 3 (MSR 0x6a0).
+pub const IA32_U_CET: u32 = 0x2dd;
+/// CET control and tracker state for CPL 0 through 2 (MSR 0x6a2).
+pub const IA32_S_CET: u32 = 0x2de;
+/// Saved shadow-stack pointers for CPL 0 through 3 (MSRs 0x6a4 through 0x6a7).
+/// Ring-0 shadow stack pointer, also used as IA32_FRED_SSP0.
+pub const IA32_PL0_SSP: u32 = 0x2df;
+pub const IA32_PL1_SSP: u32 = 0x2e0;
+pub const IA32_PL2_SSP: u32 = 0x2e1;
+pub const IA32_PL3_SSP: u32 = 0x2e2;
+/// CPUID.80000008H:EAX[15:8], independent of the current paging mode.
+pub const MAX_LINEAR_ADDRESS_BITS: u32 = 0x2e3;
+/// Base of the IA-32e IST shadow-stack pointer table (MSR 0x6a8).
+pub const IA32_INTERRUPT_SSP_TABLE_ADDR: u32 = 0x2e4;
+/// FRED current stack level, entry point, and entry configuration (MSR 0x1d4).
+pub const IA32_FRED_CONFIG: u32 = 0x2e6;
+/// Event-specific FRED stack levels (MSR 0x1d0).
+pub const IA32_FRED_STKLVLS: u32 = 0x2e7;
+/// FRED stack pointers for levels 0 through 3 (MSRs 0x1cc through 0x1cf).
+pub const IA32_FRED_RSP0: u32 = 0x2e8;
+pub const IA32_FRED_RSP1: u32 = 0x2e9;
+pub const IA32_FRED_RSP2: u32 = 0x2ea;
+pub const IA32_FRED_RSP3: u32 = 0x2eb;
+/// FRED shadow stack pointers for levels 1 through 3 (MSRs 0x1d1 through 0x1d3).
+pub const IA32_FRED_SSP1: u32 = 0x2ec;
+pub const IA32_FRED_SSP2: u32 = 0x2ed;
+pub const IA32_FRED_SSP3: u32 = 0x2ee;
+/// Blocking by STI and the pending single-step debug trap, respectively.
+pub const STI_BLOCKED: u32 = 0x2ef;
+pub const SINGLE_STEP_PENDING: u32 = 0x2f0;
+/// Extended state components enabled by XSETBV.
+pub const XCR0: u32 = 0x2f1;
+/// Extended feature disable and the components responsible for an XFD #NM.
+pub const IA32_XFD: u32 = 0x2f2;
+pub const IA32_XFD_ERR: u32 = 0x2f3;
+/// The canonical 64-byte AMX tile configuration image.
+pub const TILECFG: u32 = 0x2f4;
+/// AMD SVM's physical global interrupt flag.
+pub const SVM_GIF: u32 = 0x2f5;
+/// The active guest's VMCB virtual global interrupt flag.
+pub const SVM_VGIF: u32 = 0x2f6;
 /// The LDT segment selector held in LDTR — the half of the register `SLDT`
 /// stores. Its hidden descriptor cache is [`LDTR_BASE`]/[`LDTR_LIMIT`]/
 /// [`LDTR_ATTR`], read and written only by the architectural segmentation model.
@@ -144,6 +189,22 @@ pub const CYRIX_SMHR: u32 = 0x2a1;
 /// The user-interrupt flag (UIF, Intel UINTR): set by STUI/UIRET, cleared by
 /// CLUI and by user-interrupt delivery, read by TESTUI. One bit.
 pub const UIF: u32 = 0x2c0;
+/// MPX bounds registers BND0–BND3. Each is a lower and complemented upper qword.
+pub const BND_BASE: u32 = 0x2d0;
+/// Intel MPX bounds-fault status, including a directory address for error 2.
+pub const BNDSTATUS: u32 = 0x2d4;
+/// Effective Intel MPX enable at the current CPL, supplied by the machine.
+pub const MPX_ENABLED: u32 = 0x2d5;
+/// Whether the XSAVE BNDREGS component is currently in use.
+pub const BND_IN_USE: u32 = 0x2d6;
+/// User and supervisor MPX configuration registers.
+pub const BNDCFGU: u32 = 0x2d7;
+pub const BNDCFGS: u32 = 0x2d8;
+/// Effective CPUID.7.0:ECX.MAWAU setting, in bits.
+pub const MPX_MAWAU: u32 = 0x2d9;
+/// Whether XCR0 enables both BNDREGS and BNDCSR. The machine supplies its
+/// initial value and a successful XSETBV of XCR0 updates it.
+pub const MPX_XCR0_ENABLED: u32 = 0x2da;
 
 /// A GPR of the given width.
 pub const fn gpr(cid: u32, bits: u16) -> RegisterDesc {

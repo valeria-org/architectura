@@ -1,8 +1,38 @@
 language asem 1.0;
 module x86.tbm;
+import "bmi_flags.asem";
 
-// AMD TBM bit operations. Each template spells the same nine-slot stream so
-// the operand-source choices remain byte-faithful to the handwritten macros.
+// AMD APM Vol. 3 leaves AF and PF undefined on TBM, and also leaves SF
+// undefined on the immediate BEXTR form. Bochs clears AF and derives PF
+// from the low result byte and SF from the result's sign, as in logical ALU
+// operations. The option describes Bochs' model for both operand widths.
+choice TBM_BOCHS_FLAGS = implementation_defined scope machine_profile key 8730 : bits<1>;
+
+fragment tbm_auxiliary_and_parity(result: value, bochs: value) -> (auxiliary, parity) {
+    expand bmi_result_parity(result) -> (result_parity);
+    let clear = const 0 : bits<1>;
+    let undefined_auxiliary = choose unspecified : bits<1>;
+    let undefined_parity = choose unspecified : bits<1>;
+    let auxiliary = select(bochs, clear, undefined_auxiliary);
+    let parity = select(bochs, result_parity, undefined_parity);
+}
+
+// The add-by-one families use CF from incrementing the source, and the
+// subtract-by-one families use CF from decrementing it. SF and ZF always
+// describe the bitwise result, independently of the flag policy.
+fragment tbm_status_flags(result: value, carry: value, source: value, one: value) {
+    let bochs = choose TBM_BOCHS_FLAGS;
+    expand tbm_auxiliary_and_parity(result, bochs) -> (auxiliary, parity_value);
+    flags over(result: result, a: source, b: one) : bits<dst_width> {
+        carry     <- carry;
+        zero      <- zf;
+        sign      <- sf;
+        overflow  <- 0;
+        aux_carry <- auxiliary;
+        parity    <- parity_value;
+    }
+}
+
 template blcfill() {
     let source = read operand 1 : bits<dst_width>;
     let one = const 1 : bits<dst_width>;
@@ -11,19 +41,7 @@ template blcfill() {
     write operand 0 <- result;
     let carry_value = const mask(dst_width) : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // BLCFILL's carry reports "source was all-ones" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -35,19 +53,7 @@ template blci() {
     write operand 0 <- result;
     let carry_value = const mask(dst_width) : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // BLCI's carry reports "source was all-ones" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -59,19 +65,7 @@ template blcic() {
     write operand 0 <- result;
     let carry_value = const mask(dst_width) : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // BLCIC's carry reports "source was all-ones" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -83,19 +77,7 @@ template blcmsk() {
     write operand 0 <- result;
     let carry_value = const mask(dst_width) : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // BLCMSK's carry reports "source was all-ones" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -107,19 +89,7 @@ template blcs() {
     write operand 0 <- result;
     let carry_value = const mask(dst_width) : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // BLCS's carry reports "source was all-ones" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -131,19 +101,7 @@ template blsfill() {
     write operand 0 <- result;
     let carry_value = const 0 : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // BLSFILL's carry reports "source was zero" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -155,19 +113,7 @@ template blsic() {
     write operand 0 <- result;
     let carry_value = const 0 : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // BLSIC's carry reports "source was zero" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -179,19 +125,7 @@ template t1mskc() {
     write operand 0 <- result;
     let carry_value = const mask(dst_width) : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // T1MSKC's carry reports "source was all-ones" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 
@@ -203,19 +137,7 @@ template tzmsk() {
     write operand 0 <- result;
     let carry_value = const 0 : bits<dst_width>;
     let carry = cmp eq(source, carry_value);
-    // TZMSK's carry reports "source was zero" rather than a property of the
-    // result. ZF/SF come from the result and OF is cleared; AF *and PF* are
-    // architecturally undefined for the TBM family (AMD APM Vol. 3), so the
-    // `logic` recipe cannot be used here — it would pin PF to the result's
-    // parity.
-    flags over(result: result, a: source, b: one) : bits<dst_width> {
-        carry     <- carry;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
-    }
+    expand tbm_status_flags(result, carry, source, one);
     finish fallthrough;
 }
 

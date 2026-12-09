@@ -2217,6 +2217,7 @@ fn build_op(
             w,
             event,
             failure_ordering,
+            writeback_on_failure,
         } => {
             let (old, ok, addr) = (lit(old), lit(ok), lit(addr));
             let (expected, desired, w) = (lit(expected), lit(desired), build_imm(w));
@@ -2232,6 +2233,7 @@ fn build_op(
                     w: #w,
                     event: #event,
                     failure_ordering: #failure_ordering,
+                    writeback_on_failure: #writeback_on_failure,
                 }
             }
         }

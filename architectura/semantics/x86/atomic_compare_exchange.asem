@@ -17,7 +17,7 @@ template cmpxchg() {
     let desired = read operand 1 : bits<dst_width>;
     let addr = effective_address operand 0;
     atomic_cmpxchg (old, success) = (addr, expected, desired)
-        using x86_atomic_event failure_ordering same_as_event : bits<dst_width>;
+        using x86_atomic_event failure_ordering same_as_event writeback_on_failure : bits<dst_width>;
     let result = binop sub(expected, old) : bits<dst_width>;
     emit_flags sub(result: result, a: expected, b: old) : bits<dst_width>;
     let failed = unop not(success) : bits<1>;

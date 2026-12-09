@@ -13,6 +13,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
@@ -106,11 +108,13 @@ fn clamped_shift(op: BinOp, w: i64) -> String {
 
 #[test]
 fn kshift_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/kshift.asem"))
-        .expect("read kshift.asem");
-    let generated = architectura_lang::compile_to_rust("kshift.asem", &source)
-        .unwrap_or_else(|d| panic!("kshift.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/kshift.asem");
+    let source = std::fs::read_to_string(&path).expect("read kshift.asem");
+    let loader = architectura_lang::FileLoader::new("kshift.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("kshift.asem", &source, &loader)
+        .unwrap_or_else(|diagnostics| {
+            panic!("kshift.asem must compile:\n{}", diagnostics.render())
+        });
 
     assert!(
         !generated.trim().is_empty(),
@@ -120,11 +124,9 @@ fn kshift_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_clamped_shift_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/kshift.asem")).unwrap();
-    let unit = architectura_lang::compile("kshift.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/kshift.asem");
+    let source = std::fs::read_to_string(&path).expect("read kshift.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, op, w) in [
         ("KSHIFTLB", BinOp::Shl, 8),

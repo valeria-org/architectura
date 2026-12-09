@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.avx512_fp_special;
+import "avx_activation.asem";
 import "registers.asem";
 import "mxcsr.asem";
 
@@ -12,8 +13,8 @@ import "mxcsr.asem";
 //
 // VRCP14 and VRSQRT14 use the Intel reference coefficient tables and
 // explicit DAZ handling. VRCP14 also reads FTZ. Legacy and VEX RCP/RSQRT
-// estimates use vendor-specific approximations with a documented error
-// bound. Those four primitive results are opaque, with no MXCSR effects.
+// encode exact special cases in the DSL. Each still calls its approximation
+// provider once. The result uses that provider for other input values.
 
 opaque intrinsic rcpps {
     identity: "x86.rcpps";
@@ -368,6 +369,7 @@ fragment rsqrt14_constants() -> (zero, one, sign_bit, magnitude_mask, mant_shift
 }
 
 template packed_vrcp14(elem_bits: width, log2_lanes: width, mant_bits: width, exp_bits: width, bias: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let (daz_on, ftz_on) = approx14_mxcsr_modes();
     expand rcp14_constants() -> (zero, one, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, exp_width, shift_mask, step_mask, step_bias, keep_shift, keep_mask, fraction_shift, byte_shift, word_shift, rcp_row_shift, rcp_step_shift, hi_scale, twice_bias, twice_bias_less_one, small_subnormal);
@@ -382,6 +384,7 @@ template packed_vrcp14(elem_bits: width, log2_lanes: width, mant_bits: width, ex
 }
 
 template packed_vrsqrt14(elem_bits: width, log2_lanes: width, mant_bits: width, exp_bits: width, bias: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let (daz_on, ftz_on) = approx14_mxcsr_modes();
     expand rsqrt14_constants() -> (zero, one, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, exp_width, shift_mask, step_mask, step_bias, keep_shift, keep_mask, fraction_shift, byte_shift, word_shift, rsqrt_row_shift, rsqrt_step_shift, hi_scale, bias_value, half_bits, one_bits, default_nan);
@@ -498,6 +501,7 @@ fragment getexp_mant_lane(source: value, immediate: value, daz_on: value) -> (co
 }
 
 template packed_getexp_mant(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width, get_mantissa: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     static if get_mantissa {
         let immediate = const imm_of_operand(2) : bits<8>;
@@ -522,20 +526,29 @@ template packed_getexp_mant(elem_bits: width, log2_lanes: width, fraction_bits: 
 }
 
 fragment scalef_control() -> (rounding, daz_on, overflow_masked, underflow_masked, flush_subnormals) {
-    let control = read reg MXCSR : bits<32>;
-    let (daz_on) = read_mxcsr_daz();
-    let (underflow_masked, flush_subnormals) = simd_underflow_control();
+    static if half {
+        // Binary16 preserves subnormals regardless of MXCSR.DAZ and FTZ.
+        let daz_on = const 0 : bits<1>;
+        let flush_subnormals = const 0 : bits<1>;
+        static if has_embedded_rounding {
+            // Embedded rounding also suppresses all exceptions.
+            let control = const 0x0c00 : bits<32>;
+        } else {
+            let control = read reg MXCSR : bits<32>;
+        }
+        let underflow_masked = control[MXCSR.UM];
+    } else {
+        let control = read reg MXCSR : bits<32>;
+        let (daz_on) = read_mxcsr_daz();
+        let (underflow_masked, flush_subnormals) = simd_underflow_control();
+    }
     static if has_embedded_rounding {
         let encoded = const embedded_rounding : bits<8>;
         let rounding = trunc(encoded) : bits<2>;
     } else {
-        let rc_shift = const 13 : bits<32>;
-        let rc_field = binop lshr(control, rc_shift) : bits<32>;
-        let rounding = trunc(rc_field) : bits<2>;
+        let rounding = control[MXCSR.RC];
     }
-    let om_shift = const 10 : bits<32>;
-    let om_field = binop lshr(control, om_shift) : bits<32>;
-    let overflow_masked = trunc(om_field) : bits<1>;
+    let overflow_masked = control[MXCSR.OM];
 }
 
 // The unbounded significand of a power-of-two scale is exact. Only packing
@@ -611,7 +624,14 @@ fragment scalef_finite_lane(magnitude: value, scale: value, negative: value, rou
     let underflow_unmasked = binop andnot(tiny, underflow_masked) : bits<1>;
     let underflow_inexact = binop and(tiny, inexact_underflow) : bits<1>;
     let underflow = binop or(underflow_unmasked, underflow_inexact) : bits<1>;
-    let underflow_precision = binop and(underflow_inexact, underflow_masked) : bits<1>;
+    static if half {
+        // Intel AVX512-FP16 §4.3: an inexact tiny result sets PE even with UM clear.
+        let underflow_precision = snapshot(underflow_inexact) : bits<1>;
+    } else {
+        let underflow_precision = binop and(underflow_inexact, underflow_masked) : bits<1>;
+    }
+    // Power-of-two scaling is exact at unbounded exponent range, so only
+    // the masked overflow response loses precision.
     let overflow_precision = binop and(overflow, overflow_masked) : bits<1>;
     let precision = binop or(underflow_precision, overflow_precision) : bits<1>;
     let overflow_bit = const 4 : bits<32>;
@@ -626,7 +646,7 @@ fragment scalef_finite_lane(magnitude: value, scale: value, negative: value, rou
 }
 
 // Intel SDM Vol. 2C, VSCALEF Special Cases, and AMD APM Vol. 4,
-// pp. 1528–1533. DAZ applies to both inputs, while only Src1 can set DE.
+// pp. 1528–1533. DAZ applies to both FP32/64 inputs; only Src1 can set DE.
 fragment scalef_exponent(magnitude: value, negative: value) -> (scale) {
     let zero = const 0 : bits<elem_bits>;
     let bias = const exponent_bias : bits<elem_bits>;
@@ -638,9 +658,15 @@ fragment scalef_exponent(magnitude: value, negative: value) -> (scale) {
     let significand = binop or(fraction, hidden_bit) : bits<elem_bits>;
     let exponent = binop lshr(magnitude, fraction_width) : bits<elem_bits>;
     let below_one = cmp ult(exponent, bias);
-    // At |rhs| >= 4096 the scale exceeds the full exponent range of both
-    // formats, so its exact magnitude is unnecessary.
-    let threshold = const add(exponent_bias, 12) : bits<elem_bits>;
+    // At or above the clamp, the scale takes even the widest finite input
+    // outside the format's range. Keep it within the significand's shift range.
+    static if half {
+        let threshold = const add(exponent_bias, 6) : bits<elem_bits>;
+        let limit = const 64 : bits<elem_bits>;
+    } else {
+        let threshold = const add(exponent_bias, 12) : bits<elem_bits>;
+        let limit = const 4096 : bits<elem_bits>;
+    }
     let extreme = cmp uge(exponent, threshold);
     let exponent = select(extreme, threshold, exponent);
     let exponent = select(below_one, bias, exponent);
@@ -659,7 +685,6 @@ fragment scalef_exponent(magnitude: value, negative: value) -> (scale) {
     let round_away = binop and(negative, has_remainder) : bits<1>;
     let extra = zext(round_away) : bits<elem_bits>;
     let absolute_scale = binop add(integer, extra) : bits<elem_bits>;
-    let limit = const 4096 : bits<elem_bits>;
     let absolute_scale = select(extreme, limit, absolute_scale);
     let signed_scale = binop sub(zero, absolute_scale) : bits<elem_bits>;
     let scale = select(negative, signed_scale, absolute_scale);
@@ -723,7 +748,8 @@ fragment scalef_lane(lhs: value, rhs: value, daz_on: value, rounding: value,
     let raised = binop or(raised, range_status) : bits<32>;
 }
 
-template packed_vscalef(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width) {
+template packed_vscalef(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width, half: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let (rounding, daz_on, overflow_masked, underflow_masked, flush_subnormals) = scalef_control();
@@ -828,6 +854,7 @@ fragment range_lane(lhs: value, rhs: value, immediate: value, daz_on: value) -> 
 }
 
 template packed_vrange(elem_bits: width, log2_lanes: width, fraction_bits: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let immediate = const imm_of_operand(3) : bits<8>;
@@ -899,6 +926,7 @@ fragment fpclass_predicate(source: value, immediate: value, daz_on: value) -> (c
 }
 
 template packed_vfpclass(elem_bits: width, log2_lanes: width, fraction_bits: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(elem_bits, shr(operand_vector_width(1), log2_lanes));
     let immediate = const imm_of_operand(2) : bits<8>;
     let (daz_on) = read_mxcsr_daz();
@@ -1061,6 +1089,7 @@ fragment reduce_lane(source: value, quantum_exponent: value, rounding: value, da
 }
 
 template packed_rndscale_reduce(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width, reduce: width, immediate_operand: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let immediate = const imm_of_operand(immediate_operand) : bits<8>;
     let (quantum_exponent, rounding, daz_on, spe) = rndscale_control(immediate);
@@ -1191,6 +1220,7 @@ fragment fixup_lane(old: value, source: value, response_table: value, immediate:
 }
 
 template packed_vfixupimm(elem_bits: width, log2_lanes: width, fraction_bits: width, exponent_bias: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(elem_bits, shr(operand_width(0), log2_lanes));
     let immediate = const imm_of_operand(3) : bits<8>;
@@ -1218,6 +1248,7 @@ template packed_vfixupimm(elem_bits: width, log2_lanes: width, fraction_bits: wi
 // Scalar forms: element 0 of operand 2 (or the m32/m64 load, suppressed when
 // k1[0] disables it), upper elements from operand 1, `{k1}{z}` on element 0.
 template scalar_vrcp14(elem_bits: width, mant_bits: width, exp_bits: width, bias: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let write_mask = read write_mask : bits<64>;
     let mask_low_bit = const 1 : bits<64>;
@@ -1251,6 +1282,7 @@ template scalar_vrcp14(elem_bits: width, mant_bits: width, exp_bits: width, bias
 }
 
 template scalar_vrsqrt14(elem_bits: width, mant_bits: width, exp_bits: width, bias: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let write_mask = read write_mask : bits<64>;
     let mask_low_bit = const 1 : bits<64>;
@@ -1284,6 +1316,7 @@ template scalar_vrsqrt14(elem_bits: width, mant_bits: width, exp_bits: width, bi
 }
 
 template scalar_getexp_mant(elem_bits: width, fraction_bits: width, exponent_bias: width, get_mantissa: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let active = trunc(mask) : bits<1>;
@@ -1320,7 +1353,8 @@ template scalar_getexp_mant(elem_bits: width, fraction_bits: width, exponent_bia
     finish fallthrough;
 }
 
-template scalar_vscalef(elem_bits: width, fraction_bits: width, exponent_bias: width) {
+template scalar_vscalef(elem_bits: width, fraction_bits: width, exponent_bias: width, half: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let active = trunc(mask) : bits<1>;
@@ -1354,6 +1388,7 @@ template scalar_vscalef(elem_bits: width, fraction_bits: width, exponent_bias: w
 }
 
 template scalar_vrange(elem_bits: width, fraction_bits: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let active = trunc(mask) : bits<1>;
@@ -1388,6 +1423,7 @@ template scalar_vrange(elem_bits: width, fraction_bits: width) {
 }
 
 template scalar_vfpclass(elem_bits: width, fraction_bits: width) {
+    expand avx_require_state(1);
     let mask = read write_mask : bits<64>;
     let active = trunc(mask) : bits<1>;
     static if operand_is_memory(1) {
@@ -1407,6 +1443,7 @@ template scalar_vfpclass(elem_bits: width, fraction_bits: width) {
 }
 
 template scalar_rndscale_reduce(elem_bits: width, fraction_bits: width, exponent_bias: width, reduce: width, immediate_operand: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
     let active = trunc(mask) : bits<1>;
@@ -1445,6 +1482,7 @@ template scalar_rndscale_reduce(elem_bits: width, fraction_bits: width, exponent
 }
 
 template scalar_vfixupimm(elem_bits: width, fraction_bits: width, exponent_bias: width) {
+    expand avx_require_state(1);
     let old = read operand 0 : bits<128>;
     let upper = read operand 1 : bits<128>;
     let mask = read write_mask : bits<64>;
@@ -1476,55 +1514,72 @@ template scalar_vfixupimm(elem_bits: width, fraction_bits: width, exponent_bias:
     finish fallthrough;
 }
 
-template packed_rcpps(elem_bits: width, log2_lanes: width) {
+// Intel SDM Vol. 2B, RCPPS and RSQRTPS, and AMD APM Vol. 4, pp. 725–743.
+// Zero and subnormal inputs return a signed infinity regardless of MXCSR.
+// QEMU's ordinary divide and sqrt helpers instead use live DAZ and FTZ.
+fragment estimate32_special(source: value, estimate: value, square_root: const) -> (result) {
+    let zero = const 0 : bits<32>;
+    let magnitude_mask = const 0x7fffffff : bits<32>;
+    let magnitude = binop and(source, magnitude_mask) : bits<32>;
+    let sign = binop andnot(source, magnitude_mask) : bits<32>;
+    let infinity = const 0x7f800000 : bits<32>;
+    let quiet_bit = const 0x00400000 : bits<32>;
+    let minimum_normal = const 0x00800000 : bits<32>;
+    let zero_like = cmp ult(magnitude, minimum_normal);
+    let is_nan = cmp ugt(magnitude, infinity);
+    static if square_root {
+        let is_infinite = cmp eq(magnitude, infinity);
+        let negative = cmp ne(sign, zero);
+        let indefinite = const 0xffc00000 : bits<32>;
+        let candidate = select(is_infinite, zero, estimate);
+        let candidate = select(negative, indefinite, candidate);
+    } else {
+        // Even the largest permitted approximation to 1 / 2^127 is
+        // subnormal. This also covers infinities while leaving the
+        // implementation-dependent boundary near 2^126 to the provider.
+        let upper_input = const 0x7f000000 : bits<32>;
+        let certainly_tiny = cmp uge(magnitude, upper_input);
+        let candidate = select(certainly_tiny, sign, estimate);
+    }
+    let signed_infinity = binop or(sign, infinity) : bits<32>;
+    let zero_response = select(zero_like, signed_infinity, candidate);
+    let quiet_nan = binop or(source, quiet_bit) : bits<32>;
+    let result = select(is_nan, quiet_nan, zero_response);
+}
+
+template packed_legacy_estimate(square_root: width) {
     let source = read operand 1 : bits<operand_width(0)>;
-    opaque (result) = rcpps(source) : bits<operand_width(0)>;
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+    static if square_root {
+        opaque (estimate) = rsqrtps(source) : bits<operand_width(0)>;
+    } else {
+        opaque (estimate) = rcpps(source) : bits<operand_width(0)>;
+    }
+    let result = snapshot(estimate) : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let element = vec_extract(source, lane) : bits<32>;
+        let approximate = vec_extract(estimate, lane) : bits<32>;
+        let computed = estimate32_special(element, approximate, square_root);
+        let result = vec_insert(result, computed, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
     finish fallthrough;
 }
 
-template packed_rsqrtps(elem_bits: width, log2_lanes: width) {
-    let source = read operand 1 : bits<operand_width(0)>;
-    opaque (result) = rsqrtps(source) : bits<operand_width(0)>;
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-    finish fallthrough;
-}
-
-template scalar_rcpss(elem_bits: width) {
-    let upper = read operand 0 : bits<128>;
-    let source_vector = read operand 1 : bits<128>;
-    let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    opaque (computed) = rcpss(source) : bits<elem_bits>;
-    let result = vec_insert(upper, computed, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_rsqrtss(elem_bits: width) {
-    let upper = read operand 0 : bits<128>;
-    let source_vector = read operand 1 : bits<128>;
-    let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    opaque (computed) = rsqrtss(source) : bits<elem_bits>;
-    let result = vec_insert(upper, computed, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_rcpss_vex(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let source_vector = read operand 2 : bits<128>;
-    let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    opaque (computed) = rcpss(source) : bits<elem_bits>;
-    let result = vec_insert(upper, computed, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template scalar_rsqrtss_vex(elem_bits: width) {
-    let upper = read operand 1 : bits<128>;
-    let source_vector = read operand 2 : bits<128>;
-    let source = vec_extract(source_vector, 0) : bits<elem_bits>;
-    opaque (computed) = rsqrtss(source) : bits<elem_bits>;
+template scalar_legacy_estimate(vex: width, square_root: width) {
+    static if vex {
+        let upper = read operand 1 : bits<128>;
+        let source_vector = read operand 2 : bits<128>;
+    } else {
+        let upper = read operand 0 : bits<128>;
+        let source_vector = read operand 1 : bits<128>;
+    }
+    let source = vec_extract(source_vector, 0) : bits<32>;
+    static if square_root {
+        opaque (estimate) = rsqrtss(source) : bits<32>;
+    } else {
+        opaque (estimate) = rcpss(source) : bits<32>;
+    }
+    let computed = estimate32_special(source, estimate, square_root);
     let result = vec_insert(upper, computed, 0);
     write operand 0 <- result;
     finish fallthrough;
@@ -1536,8 +1591,8 @@ program VRSQRT14PS route "VRSQRT14PS" = packed_vrsqrt14(32, 5, 23, 8, 127);
 program VRSQRT14PD route "VRSQRT14PD" = packed_vrsqrt14(64, 6, 52, 11, 1023);
 program VGETEXPPS route "VGETEXPPS" = packed_getexp_mant(32, 5, 23, 127, 0);
 program VGETEXPPD route "VGETEXPPD" = packed_getexp_mant(64, 6, 52, 1023, 0);
-program VSCALEFPS route "VSCALEFPS" = packed_vscalef(32, 5, 23, 127);
-program VSCALEFPD route "VSCALEFPD" = packed_vscalef(64, 6, 52, 1023);
+program VSCALEFPS route "VSCALEFPS" = packed_vscalef(32, 5, 23, 127, 0);
+program VSCALEFPD route "VSCALEFPD" = packed_vscalef(64, 6, 52, 1023, 0);
 program VGETMANTPS route "VGETMANTPS" = packed_getexp_mant(32, 5, 23, 127, 1);
 program VGETMANTPD route "VGETMANTPD" = packed_getexp_mant(64, 6, 52, 1023, 1);
 program VREDUCEPS route "VREDUCEPS" = packed_rndscale_reduce(32, 5, 23, 127, 1, 2);
@@ -1556,8 +1611,8 @@ program VRSQRT14SS route "VRSQRT14SS" = scalar_vrsqrt14(32, 23, 8, 127);
 program VRSQRT14SD route "VRSQRT14SD" = scalar_vrsqrt14(64, 52, 11, 1023);
 program VGETEXPSS route "VGETEXPSS" = scalar_getexp_mant(32, 23, 127, 0);
 program VGETEXPSD route "VGETEXPSD" = scalar_getexp_mant(64, 52, 1023, 0);
-program VSCALEFSS route "VSCALEFSS" = scalar_vscalef(32, 23, 127);
-program VSCALEFSD route "VSCALEFSD" = scalar_vscalef(64, 52, 1023);
+program VSCALEFSS route "VSCALEFSS" = scalar_vscalef(32, 23, 127, 0);
+program VSCALEFSD route "VSCALEFSD" = scalar_vscalef(64, 52, 1023, 0);
 program VGETMANTSS route "VGETMANTSS" = scalar_getexp_mant(32, 23, 127, 1);
 program VGETMANTSD route "VGETMANTSD" = scalar_getexp_mant(64, 52, 1023, 1);
 program VREDUCESS route "VREDUCESS" = scalar_rndscale_reduce(32, 23, 127, 1, 3);
@@ -1570,14 +1625,14 @@ program VRNDSCALESS route "VRNDSCALESS" = scalar_rndscale_reduce(32, 23, 127, 0,
 program VRNDSCALESD route "VRNDSCALESD" = scalar_rndscale_reduce(64, 52, 1023, 0, 3);
 program VFIXUPIMMSS route "VFIXUPIMMSS" = scalar_vfixupimm(32, 23, 127);
 program VFIXUPIMMSD route "VFIXUPIMMSD" = scalar_vfixupimm(64, 52, 1023);
-program RCPPS route "RCPPS" = packed_rcpps(32, 5);
-program RSQRTPS route "RSQRTPS" = packed_rsqrtps(32, 5);
-program VRCPPS route "VRCPPS" = packed_rcpps(32, 5);
-program VRSQRTPS route "VRSQRTPS" = packed_rsqrtps(32, 5);
-program RCPSS route "RCPSS" = scalar_rcpss(32);
-program RSQRTSS route "RSQRTSS" = scalar_rsqrtss(32);
-program VRCPSS route "VRCPSS" = scalar_rcpss_vex(32);
-program VRSQRTSS route "VRSQRTSS" = scalar_rsqrtss_vex(32);
+program RCPPS route "RCPPS" = packed_legacy_estimate(0);
+program RSQRTPS route "RSQRTPS" = packed_legacy_estimate(1);
+program VRCPPS route "VRCPPS" = packed_legacy_estimate(0);
+program VRSQRTPS route "VRSQRTPS" = packed_legacy_estimate(1);
+program RCPSS route "RCPSS" = scalar_legacy_estimate(0, 0);
+program RSQRTSS route "RSQRTSS" = scalar_legacy_estimate(0, 1);
+program VRCPSS route "VRCPSS" = scalar_legacy_estimate(1, 0);
+program VRSQRTSS route "VRSQRTSS" = scalar_legacy_estimate(1, 1);
 form VRCPPS_XMM_XMMM128 for VRCPPS {
     decoder "VEX_Vrcpps_xmm_xmmm128";
     family vex;

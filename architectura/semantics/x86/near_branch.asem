@@ -1,5 +1,9 @@
 language asem 1.0;
 module x86.near_branch;
+import "mpx_branch.asem";
+import "near_target.asem";
+import "cet_ibt.asem";
+import "apx_activation.asem";
 
 // Near JMP and Jcc. SDM Vol. 2A, JMP / Jcc:
 //
@@ -22,27 +26,91 @@ module x86.near_branch;
 // all sixteen condition codes onto it and reports the condition itself,
 // which `eval_cond insn_predicate` evaluates against the flag bank. The
 // not-taken edge is the fallthrough the conditional terminal supplies.
-template jmp_near() {
+template jmp_near(mpx: width, checked: width, ibt: width, notrack: width) {
     static if operand_is_immediate(0) {
+        static if checked {
+            let taken = const 1 : bits<1>;
+            expand check_direct_near_target(taken);
+        }
+        static if mpx {
+            expand init_mpx_bounds();
+        }
         jump direct(imm_of_operand(0));
     } else {
         static if operand_width(0) >= 32 {
             let target = read operand 0 : bits<operand_width(0)>;
-            jump indirect(target);
         } else {
             let target = read operand 0 : bits<addr_width>;
-            jump indirect(target);
         }
+        static if checked {
+            static if operand_width(0) >= 64 {
+                let target64 = vec_resize unsigned(target) from(operand_width(0)) lanes(64, 1);
+                expand check_unconditional_near_target(target64);
+            }
+        }
+        static if ibt {
+            static if long_mode {
+            } else {
+                // Check the CS limit before changing the tracker.
+                let offset = zext(target) : bits<32>;
+                expand check_cet_near_target(offset, 32);
+            }
+        }
+        static if mpx {
+            expand init_mpx_bounds();
+        }
+        static if ibt {
+            expand cet_ibt_arm_near(notrack);
+        }
+        jump indirect(target);
     }
 }
 
-template jcc() {
+template jcc(mpx: width, checked: width) {
     let taken = eval_cond insn_predicate;
+    static if checked {
+        expand check_direct_near_target(taken);
+    }
+    static if mpx {
+        expand init_mpx_bounds();
+    }
     branch taken to direct(imm_of_operand(0));
 }
 
-program JMP route "JMP" = jmp_near();
-program JCC route "Jcc" = jcc();
+// Intel APX rev. 9 §§3.1.3.3 and 4.2.19. The decoder checks APX_F and
+// the REX2 encoding. The immediate is the absolute direct target.
+template jmp_absolute() {
+    expand require_apx();
+    let taken = const 1 : bits<1>;
+    expand check_direct_near_target(taken);
+    jump direct(imm_of_operand(0));
+}
+
+program JMP route "JMP" = jmp_near(0, 0, 0, 0);
+program JMPABS route "JMPABS" = jmp_absolute();
+program JCC route "Jcc" = jcc(0, 0);
+program JMP_MPX route "JMP.mpx" = jmp_near(1, 0, 0, 0);
+program JCC_MPX route "Jcc.mpx" = jcc(1, 0);
+program JMP_ARCH route "JMP.arch" = jmp_near(0, 1, 0, 0);
+program JCC_ARCH route "Jcc.arch" = jcc(0, 1);
+program JMP_ARCH_MPX route "JMP.arch.mpx" = jmp_near(1, 1, 0, 0);
+program JCC_ARCH_MPX route "Jcc.arch.mpx" = jcc(1, 1);
+
+program JMP_IBT route "JMP.ibt" = jmp_near(0, 1, 1, 0);
+program JMP_IBT_NOTRACK route "JMP.ibt.notrack" = jmp_near(0, 1, 1, 1);
+program JMP_MPX_IBT route "JMP.mpx.ibt" = jmp_near(1, 1, 1, 0);
+program JMP_MPX_IBT_NOTRACK route "JMP.mpx.ibt.notrack" = jmp_near(1, 1, 1, 1);
+
+form JMPABS_IMM64 for JMPABS {
+    decoder "APX_JMPABS";
+    family legacy;
+    modes(64);
+    features(apx_f);
+    lowering control_transfer;
+    operand 0 read imm any : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+}
 
 // Every operand size is admitted in every mode that encodes it. The `_16`
 // rel8 and the rel16/r/m16 forms are listed for 64-bit mode too, where the

@@ -2196,6 +2196,7 @@ impl BodyLowering<'_> {
                     w,
                     event,
                     failure_ordering: compare.failure_ordering.node,
+                    writeback_on_failure: compare.writeback_on_failure,
                 });
             }
             Stmt::StoreExcl(store) => {

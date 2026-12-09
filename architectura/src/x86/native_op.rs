@@ -41,7 +41,7 @@ fn mxcsr_dependency(mask: u32) -> NativeControlDependency {
 /// primitive.
 pub fn for_instruction(insn: &decode::IcedInsn) -> Option<NativeOpIdentity> {
     let native = insn.instruction();
-    let index = decode::sem_index(native)?;
+    let index = insn.semantic_index()?;
     let entry = X86_SEMANTICS.get(usize::from(index.get()))?;
     let mnemonic = entry.mnemonic;
 

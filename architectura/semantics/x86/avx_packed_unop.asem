@@ -1,11 +1,14 @@
 language asem 1.0;
 module x86.avx_packed_unop;
+import "avx_activation.asem";
 
 // AVX/EVEX packed integer unary operations. Each route preserves the
 // width-generic source/scratch stream, static lane count, and masked writeback
 // of the handwritten `avx_packed_unop!` family in archsem-x86/src/programs.rs.
 
 template avx_packed_unop<Op: unop>(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
+    // Intel SDM Type E4 operand reads use the decoded element mask.
     // EVEX embedded broadcast: when EVEX.b selects it, the memory source is a
     // single element replicated across every lane.
     static if has_broadcast {
@@ -31,6 +34,10 @@ form VPLZCNTD_XMM_K1Z_XMMM128 for VPLZCNTD {
     family evex;
     modes(32, 64);
     features(avx512cd, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -43,6 +50,10 @@ form VPLZCNTD_YMM_K1Z_YMMM256 for VPLZCNTD {
     family evex;
     modes(32, 64);
     features(avx512cd, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -55,6 +66,10 @@ form VPLZCNTD_ZMM_K1Z_ZMMM512 for VPLZCNTD {
     family evex;
     modes(32, 64);
     features(avx512cd);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -67,6 +82,10 @@ form VPLZCNTQ_XMM_K1Z_XMMM128 for VPLZCNTQ {
     family evex;
     modes(32, 64);
     features(avx512cd, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -79,6 +98,10 @@ form VPLZCNTQ_YMM_K1Z_YMMM256 for VPLZCNTQ {
     family evex;
     modes(32, 64);
     features(avx512cd, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -91,6 +114,10 @@ form VPLZCNTQ_ZMM_K1Z_ZMMM512 for VPLZCNTQ {
     family evex;
     modes(32, 64);
     features(avx512cd);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -103,6 +130,10 @@ form VPOPCNTB_XMM_K1Z_XMMM128 for VPOPCNTB {
     family evex;
     modes(32, 64);
     features(avx512bitalg, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -113,6 +144,10 @@ form VPOPCNTB_YMM_K1Z_YMMM256 for VPOPCNTB {
     family evex;
     modes(32, 64);
     features(avx512bitalg, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -123,6 +158,10 @@ form VPOPCNTB_ZMM_K1Z_ZMMM512 for VPOPCNTB {
     family evex;
     modes(32, 64);
     features(avx512bitalg);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -133,6 +172,10 @@ form VPOPCNTW_XMM_K1Z_XMMM128 for VPOPCNTW {
     family evex;
     modes(32, 64);
     features(avx512bitalg, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -143,6 +186,10 @@ form VPOPCNTW_YMM_K1Z_YMMM256 for VPOPCNTW {
     family evex;
     modes(32, 64);
     features(avx512bitalg, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -153,6 +200,10 @@ form VPOPCNTW_ZMM_K1Z_ZMMM512 for VPOPCNTW {
     family evex;
     modes(32, 64);
     features(avx512bitalg);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -163,6 +214,10 @@ form VPOPCNTD_XMM_K1Z_XMMM128 for VPOPCNTD {
     family evex;
     modes(32, 64);
     features(avx512vpopcntdq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -175,6 +230,10 @@ form VPOPCNTD_YMM_K1Z_YMMM256 for VPOPCNTD {
     family evex;
     modes(32, 64);
     features(avx512vpopcntdq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -187,6 +246,10 @@ form VPOPCNTD_ZMM_K1Z_ZMMM512 for VPOPCNTD {
     family evex;
     modes(32, 64);
     features(avx512vpopcntdq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
@@ -199,6 +262,10 @@ form VPOPCNTQ_XMM_K1Z_XMMM128 for VPOPCNTQ {
     family evex;
     modes(32, 64);
     features(avx512vpopcntdq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -211,6 +278,10 @@ form VPOPCNTQ_YMM_K1Z_YMMM256 for VPOPCNTQ {
     family evex;
     modes(32, 64);
     features(avx512vpopcntdq, avx512vl);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
@@ -223,6 +294,10 @@ form VPOPCNTQ_ZMM_K1Z_ZMMM512 for VPOPCNTQ {
     family evex;
     modes(32, 64);
     features(avx512vpopcntdq);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_unary;
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;

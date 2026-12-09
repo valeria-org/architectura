@@ -23,6 +23,10 @@
 //! | 8911 | machine profile  | EMMS/FEMMS resets X87_TOP (and FPSW.TOP) to 0 (1, Intel) or     |
 //! |      |                  | leaves TOP unchanged (0, AMD)                                   |
 //! | 8913 | machine profile  | FXSAVE writes zero FOP, FIP and FDP when FSW.ES is clear        |
+//! | 8914 | machine profile  | FXRSTOR updates the x87 error pointers only with FSW.ES set    |
+//! | 8915 | machine profile  | FYL2XP1 returns finite x <= -1 with PE for finite nonzero y      |
+//! | 8916 | machine profile  | FSTPNCE with an empty source uses ordinary FSTP underflow        |
+//! | 8917 | machine profile  | FYL2XP1 uses AMD's wider positive interval for exact edges       |
 //!
 //! 8902 and 8908/8909 also govern the FNSTENV/FNSAVE and FXSAVE images, 8910
 //! the FXRSTOR64 pointers. Concrete environments bind `(key, value)`
@@ -31,8 +35,10 @@
 pub use crate::x86::programs::generated_choices_programs::{
     EMMS_RESETS_TOP_KEY, ENVIRONMENT_RESERVED_FILL_KEY, FCOMI_C1_PRESERVED_KEY,
     FCS_FDS_DEPRECATED_KEY, FDP_EXCEPTION_ONLY_KEY, FDP_RESTORE_CANONICAL_KEY,
-    FOP_COMPATIBILITY_KEY, FXSAVE_RESERVED_KEY, FXSAVE_ZERO_IDLE_POINTERS_KEY,
-    LEGACY_CONTROL_POINTER_KEY, PARTIAL_REMAINDER_KEY, RESERVED_PRECISION_KEY, SIGNATURE_WORD_KEY,
+    FOP_COMPATIBILITY_KEY, FSTPNCE_CHECKS_STACK_UNDERFLOW_KEY,
+    FXRSTOR_POINTERS_ON_EXCEPTION_ONLY_KEY, FXSAVE_RESERVED_KEY, FXSAVE_ZERO_IDLE_POINTERS_KEY,
+    FYL2XP1_NEGATIVE_PASSTHROUGH_KEY, FYL2XP1_WIDE_POSITIVE_DOMAIN_KEY, LEGACY_CONTROL_POINTER_KEY,
+    PARTIAL_REMAINDER_KEY, RESERVED_PRECISION_KEY, SIGNATURE_WORD_KEY,
 };
 
 /// The implementation choices observed on current Intel Core processors
@@ -44,7 +50,8 @@ pub use crate::x86::programs::generated_choices_programs::{
 /// padding but leaves bytes 416-463 and the legacy XMM8-15 rows unwritten and
 /// reports MXCSR_MASK, and FXRSTOR64 keeps all 64 FDP bits (only FIP is
 /// sign-extended from the implemented width). Concrete environments bind
-/// `(key, value)` from this table to reproduce that part.
+/// `(key, value)` from this table to reproduce that part. The FSTPNCE empty-source
+/// rule and the FYL2XP1 positive domain follow Intel's instruction reference.
 pub const INTEL_CORE_POLICY: &[(u64, u64)] = &[
     (FOP_COMPATIBILITY_KEY, 0),
     (FDP_EXCEPTION_ONLY_KEY, 1),
@@ -58,6 +65,9 @@ pub const INTEL_CORE_POLICY: &[(u64, u64)] = &[
     (FDP_RESTORE_CANONICAL_KEY, 0),
     (EMMS_RESETS_TOP_KEY, 1),
     (FXSAVE_ZERO_IDLE_POINTERS_KEY, 0),
+    (FXRSTOR_POINTERS_ON_EXCEPTION_ONLY_KEY, 0),
+    (FSTPNCE_CHECKS_STACK_UNDERFLOW_KEY, 0),
+    (FYL2XP1_WIDE_POSITIVE_DOMAIN_KEY, 0),
 ];
 
 /// The [`INTEL_CORE_POLICY`] value bound to `key`, if any.

@@ -41,7 +41,7 @@ use crate::flags::{ArithKind, Flag, FlagDemand};
 use crate::form::FormRegisterWriteExtension;
 use crate::lift::{BackendCapabilityError, LiftError, ValidatedInsn};
 
-use crate::limits::ResourceLimits;
+use crate::limits::{checked_cost, ResourceKind, ResourceLimits};
 use crate::memory::{
     AtomicAccess, Atomicity, CompareExchangeFailureOrdering, FenceRequest, MemoryEventContract,
     MemoryEventDescriptor, MemoryEventInputs, MemoryEventKind, MemoryOrdering, ReservationAction,
@@ -1278,6 +1278,8 @@ pub enum MicroOpRef<'a> {
     },
     /// Compare-and-swap: `dst_old ← [addr]`, and if it equaled `expected`,
     /// `[addr] ← desired`; `dst_ok` ← the 1-bit success (`CMPXCHG`, `CAS`).
+    /// A writeback-on-failure event checks write access before reading and
+    /// also writes the observed value when the comparison fails.
     AtomicCmpxchg {
         old: Slot,
         ok: Slot,
@@ -1287,6 +1289,8 @@ pub enum MicroOpRef<'a> {
         w: ImmExprRef<'a>,
         event: AtomicEventSpec,
         failure_ordering: CompareExchangeFailureOrderingSource,
+        #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
+        writeback_on_failure: bool,
     },
     /// A memory fence / barrier.
     Fence {
@@ -2171,6 +2175,8 @@ pub type SemProgram = SemProgramRef<'static>;
 /// template serve every instruction of a pattern (the `*Entry` ops read these).
 #[derive(Clone)]
 struct Env<V> {
+    /// Architecture-owned preambles have instruction origin without body sites.
+    record_op_sites: bool,
     /// The status-flag demand this run interprets under: the consumer's for an
     /// ordinary instruction, [`FlagDemand::ALL`] for a repeat body or latch.
     flag_demand: FlagDemand,
@@ -2217,6 +2223,7 @@ struct Env<V> {
     /// checked for write access (a read-only destination segment faults
     /// before the read).
     written_operands: u64,
+    pending_alignment: Option<crate::MemoryAlignmentRequirement>,
 }
 
 /// The operands `ops` writes (bit `i` = operand `i`), through the static
@@ -2245,11 +2252,11 @@ fn written_operands<V: Clone>(ops: &[MicroOpRef<'_>], insn: &dyn InsnView, env: 
     mask
 }
 
-/// Which segment an address slot is an offset in, under the architectural
-/// segmentation model. A slot is tagged where the architecture defines the
-/// relation: the effective address (or base) of a decoded memory operand is
+/// Whether an address slot is already linear or is a segment offset. A slot is tagged where the
+/// architecture defines the relation: the address (or base) of a memory operand is
 /// an offset in that operand's segment, and a value read through the
-/// architectural stack pointer is an offset in the stack segment. Offset
+/// architectural stack pointer is an offset in the stack segment. Flat x86
+/// VSIB offsets also carry a tag when they use FS or GS. Offset
 /// arithmetic (`add`/`sub` of an untagged displacement, width fits, and a
 /// select between equally tagged offsets) keeps the tag; every other
 /// producer clears it. An access through an untagged address is an offset in
@@ -2259,6 +2266,8 @@ enum SegTag {
     Segment(crate::Segment),
     /// An implicit stack-pointer-relative offset (SS, B-bit address size).
     Stack,
+    /// An address whose segment translation has already been applied.
+    Linear,
 }
 
 impl<V: Clone> Env<V> {
@@ -2415,6 +2424,7 @@ fn initial_env<V>(
     }
     let address_size = memory.map_or(addr_bits, |(size, _)| size);
     Env {
+        record_op_sites: true,
         flag_demand: FlagDemand::ALL,
         dead_ops: HashSet::new(),
         slots,
@@ -2439,6 +2449,7 @@ fn initial_env<V>(
         seg_tags: smallvec::smallvec![None; n_slots as usize],
         implicit_segment: insn.implicit_address_segment(),
         written_operands: 0,
+        pending_alignment: None,
     }
 }
 
@@ -3345,11 +3356,44 @@ pub fn run_with_limits<E: IrEmitter>(
     entry: &crate::dispatch::SemEntry,
     limits: &ResourceLimits,
 ) -> Result<SemanticControl<E::Value>, LiftError> {
-    let (insn, entry) = prepare_program(prog, ctx, insn, entry, limits)?;
+    run_with_optional_prologue(prog, None, ctx, insn, entry, limits)
+}
+
+/// Interpret an instruction and its architecture-selected guard together.
+///
+/// The prologue consists of literal-width value operations, named register
+/// reads, and guarded faults, with implicit fallthrough. Both programs are
+/// verified before opening the instruction boundary. The prologue runs once,
+/// before decoder memory alignment and every operation of the instruction.
+/// Preserved-form and compound programs have their own execution boundaries
+/// and cannot be combined with this prologue.
+pub fn run_with_prologue_with_limits<E: IrEmitter>(
+    prog: &SemProgram,
+    prologue: &SemProgram,
+    ctx: &mut LiftCtx<E>,
+    insn: &dyn InsnView,
+    entry: &crate::dispatch::SemEntry,
+    limits: &ResourceLimits,
+) -> Result<SemanticControl<E::Value>, LiftError> {
+    run_with_optional_prologue(prog, Some(prologue), ctx, insn, entry, limits)
+}
+
+fn run_with_optional_prologue<E: IrEmitter>(
+    prog: &SemProgram,
+    prologue: Option<&SemProgram>,
+    ctx: &mut LiftCtx<E>,
+    insn: &dyn InsnView,
+    entry: &crate::dispatch::SemEntry,
+    limits: &ResourceLimits,
+) -> Result<SemanticControl<E::Value>, LiftError> {
+    let (insn, entry) = prepare_program_with_prologue(prog, prologue, ctx, insn, entry, limits)?;
     if let Some(descriptor) = preserved_form_descriptor(prog, limits) {
         run_preserved_form(ctx, descriptor);
         return ControlTransfer::fallthrough(DecodeTransitionIntent::Preserve, entry.fidelity)
             .map_err(Into::into);
+    }
+    if let Some(prologue) = prologue {
+        run_instruction_prologue(prog, prologue, ctx, &insn, &entry, limits);
     }
     let control = run_verified(prog, ctx, &insn, &entry, limits).map_err(LiftError::from)?;
     if let Some(parent) = control
@@ -3369,9 +3413,23 @@ fn prepare_program<E: IrEmitter>(
     entry: &crate::dispatch::SemEntry,
     limits: &ResourceLimits,
 ) -> Result<(ValidatedInsn, crate::dispatch::SemEntry), LiftError> {
+    prepare_program_with_prologue(prog, None, ctx, insn, entry, limits)
+}
+
+fn prepare_program_with_prologue<E: IrEmitter>(
+    prog: &SemProgram,
+    prologue: Option<&SemProgram>,
+    ctx: &mut LiftCtx<E>,
+    insn: &dyn InsnView,
+    entry: &crate::dispatch::SemEntry,
+    limits: &ResourceLimits,
+) -> Result<(ValidatedInsn, crate::dispatch::SemEntry), LiftError> {
     let mut insn = ValidatedInsn::new(ctx.arch, ctx.mode, &ctx.profile, insn, limits)?;
     insn.validate_lift_addresses(ctx.insn_va, ctx.next_va)?;
     let report = prog.verify_for_insn_with_limits(&insn, entry, limits)?;
+    if let Some(prologue) = prologue {
+        verify_instruction_prologue(prog, &report, prologue, &insn, entry, limits)?;
+    }
     entry
         .fidelity
         .validate()
@@ -3384,7 +3442,7 @@ fn prepare_program<E: IrEmitter>(
     }
     // Architectural segmentation guards every access with a limit/attribute
     // fault, whether or not the authored program has a TrapIf of its own.
-    if (report.requires_guarded_faults || ctx.segmentation_active())
+    if (report.requires_guarded_faults || ctx.segmentation_active() || prologue.is_some())
         && !ctx.emitter.preserves_guarded_faults()
     {
         return Err(BackendCapabilityError::new("guarded-fault control")
@@ -3438,10 +3496,89 @@ fn prepare_program<E: IrEmitter>(
     }
     let mut entry = *entry;
     entry.fidelity = program_fidelity(prog, ctx, &entry, instruction_choices.choice_kinds);
+    if prologue.is_some() {
+        entry.fidelity.facets = entry
+            .fidelity
+            .facets
+            .union(crate::ObservableFacets::REGISTERS)
+            .union(crate::ObservableFacets::FAULTS);
+    }
     ctx.emitter
         .set_recompilation_disposition(entry.recompilation);
     ctx.emitter.set_semantic_fidelity(entry.fidelity);
     Ok((insn, entry))
+}
+
+fn verify_instruction_prologue(
+    prog: &SemProgram,
+    report: &crate::VerifyReport,
+    prologue: &SemProgram,
+    insn: &dyn InsnView,
+    entry: &crate::dispatch::SemEntry,
+    limits: &ResourceLimits,
+) -> Result<(), LiftError> {
+    use ImmExprRef::Lit;
+    use MicroOpRef as M;
+
+    let invalid = |reason| {
+        LiftError::from(crate::vm_verify::single_error(
+            crate::VerifyErrorKind::InvalidInstructionPrologue { reason },
+        ))
+    };
+    if prog.preserved_form() || prog.compound_instruction().is_some() {
+        return Err(BackendCapabilityError::new("instruction prologue")
+            .with_detail("preserved-form and compound programs have separate execution boundaries")
+            .into());
+    }
+    if prologue.preserved_form() || prologue.compound_instruction().is_some() {
+        return Err(invalid(
+            "the prologue cannot define a form or compound boundary",
+        ));
+    }
+    let guard = prologue.verify_for_insn_with_limits(insn, entry, limits)?;
+    if !prologue
+        .ops
+        .iter()
+        .any(|op| matches!(op, M::TrapIf { .. } | M::TrapIfCode { .. }))
+        || prologue.ops.iter().any(|op| {
+            !matches!(
+                op,
+                M::Const {
+                    val: Lit(_),
+                    w: Lit(_),
+                    ..
+                } | M::ReadReg {
+                    reg: RegRef::Named(_),
+                    w: Lit(_),
+                    ..
+                } | M::BinOp { w: Lit(_), .. }
+                    | M::UnOp { w: Lit(_), .. }
+                    | M::Cmp { .. }
+                    | M::Zext { w: Lit(_), .. }
+                    | M::Sext { w: Lit(_), .. }
+                    | M::Trunc { w: Lit(_), .. }
+                    | M::Snapshot { w: Lit(_), .. }
+                    | M::Select { .. }
+                    | M::TrapIf { .. }
+                    | M::TrapIfCode { .. }
+            )
+        })
+    {
+        return Err(invalid(
+            "expected straight-line register reads, literal-width calculations and guarded faults",
+        ));
+    }
+    checked_cost(
+        ResourceKind::ProgramOps,
+        limits.program_ops,
+        [report.authored_ops, guard.authored_ops],
+    )?;
+    checked_cost(
+        ResourceKind::ExpansionOps,
+        limits.expansion_ops,
+        [report.expansion_ops, guard.expansion_ops],
+    )?;
+    Ok(())
 }
 
 /// The fidelity one run reports: the program's authored declaration derived
@@ -3691,6 +3828,50 @@ fn run_verified<E: IrEmitter>(
         entry.fidelity,
         limits,
     )
+}
+
+fn run_instruction_prologue<E: IrEmitter>(
+    prog: &SemProgram,
+    prologue: &SemProgram,
+    ctx: &mut LiftCtx<E>,
+    insn: &ValidatedInsn,
+    entry: &crate::dispatch::SemEntry,
+    limits: &ResourceLimits,
+) {
+    let mut env = initial_env::<E::Value>(
+        prologue.ops,
+        prologue.n_slots,
+        ctx.arch,
+        &ctx.profile,
+        insn,
+        entry,
+        limits,
+    );
+    env.record_op_sites = false;
+    let identity = SemanticProgramIdentityRef::try_new(
+        prog.explicit_identity().unwrap_or(entry.mnemonic),
+        prog.revision(),
+        limits,
+    )
+    .expect("verified semantic program identity must remain valid");
+    let mut site = SemanticExecutionSite {
+        identity,
+        path: SmallVec::new(),
+    };
+    ctx.emitter.set_semantic_site(None);
+    let effect = exec(
+        prologue.ops,
+        ctx,
+        insn,
+        entry,
+        &mut env,
+        &mut StaticHooks,
+        &mut site,
+    );
+    debug_assert!(
+        effect.is_none(),
+        "verified prologue has no explicit terminal"
+    );
 }
 
 pub(crate) trait RuntimeHooks<'p, E: IrEmitter> {
@@ -4031,7 +4212,7 @@ where
     ctx.emitter
         .set_compound_instruction(prog.compound_instruction());
     if prefix.is_none() {
-        emit_memory_alignment_guard(ctx, insn, hooks);
+        start_memory_alignment(ctx, insn, hooks, &mut env);
     }
     let effect = match exec(prog.ops, ctx, insn, entry, &mut env, hooks, &mut site) {
         Some(effect) => effect,
@@ -4047,30 +4228,38 @@ where
     effect
 }
 
-/// Raise a decoder-declared natural-alignment fault ahead of the program's
-/// first operation, so it precedes every access and architectural write. The
-/// checked address includes the operand's segment base. Segment limits and
-/// access rights are checked by the program's memory operations.
-/// Repeat bodies/latches continue a root that already ran this check.
-fn emit_memory_alignment_guard<'p, E, H>(ctx: &mut LiftCtx<E>, insn: &dyn InsnView, hooks: &mut H)
-where
+fn start_memory_alignment<'p, E, H>(
+    ctx: &mut LiftCtx<E>,
+    insn: &dyn InsnView,
+    hooks: &mut H,
+    env: &mut Env<E::Value>,
+) where
     E: IrEmitter,
     H: RuntimeHooks<'p, E>,
 {
     let Some(requirement) = insn.memory_alignment() else {
         return;
     };
+    if insn.memory_alignment_on_operand_use() {
+        env.pending_alignment = Some(requirement);
+    } else {
+        emit_memory_alignment_guard(ctx, insn, hooks, requirement);
+    }
+}
+
+/// The alignment check uses the operand's linear address. The program's
+/// individual memory accesses check segment limits and permissions.
+fn emit_memory_alignment_guard<'p, E, H>(
+    ctx: &mut LiftCtx<E>,
+    insn: &dyn InsnView,
+    hooks: &mut H,
+    requirement: crate::MemoryAlignmentRequirement,
+) where
+    E: IrEmitter,
+    H: RuntimeHooks<'p, E>,
+{
     let operand = usize::from(requirement.operand);
-    let address = ctx.effective_address(insn, operand);
-    let address = match insn.operand(operand) {
-        OperandView::Memory(memory) if ctx.segmented_space(&memory) => ctx
-            .segment_unchecked_linear_address(
-                LiftCtx::<E>::operand_segment(&memory),
-                address,
-                ctx.operand_address_bits(&memory),
-            ),
-        _ => address,
-    };
+    let address = ctx.operand_guest_address_unchecked(insn, operand);
     // Every admitted alignment is at most 128 bytes, so the low byte decides.
     let low = ctx.emitter.trunc(address, 8);
     let mask = ctx.emitter.imm(u64::from(requirement.bytes - 1), 8);
@@ -4085,6 +4274,16 @@ where
         let clear = ctx.emitter.imm(0, bits);
         let enforced = ctx.emitter.compare(CmpOp::Eq, selected, clear);
         misaligned = ctx.emitter.binop(BinOp::And, misaligned, enforced, 1);
+    }
+    if let Some(lanes @ 1..=64) = insn.memory_alignment_mask_lanes()
+        && let Some(mask) = insn.write_mask()
+    {
+        let writemask = ctx.emitter.reg(RegisterDesc::new(mask.reg, 64));
+        let lanes = ctx.emitter.imm(u64::MAX >> (64 - lanes), 64);
+        let enabled = ctx.emitter.binop(BinOp::And, writemask, lanes, 64);
+        let zero = ctx.emitter.imm(0, 64);
+        let active = ctx.emitter.compare(CmpOp::Ne, enabled, zero);
+        misaligned = ctx.emitter.binop(BinOp::And, misaligned, active, 1);
     }
     hooks.trap_if(ctx.emitter, misaligned, requirement.fault);
 }
@@ -4124,15 +4323,23 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
         let operand = semantic_operand_site(*op);
         let lane = semantic_lane(*op, insn, env, &site.path);
         let pc_derived_constant = semantic_pc_derived_constant(*op, insn, env);
-        install_site(
-            ctx.emitter,
-            site.identity,
-            &site.path,
-            operand,
-            lane,
-            pc_derived_constant,
-            &env.limits,
-        );
+        if env.record_op_sites {
+            install_site(
+                ctx.emitter,
+                site.identity,
+                &site.path,
+                operand,
+                lane,
+                pc_derived_constant,
+                &env.limits,
+            );
+        }
+        if let Some(requirement) = env.pending_alignment
+            && operand.is_some_and(|site| site.index() == requirement.operand)
+        {
+            env.pending_alignment = None;
+            emit_memory_alignment_guard(ctx, insn, hooks, requirement);
+        }
         match resolve_computed_register(*op, insn, env) {
             MicroOpRef::ReadOp { dst, op, w } => {
                 let bits = width(w, insn, env);
@@ -4212,15 +4419,23 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                 _ => unreachable!("verified conditional writeback operand must be memory"),
             },
             MicroOpRef::MemBase { dst, op } => {
-                let (v, bits) = match insn.operand(op as usize) {
-                    OperandView::Memory(mv) => match mv.base {
-                        Some(b) => (ctx.emitter.reg(b), b.bits),
-                        None => (ctx.emitter.imm(0, env.addr_bits), env.addr_bits),
-                    },
-                    _ => unreachable!("verified MemBase operand must be memory"),
+                let OperandView::Memory(memory) = insn.operand(op as usize) else {
+                    unreachable!("verified MemBase operand must be memory");
+                };
+                let (v, bits) = match memory.base {
+                    Some(base) => (ctx.emitter.reg(base), base.bits),
+                    None => (ctx.emitter.imm(0, env.addr_bits), env.addr_bits),
                 };
                 env.set(dst, v, bits);
-                env.set_tag(dst, operand_segment_tag(ctx, insn, op));
+                let tag = operand_segment_tag(ctx, insn, op).or_else(|| {
+                    let segment = memory.segment?;
+                    (insn.mvex().is_none()
+                        && memory.index.is_some_and(|(index, _)| index.bits > 64)
+                        && matches!(segment, crate::Segment::Fs | crate::Segment::Gs)
+                        && ctx.arch.addressing.segment_base(segment).is_some())
+                    .then_some(SegTag::Segment(segment))
+                });
+                env.set_tag(dst, tag);
             }
             MicroOpRef::MemIndex { dst, op } => {
                 let (v, bits) = match insn.operand(op as usize) {
@@ -4683,6 +4898,7 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                 );
                 let linear = fit_value(ctx, linear, produced, bits);
                 env.set(dst, linear, bits);
+                env.set_tag(dst, Some(SegTag::Linear));
             }
             MicroOpRef::OperandGuestBase {
                 dst,
@@ -4705,8 +4921,9 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                 };
                 let base = ctx.operand_guest_base(insn, usize::from(op), bytes, access);
                 let base = fit_value(ctx, base, produced, bits);
-                // Untagged: accesses at `base + k` are linear, not re-checked.
+                // Accesses at `base + k` are linear, even with an implicit segment.
                 env.set(dst, base, bits);
+                env.set_tag(dst, Some(SegTag::Linear));
             }
             MicroOpRef::ReadWriteMask { dst, w } => {
                 let bits = width(w, insn, env);
@@ -5171,6 +5388,7 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                 w,
                 event,
                 failure_ordering,
+                writeback_on_failure,
             } => {
                 let bits = width(w, insn, env);
                 let addr = atomic_address(ctx, env, addr, bits, SegmentAccess::Write);
@@ -5183,7 +5401,8 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                 };
                 let descriptor = MemoryEventDescriptor::new(MemoryEventKind::CompareExchange)
                     .with_false_status(crate::FalseStatusValue::NotApplicable)
-                    .with_compare_exchange_failure_ordering(failure);
+                    .with_compare_exchange_failure_ordering(failure)
+                    .with_writeback_on_failure(writeback_on_failure);
                 let contract = atomic_event_contract(ctx, insn, bits, event, descriptor);
                 let (o, k) = ctx.emitter.atomic_cmpxchg(addr, exp, des, contract);
                 env.set(old, o, bits);
@@ -5736,6 +5955,23 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                             .expect("verified authored opaque descriptor must materialize");
                     }
                     declare_boundary_segments(&mut descriptor, layout, &owned);
+                } else {
+                    let mut changed = false;
+                    for (index, &slot) in args.iter().enumerate() {
+                        if descriptor.inputs[index].role == crate::OpaqueInputRole::Address
+                            && let Some((address, address_bits)) =
+                                flat_segment_address(ctx, env, slot)
+                        {
+                            argv[index] = address;
+                            input_bits[index] = address_bits;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        descriptor = descriptor_template
+                            .materialize_with_limits(&input_bits, &output_bits, &env.limits)
+                            .expect("verified authored opaque descriptor must materialize");
+                    }
                 }
                 let results = ctx.emitter.opaque_intrinsic(descriptor, &argv);
                 assert_eq!(
@@ -5943,6 +6179,7 @@ fn semantic_operand_site(op: MicroOpRef<'_>) -> Option<SemanticOperandSite> {
         }
         MicroOpRef::EffAddr { op, .. }
         | MicroOpRef::EffOffset { op, .. }
+        | MicroOpRef::OperandGuestBase { op, .. }
         | MicroOpRef::MemBase { op, .. }
         | MicroOpRef::MemIndex { op, .. } => (op, SemanticOperandRole::Address),
         MicroOpRef::ApplyWriteback { op } | MicroOpRef::ApplyWritebackCond { op, .. } => {
@@ -6364,9 +6601,39 @@ where
         return segmented_slot_address(ctx, env, addr, request.data_width_bits, access, guard);
     }
     *request = ctx.segmented_request(request.clone());
+    if request.address_space == crate::AddrSpace::Data
+        && let Some((address, address_bits)) = flat_segment_address(ctx, env, addr)
+    {
+        request.address_width_bits = address_bits;
+        return address;
+    }
     let value = env.get(addr);
     let to = request.address_width_bits;
     fit_value(ctx, value, env.bits(addr), to)
+}
+
+/// Add FS or GS after the offset has wrapped at its address size. A decoded
+/// memory operand normally has its base added when it is formed. VSIB lane
+/// offsets and 64-bit implicit register addresses can need it here.
+fn flat_segment_address<E: IrEmitter>(
+    ctx: &mut LiftCtx<E>,
+    env: &Env<E::Value>,
+    slot: Slot,
+) -> Option<(E::Value, u16)> {
+    let segment = match env.tag(slot) {
+        Some(SegTag::Segment(segment)) => segment,
+        None if ctx.guest_address_bits() == 64 => env.implicit_segment?,
+        _ => return None,
+    };
+    if !matches!(segment, crate::Segment::Fs | crate::Segment::Gs) {
+        return None;
+    }
+    let register = ctx.arch.addressing.segment_base(segment)?;
+    let bits = ctx.guest_address_bits().max(env.bits(slot));
+    let offset = fit_value(ctx, env.get(slot), env.bits(slot), bits);
+    let base = ctx.emitter.reg(register);
+    let base = fit_value(ctx, base, register.bits, bits);
+    Some((ctx.emitter.binop(BinOp::Add, offset, base, bits), bits))
 }
 
 fn fit_value<E: IrEmitter>(ctx: &mut LiftCtx<E>, value: E::Value, from: u16, to: u16) -> E::Value {
@@ -6414,7 +6681,9 @@ where
     let value = env.get(addr);
     let from = env.bits(addr);
     let (segment, stack) = match (env.tag(addr), env.implicit_segment) {
-        (None, None) => return fit_value(ctx, value, from, crate::SEGMENTED_LINEAR_BITS),
+        (Some(SegTag::Linear), _) | (None, None) => {
+            return fit_value(ctx, value, from, crate::SEGMENTED_LINEAR_BITS);
+        }
         (None, Some(segment)) | (Some(SegTag::Segment(segment)), _) => (segment, false),
         (Some(SegTag::Stack), _) => (crate::Segment::Ss, true),
     };
@@ -6484,6 +6753,14 @@ where
     E::Value: Clone,
 {
     let identity = descriptor.identity.name.as_str();
+    let nonfaulting_prefetch = matches!(descriptor.faults, crate::OpaqueFaultBehavior::None)
+        && matches!(
+            &descriptor.memory,
+            crate::OpaqueMemoryBehavior::Events(events) if !events.is_empty() && events.iter().all(|event| {
+                event.class == crate::MemoryAccessClass::Prefetch
+                    && event.may_fault == crate::MayFaultPolicy::Never
+            })
+        );
     let originals: SmallVec<[(E::Value, u16); 4]> = argv
         .iter()
         .cloned()
@@ -6498,11 +6775,19 @@ where
         let segment = match (env.tag(slot), env.implicit_segment) {
             (Some(SegTag::Segment(segment)), _) | (None, Some(segment)) => segment,
             (Some(SegTag::Stack), _) => crate::Segment::Ss,
-            (None, None) => continue,
+            (Some(SegTag::Linear), _) | (None, None) => continue,
         };
         let offset_bits = segment_offset_bits(ctx, env.bits(slot));
         let wrap_bits = env.bits(slot).min(offset_bits);
         let offset = fit_value(ctx, env.get(slot), env.bits(slot), offset_bits);
+        if nonfaulting_prefetch {
+            // Linearize the hint without granting a segment fault to the
+            // provider. The provider may discard an unusable address.
+            argv[index] = ctx.segment_unchecked_linear_address(segment, offset, offset_bits);
+            input_bits[index] = crate::SEGMENTED_LINEAR_BITS;
+            changed = true;
+            continue;
+        }
         let extent = layout
             .opaque_extents
             .iter()
@@ -6530,7 +6815,9 @@ where
         input_bits[index] = crate::SEGMENTED_LINEAR_BITS;
         changed = true;
     }
-    if let Some(segment) = env.implicit_segment {
+    if let Some(segment) = env.implicit_segment
+        && !nonfaulting_prefetch
+    {
         let addressless = match &descriptor.memory {
             crate::OpaqueMemoryBehavior::Unknown => true,
             crate::OpaqueMemoryBehavior::Events(events) => {
@@ -6767,18 +7054,25 @@ pub(crate) fn insn_word(insn: &dyn InsnView) -> Option<u32> {
 }
 
 /// [`ImmExprRef::X86FpuOpcode`]: the 11-bit x87 FOP, `((escape & 7) << 8) |
-/// modrm`, after legacy prefixes (and REX in 64-bit mode); `None` without an
-/// encoding or an x87 escape byte.
+/// modrm`, after legacy prefixes (and REX or map-0 REX2 in 64-bit mode);
+/// `None` without an encoding or an x87 escape byte.
 pub(crate) fn x86_fpu_opcode(insn: &dyn InsnView) -> Option<u16> {
     let encoding = insn.encoding()?;
     let bytes = encoding.as_bytes();
     let long = insn.mode_addr_bits() == Some(64);
-    let index = bytes.iter().position(|&byte| {
+    let mut index = bytes.iter().position(|&byte| {
         !matches!(
             byte,
             0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x9b
         ) && (!long || !(0x40..=0x4f).contains(&byte))
     })?;
+    if long && bytes[index] == 0xd5 {
+        let payload = *bytes.get(index + 1)?;
+        if payload & 0x80 != 0 {
+            return None;
+        }
+        index += 2;
+    }
     let escape = *bytes.get(index)?;
     let modrm = *bytes.get(index + 1)?;
     (0xd8..=0xdf)

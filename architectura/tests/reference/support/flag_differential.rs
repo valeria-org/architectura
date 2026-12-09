@@ -900,16 +900,20 @@ pub fn execute_vector(
         ),
         BitVector::from_u64(0x1F80, 32).expect("MXCSR is 32 bits"),
     );
-    environment
-        .inner_mut()
-        .set_register(
-            RegisterDesc::new(
-                architectura_core::RegisterId::system(regmap::CR_BASE + 4, regmap::ARCH),
-                64,
-            ),
-            BitVector::from_u64(1 << 10, 64).unwrap(),
-        )
-        .unwrap();
+    // Enable SSE, SIMD exceptions, and the AVX/AVX-512 state used by the flag families.
+    for (register, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 9) | (1 << 10) | (1 << 18)),
+        (regmap::XCR0, 0xe7),
+    ] {
+        environment
+            .inner_mut()
+            .set_register(
+                regmap::system(register, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     // GPRs too: some of these families write an index or a mask to a GPR, and
     // the explicit-length string compares (`PCMPESTRI`/`PCMPESTRM`) *read* their
     // two lengths from `EAX`/`EDX`.

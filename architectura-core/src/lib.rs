@@ -272,11 +272,12 @@ pub use sm4_tables::SM4_SBOX;
 pub use types::{BinaryMode, Endian, ValueType, VecElem};
 pub use vm::{
     run as run_program, run_checked as run_program_checked, run_repeat_program_with_limits,
-    run_with_limits as run_program_with_limits, AtomicEventSpec, BuildPred,
-    CompareExchangeFailureOrderingSource, CondSrc, ControlCaseSpec, ControlCaseSpecRef, EffectSpec,
-    EffectSpecRef, FenceSpec, ImmExpr, ImmExprRef, MemoryOrderingSource, MicroOp, MicroOpRef,
-    MvexPred, ProgramFidelity, RegRef, RepeatProgramPart, RoundSrc, SemProgram, SemProgramRef,
-    Slot, TargetSpec, TargetSpecRef, TrapPayloadSpec,
+    run_with_limits as run_program_with_limits,
+    run_with_prologue_with_limits as run_program_with_prologue_with_limits, AtomicEventSpec,
+    BuildPred, CompareExchangeFailureOrderingSource, CondSrc, ControlCaseSpec, ControlCaseSpecRef,
+    EffectSpec, EffectSpecRef, FenceSpec, ImmExpr, ImmExprRef, MemoryOrderingSource, MicroOp,
+    MicroOpRef, MvexPred, ProgramFidelity, RegRef, RepeatProgramPart, RoundSrc, SemProgram,
+    SemProgramRef, Slot, TargetSpec, TargetSpecRef, TrapPayloadSpec,
 };
 #[cfg(feature = "serde")]
 pub use vm_owned::{

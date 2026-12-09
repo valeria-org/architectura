@@ -469,5 +469,5 @@ fn decoded_results_match_the_handwritten_programs() {
             .unwrap_or_else(|| panic!("{route} present"));
         crate::x86_parity::compare(route, program.program.clone().leak_static(), &expected);
     }
-    assert_eq!(unit.programs.len(), 14);
+    assert_eq!(unit.programs.len(), 16);
 }

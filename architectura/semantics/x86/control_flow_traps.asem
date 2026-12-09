@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.control_flow_traps;
 import "registers.asem";
+import "near_target.asem";
 
 fault SOFTWARE_INTERRUPT = "INT" trigger software class trap;
 fault BREAKPOINT = "#BP" trigger breakpoint class trap;
@@ -29,19 +30,24 @@ template into() {
 // the same lowering LOOP uses. The taken target is the decoded near-branch
 // target, which the decoder already truncates to the operand size (`66 E3`
 // in 32-bit mode branches to a 16-bit IP).
-template jcxz() {
+template jcxz(checked: width) {
     let count = read reg RCX : bits<addr_width>;
     let zero = const 0 : bits<addr_width>;
     let is_zero = cmp eq(count, zero);
+    static if checked {
+        expand check_direct_near_target(is_zero);
+    }
     branch is_zero to direct(imm_of_operand(0));
 }
 
 program INT3 route "INT3" = int3();
 program INT route "INT" = int();
 program INTO route "INTO" = into();
-program JCXZ route "JCXZ" = jcxz();
-program JECXZ route "JECXZ" = jcxz();
-program JRCXZ route "JRCXZ" = jcxz();
+program JCXZ route "JCXZ" = jcxz(0);
+program JECXZ route "JECXZ" = jcxz(0);
+program JRCXZ route "JRCXZ" = jcxz(0);
+program JECXZ_ARCH route "JECXZ.arch" = jcxz(1);
+program JRCXZ_ARCH route "JRCXZ.arch" = jcxz(1);
 
 form INT3 for INT3 {
     decoder "Int3";

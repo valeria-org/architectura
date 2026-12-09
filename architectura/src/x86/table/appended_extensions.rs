@@ -34,13 +34,13 @@ pub(super) const ENTRIES: &[SemEntry] = &[
     SemEntry::native("FDISI"),
     SemEntry::native("FNENI"),
     SemEntry::native("FNDISI"),
-    // MPX-aware decode paths require bounds state and faults that are not
-    // represented yet. Preserve them as opaque effects instead of exact NOPs.
-    SemEntry::sys("BNDMK", &[]),
-    SemEntry::sys("BNDCL", &[]),
-    SemEntry::sys("BNDCU", &[]),
-    SemEntry::sys("BNDCN", &[]),
-    SemEntry::sys("BNDMOV", &[]),
+    // The MPX operations use DSL bounds state. The extended forms keep the
+    // directory read in a structured opaque intrinsic.
+    SemEntry::native("BNDMK"),
+    SemEntry::native("BNDCL"),
+    SemEntry::native("BNDCU"),
+    SemEntry::native("BNDCN"),
+    SemEntry::native("BNDMOV"),
     SemEntry::sys("BNDLDX", &[]),
     SemEntry::sys("BNDSTX", &[]),
     SemEntry::nop("RESERVEDNOP"),

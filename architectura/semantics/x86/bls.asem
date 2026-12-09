@@ -1,77 +1,108 @@
 language asem 1.0;
 module x86.bls;
+import "apx_activation.asem";
+import "bmi_flags.asem";
 
-// BMI1 bit-isolate operations.
-//
-// Each flag tail is one `flags` block, so every status flag's expression is
-// stated in one place and the coverage check rejects an omission. CF is the
-// odd one out in this family — it reports a property of the *source*, not of
-// the result — so it is written as a value-level arm while ZF/SF come from the
-// role-derived primitives.
-
-template blsi() {
+// Intel APX rev. 9 §§6.12–6.14 keep the BLS operands and arithmetic in
+// EVEX map 2. APX-EVEX-BMI admission and address checks precede the read.
+fragment bls_source(apx: const) -> (source) {
+    static if apx {
+        expand require_apx();
+        static if operand_is_memory(1) {
+            let active = const 1 : bits<1>;
+            expand check_apx_memory_operand(1, active);
+        }
+    }
     let source = read operand 1 : bits<dst_width>;
+}
+
+fragment bls_undefined_flags(apx: const, result: value) -> (auxiliary, parity_value) {
+    static if apx {
+        let auxiliary = choose unspecified : bits<1>;
+        let parity_value = choose unspecified : bits<1>;
+    } else {
+        expand bmi_logic_undefined_flags(result) -> (auxiliary, parity_value);
+    }
+}
+
+// The BLS instructions derive CF from whether the source is zero.
+template blsi(apx: width, write_flags: width) {
+    expand bls_source(apx) -> (source);
     let negated = unop neg(source) : bits<dst_width>;
     let result = binop and(source, negated) : bits<dst_width>;
     write operand 0 <- result;
-    let zero = const 0 : bits<dst_width>;
-    let source_nonzero = cmp ne(source, zero);
-    flags over(result: result, a: source, b: zero) : bits<dst_width> {
-        carry     <- source_nonzero;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
+    static if write_flags {
+        let zero = const 0 : bits<dst_width>;
+        let source_nonzero = cmp ne(source, zero);
+        expand bls_undefined_flags(apx, result) -> (auxiliary, parity_value);
+        flags over(result: result, a: source, b: zero) : bits<dst_width> {
+            carry     <- source_nonzero;
+            zero      <- zf;
+            sign      <- sf;
+            overflow  <- 0;
+            aux_carry <- auxiliary;
+            parity    <- parity_value;
+        }
     }
     finish fallthrough;
 }
 
-program BLSI route "BLSI" = blsi();
+program BLSI route "BLSI" = blsi(0, 1);
+program APX_BLSI route "APX_BLSI" = blsi(1, 1);
+program APX_BLSI_NF route "APX_BLSI_NF" = blsi(1, 0);
 
-template blsr() {
-    let source = read operand 1 : bits<dst_width>;
+template blsr(apx: width, write_flags: width) {
+    expand bls_source(apx) -> (source);
     let one = const 1 : bits<dst_width>;
     let decremented = binop sub(source, one) : bits<dst_width>;
     let result = binop and(source, decremented) : bits<dst_width>;
     write operand 0 <- result;
-    let zero = const 0 : bits<dst_width>;
-    let source_zero = cmp eq(source, zero);
-    flags over(result: result, a: source, b: zero) : bits<dst_width> {
-        carry     <- source_zero;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
+    static if write_flags {
+        let zero = const 0 : bits<dst_width>;
+        let source_zero = cmp eq(source, zero);
+        expand bls_undefined_flags(apx, result) -> (auxiliary, parity_value);
+        flags over(result: result, a: source, b: zero) : bits<dst_width> {
+            carry     <- source_zero;
+            zero      <- zf;
+            sign      <- sf;
+            overflow  <- 0;
+            aux_carry <- auxiliary;
+            parity    <- parity_value;
+        }
     }
     finish fallthrough;
 }
 
-program BLSR route "BLSR" = blsr();
+program BLSR route "BLSR" = blsr(0, 1);
+program APX_BLSR route "APX_BLSR" = blsr(1, 1);
+program APX_BLSR_NF route "APX_BLSR_NF" = blsr(1, 0);
 
-template blsmsk() {
-    let source = read operand 1 : bits<dst_width>;
+template blsmsk(apx: width, write_flags: width) {
+    expand bls_source(apx) -> (source);
     let one = const 1 : bits<dst_width>;
     let decremented = binop sub(source, one) : bits<dst_width>;
     let result = binop xor(source, decremented) : bits<dst_width>;
     write operand 0 <- result;
-    let zero = const 0 : bits<dst_width>;
-    let source_zero = cmp eq(source, zero);
-    // BLSMSK's mask always has bit 0 set, so ZF is architecturally always clear
-    // rather than derived from the result.
-    flags over(result: result, a: source, b: zero) : bits<dst_width> {
-        carry     <- source_zero;
-        zero      <- 0;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
+    static if write_flags {
+        let zero = const 0 : bits<dst_width>;
+        let source_zero = cmp eq(source, zero);
+        expand bls_undefined_flags(apx, result) -> (auxiliary, parity_value);
+        // BLSMSK always sets bit 0 of the result, so ZF is always clear.
+        flags over(result: result, a: source, b: zero) : bits<dst_width> {
+            carry     <- source_zero;
+            zero      <- 0;
+            sign      <- sf;
+            overflow  <- 0;
+            aux_carry <- auxiliary;
+            parity    <- parity_value;
+        }
     }
     finish fallthrough;
 }
 
-program BLSMSK route "BLSMSK" = blsmsk();
+program BLSMSK route "BLSMSK" = blsmsk(0, 1);
+program APX_BLSMSK route "APX_BLSMSK" = blsmsk(1, 1);
+program APX_BLSMSK_NF route "APX_BLSMSK_NF" = blsmsk(1, 0);
 
 form BLSI_R32_RM32 for BLSI {
     decoder "VEX_Blsi_r32_rm32";

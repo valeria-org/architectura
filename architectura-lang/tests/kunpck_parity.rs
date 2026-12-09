@@ -12,6 +12,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
@@ -73,11 +75,13 @@ fn concat(half: i64) -> String {
 
 #[test]
 fn kunpck_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/kunpck.asem"))
-        .expect("read kunpck.asem");
-    let generated = architectura_lang::compile_to_rust("kunpck.asem", &source)
-        .unwrap_or_else(|d| panic!("kunpck.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/kunpck.asem");
+    let source = std::fs::read_to_string(&path).expect("read kunpck.asem");
+    let loader = architectura_lang::FileLoader::new("kunpck.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("kunpck.asem", &source, &loader)
+        .unwrap_or_else(|diagnostics| {
+            panic!("kunpck.asem must compile:\n{}", diagnostics.render())
+        });
 
     assert!(
         !generated.trim().is_empty(),
@@ -87,11 +91,9 @@ fn kunpck_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_concat_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/kunpck.asem")).unwrap();
-    let unit = architectura_lang::compile("kunpck.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/kunpck.asem");
+    let source = std::fs::read_to_string(&path).expect("read kunpck.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, half) in [("KUNPCKBW", 8), ("KUNPCKWD", 16), ("KUNPCKDQ", 32)] {
         let program = unit

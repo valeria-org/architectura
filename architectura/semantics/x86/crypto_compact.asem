@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.crypto_compact;
+import "avx_activation.asem";
 import "registers.asem";
 
 // Compact opaque wrappers for AES-NI and SHA. The FIPS-197 / FIPS-180
@@ -312,6 +313,8 @@ opaque intrinsic sha256rnds2 {
 }
 
 template aes_binary() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     opaque (result) = aesenc(state, key) : bits<128>;
@@ -320,6 +323,8 @@ template aes_binary() {
 }
 
 template aes_binary_last() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     opaque (result) = aesenclast(state, key) : bits<128>;
@@ -328,6 +333,8 @@ template aes_binary_last() {
 }
 
 template aes_binary_dec() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     opaque (result) = aesdec(state, key) : bits<128>;
@@ -336,6 +343,8 @@ template aes_binary_dec() {
 }
 
 template aes_binary_declast() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let state = read operand 0 : bits<128>;
     let key = read operand 1 : bits<128>;
     opaque (result) = aesdeclast(state, key) : bits<128>;
@@ -343,14 +352,26 @@ template aes_binary_declast() {
     finish fallthrough;
 }
 
-template aes_unary_imc() {
+template aes_unary_imc(vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+        expand sse_require_aligned_source();
+    }
     let source = read operand 1 : bits<128>;
     opaque (result) = aesimc(source) : bits<128>;
     write operand 0 <- result;
     finish fallthrough;
 }
 
-template aes_keygen() {
+template aes_keygen(vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+        expand sse_require_aligned_source();
+    }
     let source = read operand 1 : bits<128>;
     let imm = const imm_of_operand(2) : bits<8>;
     opaque (result) = aeskeygenassist(source, imm) : bits<128>;
@@ -358,7 +379,8 @@ template aes_keygen() {
     finish fallthrough;
 }
 
-template vaes_binary() {
+template vaes_binary(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     opaque (result) = aesenc(state, key) : bits<operand_width(0)>;
@@ -366,7 +388,8 @@ template vaes_binary() {
     finish fallthrough;
 }
 
-template vaes_binary_last() {
+template vaes_binary_last(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     opaque (result) = aesenclast(state, key) : bits<operand_width(0)>;
@@ -374,7 +397,8 @@ template vaes_binary_last() {
     finish fallthrough;
 }
 
-template vaes_binary_dec() {
+template vaes_binary_dec(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     opaque (result) = aesdec(state, key) : bits<operand_width(0)>;
@@ -382,7 +406,8 @@ template vaes_binary_dec() {
     finish fallthrough;
 }
 
-template vaes_binary_declast() {
+template vaes_binary_declast(evex: width) {
+    expand avx_require_state(evex);
     let state = read operand 1 : bits<operand_width(0)>;
     let key = read operand 2 : bits<operand_width(0)>;
     opaque (result) = aesdeclast(state, key) : bits<operand_width(0)>;
@@ -452,14 +477,18 @@ program AESENC route "AESENC" = aes_binary();
 program AESENCLAST route "AESENCLAST" = aes_binary_last();
 program AESDEC route "AESDEC" = aes_binary_dec();
 program AESDECLAST route "AESDECLAST" = aes_binary_declast();
-program AESIMC route "AESIMC" = aes_unary_imc();
-program AESKEYGENASSIST route "AESKEYGENASSIST" = aes_keygen();
-program VAESENC route "VAESENC" = vaes_binary();
-program VAESENCLAST route "VAESENCLAST" = vaes_binary_last();
-program VAESDEC route "VAESDEC" = vaes_binary_dec();
-program VAESDECLAST route "VAESDECLAST" = vaes_binary_declast();
-program VAESIMC route "VAESIMC" = aes_unary_imc();
-program VAESKEYGENASSIST route "VAESKEYGENASSIST" = aes_keygen();
+program AESIMC route "AESIMC" = aes_unary_imc(0);
+program AESKEYGENASSIST route "AESKEYGENASSIST" = aes_keygen(0);
+program VAESENC route "VAESENC" = vaes_binary(0);
+program VAESENC_EVEX route "VAESENC.evex" = vaes_binary(1);
+program VAESENCLAST route "VAESENCLAST" = vaes_binary_last(0);
+program VAESENCLAST_EVEX route "VAESENCLAST.evex" = vaes_binary_last(1);
+program VAESDEC route "VAESDEC" = vaes_binary_dec(0);
+program VAESDEC_EVEX route "VAESDEC.evex" = vaes_binary_dec(1);
+program VAESDECLAST route "VAESDECLAST" = vaes_binary_declast(0);
+program VAESDECLAST_EVEX route "VAESDECLAST.evex" = vaes_binary_declast(1);
+program VAESIMC route "VAESIMC" = aes_unary_imc(1);
+program VAESKEYGENASSIST route "VAESKEYGENASSIST" = aes_keygen(1);
 program SHA1NEXTE route "SHA1NEXTE" = sha1_nexte();
 program SHA1MSG1 route "SHA1MSG1" = sha1_msg1();
 program SHA1MSG2 route "SHA1MSG2" = sha1_msg2();
