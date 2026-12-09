@@ -341,14 +341,20 @@ void machine() {
     const std::uint8_t cpuid[] = {0x0f, 0xa2};
     cpu.load(0x1000, cpuid);
     archsem::ExecutionResult serialized = cpu.step(lifter);
+    const bool fence_rejected = serialized.detail.find("fence contract") != std::string::npos;
+    if (serialized.exit != archsem::Exit::Boundary || !fence_rejected)
+        std::cerr << "CPUID: " << archsem::to_string(serialized.exit) << ": " << serialized.detail << '\n';
     CHECK(serialized.exit == archsem::Exit::Boundary);
-    CHECK(serialized.detail.find("ordering requires a memory-model adapter") != std::string::npos);
-    CHECK(seen == "x86.cpuid");
+    CHECK(fence_rejected);
+    // Admission checks the serializing fence before invoking the CPUID callback.
+    CHECK(seen.empty());
     CHECK(cpu.pc() == 0x1000 && cpu.get("ebx") == 0);
 
     const std::uint8_t rdpmc[] = {0x0f, 0x33};
     cpu.load(0x2000, rdpmc);
-    CHECK(cpu.step(lifter).ok());
+    archsem::ExecutionResult counter = cpu.step(lifter);
+    if (!counter.ok()) std::cerr << "RDPMC: " << counter.detail << '\n';
+    CHECK(counter.ok());
     CHECK(seen == "x86.rdpmc");
     CHECK(cpu.get("rax") == 0x89abcdefu && cpu.get("rdx") == 0x01234567u);
 
@@ -373,7 +379,9 @@ void machine() {
     });
     const std::uint8_t xor_eax[] = {0x31, 0xc0};
     xor_machine.load(0x1000, xor_eax);
-    CHECK(xor_machine.step(lifter).ok());
+    archsem::ExecutionResult xored = xor_machine.step(lifter);
+    if (!xored.ok()) std::cerr << "XOR: " << xored.detail << '\n';
+    CHECK(xored.ok());
     CHECK(xor_machine.get("af") == 1);
     CHECK(unspecified_af == 1 && af_policy == 1);
 }

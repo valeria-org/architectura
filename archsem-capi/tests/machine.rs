@@ -2232,20 +2232,18 @@ fn opaque_operations_run_through_the_callers_handler() {
     };
     let outcome = machine.step();
     assert_eq!(outcome.exit, abi::EXIT_BOUNDARY, "{outcome:?}");
+    assert!(outcome.detail.contains("fence contract"), "{outcome:?}");
     assert!(
-        outcome
-            .detail
-            .contains("ordering requires a memory-model adapter"),
-        "{outcome:?}"
+        seen.is_empty(),
+        "CPUID was invoked before admission: {seen:?}"
     );
-    assert_eq!(seen, ["x86.cpuid"]);
     assert_eq!(machine.pc(), 0x1000);
     assert_eq!(machine.get("rbx"), 0);
 
     machine.load(0x2000, &[0x0f, 0x33]); // rdpmc
     let outcome = machine.step();
     assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
-    assert_eq!(seen, ["x86.cpuid", "x86.rdpmc"]);
+    assert_eq!(seen, ["x86.rdpmc"]);
     assert_eq!(machine.get("rax"), 0x4141_0000);
     assert_eq!(machine.get("rdx"), 0);
 }
@@ -2813,6 +2811,22 @@ unsafe extern "C" fn decline(
 
 #[test]
 fn architecturally_unspecified_values_come_from_the_choice_handler() {
+    unsafe extern "C" fn choose_xor_af(
+        context: *mut std::ffi::c_void,
+        request: *const abi::ChoiceRequest,
+        value: *mut u64,
+    ) -> std::ffi::c_int {
+        let request = unsafe { &*request };
+        let log = unsafe { &mut *(context as *mut Vec<(u32, u32, u16)>) };
+        log.push((request.kind, request.domain, request.bits));
+        if request.kind != abi::CHOICE_KIND_UNSPECIFIED {
+            // Leave the implementation-defined AF-clear profile disabled.
+            return 0;
+        }
+        unsafe { *value = 1 };
+        1
+    }
+
     let run = |handler: Option<abi::ChoiceFn>, log: &mut Vec<(u32, u32, u16)>| {
         let machine = Machine::new(abi::ARCH_X86_64, 0);
         machine.set("rax", 7);
@@ -2830,10 +2844,17 @@ fn architecturally_unspecified_values_come_from_the_choice_handler() {
         0,
         "declining takes the default"
     );
-    assert_eq!(run(Some(choose_ones), &mut log), 1);
+    assert_eq!(run(Some(choose_xor_af), &mut log), 1);
     assert_eq!(
         log,
-        [(abi::CHOICE_KIND_UNSPECIFIED, abi::CHOICE_DOMAIN_ANY, 1)]
+        [
+            (abi::CHOICE_KIND_UNSPECIFIED, abi::CHOICE_DOMAIN_ANY, 1),
+            (
+                abi::CHOICE_KIND_IMPLEMENTATION_DEFINED,
+                abi::CHOICE_DOMAIN_ANY,
+                1
+            ),
+        ]
     );
 }
 
