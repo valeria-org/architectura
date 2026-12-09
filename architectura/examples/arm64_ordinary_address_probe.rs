@@ -1,14 +1,16 @@
 //! Record ordinary A64 address preparation, access ordering, and writeback.
-use architectura::arm64::decode::{sem_index, Farm64Decoder};
+use architectura::arm64::decode::{Farm64Decoder, sem_index};
 use architectura::arm64::{
-    self,
+    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS, CpaLevel, CpaPolicy,
     guest::{Bindings, FEATURE_NAMES},
-    regmap, CpaLevel, CpaPolicy, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
+    regmap,
 };
 use architectura::reference::aarch64_guest::{MemoryPolicy, State};
+use architectura::reference::aarch64_memory::RangePrefetch;
 use architectura::reference::{
     BitVector, ConcreteEnvironment, ExecutionEvent, FaultInjectingEnvironment, NthMemoryFault,
-    ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, RegisterEnvironment,
+    ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
+    RegisterEnvironment,
 };
 use architectura_core::{
     AddrSpace, BinaryMode, DecodeContext, DecodeFeature, Decoder, EnabledFeatures, FaultClass,
@@ -204,9 +206,15 @@ fn observe(
     let first = env.read_register(regmap::gpr(0, 64)).unwrap().low_u64();
     let second = env.read_register(regmap::gpr(3, 64)).unwrap().low_u64();
     let wb = env.read_register(base_reg).unwrap().low_u64();
-    writeln!(output, "{index},{level},{},{},{},{fault},{address:016x},{updated:016x},{wb:016x},{first:016x},{second:016x},{footprint},{},{}",
-             u8::from(enable), u8::from(inject), u8::from(fp),
-             access_step.map_or(0, |step| step + 1), writeback_step.map_or(0, |step| step + 1))
+    writeln!(
+        output,
+        "{index},{level},{},{},{},{fault},{address:016x},{updated:016x},{wb:016x},{first:016x},{second:016x},{footprint},{},{}",
+        u8::from(enable),
+        u8::from(inject),
+        u8::from(fp),
+        access_step.map_or(0, |step| step + 1),
+        writeback_step.map_or(0, |step| step + 1)
+    )
 }
 
 fn prefetch_address(
@@ -330,6 +338,135 @@ fn observe_prefetch(decode: &DecodeContext<NoDecodeState>) -> io::Result<()> {
     output.flush()
 }
 
+fn range_word(operation: u8, rm: u32, rn: u32) -> u32 {
+    let op = u32::from(operation);
+    0xf8a0_4818 | (rm << 16) | (rn << 5) | ((op & 32) << 10) | ((op & 24) << 9) | (op & 7)
+}
+
+fn range_prefetch(
+    decode: &DecodeContext<NoDecodeState>,
+    env: &mut ConcreteEnvironment,
+    word: u32,
+) -> ReferenceExecution {
+    let insn = Farm64Decoder
+        .decode(&word.to_le_bytes(), PC, decode)
+        .unwrap()
+        .instruction;
+    let entry = &ARM64_SEMANTICS[usize::from(sem_index(insn.instruction()).unwrap().get())];
+    assert_eq!(entry.mnemonic, "RPRFM");
+    let mut emitter = ReferenceEmitter::new(env, ReferenceEmitterConfig::default());
+    let result = arm64::lift_checked(
+        &mut LiftCtx {
+            emitter: &mut emitter,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile: arm64::profile_of(A64).unwrap(),
+            insn_va: PC,
+            next_va: insn.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        &insn,
+        entry,
+    );
+    let report = emitter.finish_vm(result);
+    assert!(
+        matches!(report.completion, Ok(ReferenceCompletion::Control(_))),
+        "{word:08x}: {:?}",
+        report.completion
+    );
+    assert!(report.outcome.state_delta.registers.is_empty());
+    assert!(report.outcome.state_delta.memory.is_empty());
+    report
+}
+
+fn observe_range_prefetch(enabled: &DecodeContext<NoDecodeState>) {
+    const BASE: u64 = 0xff00_0000_0000_0003;
+    let limits = &ResourceLimits::STANDARD;
+    let features = EnabledFeatures::try_from_iter(
+        (0..ARM64_MANIFEST.extensions.len())
+            .map(|i| DecodeFeature(i as u16))
+            .filter(|f| *f != arm64::manifest::ARM64_FEATURE_RPRFM),
+        limits,
+    )
+    .unwrap();
+    let disabled =
+        DecodeContext::for_manifest(&ARM64_MANIFEST, A64, features, NoDecodeState, limits).unwrap();
+    let metadata_cases = [
+        (
+            -2_097_152_i32,
+            2_097_151_i32,
+            65_536_u32,
+            1_u32,
+            Some(1 << 29),
+        ),
+        (42, -3, 2, 15, Some(1 << 15)),
+        (0, 0, 1, 0, None),
+    ];
+    let mut empty_env = ConcreteEnvironment::new();
+    let mut env = ConcreteEnvironment::new();
+    for base in [regmap::REG_SP, regmap::gpr(1, 64)] {
+        env.set_register(base, bv(BASE, 64)).unwrap();
+    }
+    for operation in 0..64 {
+        let rn = if operation & 1 == 0 { 31 } else { 1 };
+        let word = range_word(operation, 2, rn);
+        assert!(
+            range_prefetch(&disabled, &mut empty_env, word)
+                .outcome
+                .events
+                .is_empty()
+        );
+        for (length, stride, count, reuse_code, reuse) in metadata_cases {
+            let signed_22 = |v: i32| (v as u64) & 0x3f_ffff;
+            let metadata = (u64::from(reuse_code) << 60)
+                | (signed_22(stride) << 38)
+                | (u64::from(count - 1) << 22)
+                | signed_22(length);
+            env.set_register(regmap::gpr(2, 64), bv(metadata, 64))
+                .unwrap();
+            let report = range_prefetch(enabled, &mut env, word);
+            let hints: Vec<_> = report
+                .outcome
+                .events
+                .iter()
+                .filter_map(RangePrefetch::from_execution)
+                .collect();
+            assert_eq!(
+                hints,
+                [RangePrefetch {
+                    address: BASE,
+                    length,
+                    stride,
+                    count,
+                    reuse,
+                    operation
+                }]
+            );
+        }
+        let report = range_prefetch(enabled, &mut env, range_word(operation, 31, rn));
+        let hints: Vec<_> = report
+            .outcome
+            .events
+            .iter()
+            .filter_map(RangePrefetch::from_execution)
+            .collect();
+        assert_eq!(
+            hints,
+            [RangePrefetch {
+                address: BASE,
+                length: 0,
+                stride: 0,
+                count: 1,
+                reuse: None,
+                operation
+            }]
+        );
+    }
+    println!("RPRFM: 256 decoded range hints and 64 feature-disabled no-ops passed");
+}
+
 fn main() -> io::Result<()> {
     let features = EnabledFeatures::try_from_iter(
         (0..ARM64_MANIFEST.extensions.len()).map(|n| DecodeFeature(n as u16)),
@@ -346,6 +483,10 @@ fn main() -> io::Result<()> {
     .unwrap();
     if std::env::args().nth(1).as_deref() == Some("--prefetch") {
         return observe_prefetch(&decode);
+    }
+    if std::env::args().nth(1).as_deref() == Some("--range-prefetch") {
+        observe_range_prefetch(&decode);
+        return Ok(());
     }
     #[cfg(feature = "record")]
     if std::env::args().nth(1).as_deref() == Some("--address-routes") {

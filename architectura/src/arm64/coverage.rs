@@ -112,7 +112,10 @@ pub fn modeled_with_opaque_boundary(mnemonic: &str) -> bool {
                 || features.floating_point
                 || modeled_scalable(mnemonic)
                 || modeled_fp_bits(mnemonic)
-                || matches!(mnemonic, "FRECPX" | "FRECPE" | "FRSQRTE" | "FABS" | "FNEG"))
+                || matches!(
+                    mnemonic,
+                    "FRECPX" | "FRECPE" | "FRSQRTE" | "FABS" | "FNEG" | "CHKFEAT"
+                ))
                 && features.opaque_boundary
         })
 }
@@ -140,6 +143,16 @@ pub fn audited_fidelity(entry: &SemEntry) -> SemanticFidelity {
     let architecture_program = crate::arm64::programs::program_for(entry.mnemonic);
     let program = architecture_program.or(entry.program);
     let features = program.map(program_coverage_features);
+    if crate::arm64::apple::system::is_mnemonic(entry.mnemonic) {
+        return reviewed_claim(
+            CoverageLabel::Partial,
+            FidelityReasons::OPAQUE_PRIMITIVE
+                .union(FidelityReasons::MISSING_ARCHITECTURAL_STATE)
+                .union(FidelityReasons::MISSING_FAULT_DETAIL)
+                .union(FidelityReasons::MISSING_ORDERING_DETAIL),
+            features,
+        );
+    }
     if structured_transfer(entry.mnemonic) {
         // Guest bindings resolve the pre-access checks from effective control
         // state. Per-access tag checks and exception entry still need the
@@ -233,7 +246,7 @@ pub fn audited_fidelity(entry: &SemEntry) -> SemanticFidelity {
                 _ => claim,
             };
         }
-        if matches!(entry.mnemonic, "FABS" | "FNEG") && features.opaque_boundary {
+        if matches!(entry.mnemonic, "FABS" | "FNEG" | "CHKFEAT") && features.opaque_boundary {
             return reviewed_claim(
                 CoverageLabel::Partial,
                 FidelityReasons::MISSING_ARCHITECTURAL_STATE,

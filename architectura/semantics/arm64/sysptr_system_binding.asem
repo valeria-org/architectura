@@ -9,10 +9,10 @@ module arm64.sysptr_system_binding;
 // effects and fault before explicit results commit. `WFET`/`WFIT` receive the
 // captured absolute timeout and return only when execution may resume. Hints
 // retain their named architectural event (never an unrecognized no-op).
-// TME needs a checkpoint/rollback-capable guest: `TSTART` returns status and
-// the aborted PC (zero on ordinary success) and resumes there; `TCANCEL`
-// returns the outer continuation PC; `TCOMMIT` keeps nesting depth; `TTEST`
-// returns the depth. Each mnemonic has its own binding identity.
+// Active TME needs a checkpoint and transactional memory. `TSTART` returns
+// status and a redirection PC, with zero for execution that continues normally.
+// `TCANCEL` returns the outer continuation or the next PC. `TCOMMIT` retires
+// one nesting level. `TTEST` returns the depth.
 // `archsem_arm64::system_extra` selects the route by mnemonic.
 
 fragment binding_inputs {
@@ -31,12 +31,23 @@ template binding<B: opaque>() {
     finish fallthrough;
 }
 
-// TTEST, GCSPOPM, GCSSS2, CHKFEAT: the binding's value goes to the
+// TTEST: the binding's value goes to the
 // destination GPR.
 template binding_read<B: opaque>() {
     expand binding_inputs;
     opaque (value) = B(word, low, high, pc, next_pc) : bits<64>;
     write operand 3 <- value;
+    finish fallthrough;
+}
+
+// GCSEnabled can leave Xt untouched. Keep the write outside the guest
+// service and predicate it separately from the returned record's data.
+template gcs_read<B: opaque>() {
+    expand binding_inputs;
+    opaque (value, commit) = B(word, low, high, pc, next_pc) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let write_result = cmp ne(commit, zero);
+    when write_result { write decoded operand 3 <- value : bits<64> parent bits<64> preserve; }
     finish fallthrough;
 }
 
@@ -63,24 +74,25 @@ template binding_write_pair<B: opaque>() {
     finish fallthrough;
 }
 
-// TSTART: the status is written only on the ordinary-success path (aborted
-// PC zero); an abort resumes at the returned PC, whose handler observes the
-// outer checkpoint.
+// For TSTART without redirection the status is written to its destination.
+// With redirection the binding has restored the outer checkpoint and status.
 template transaction_start<B: opaque>() {
     expand binding_inputs;
     opaque (status, aborted_pc) = B(word, low, high, pc, next_pc) : bits<64>;
     let zero = const 0 : bits<64>;
     let pc_test = cmp eq(aborted_pc, zero);
-    when pc_test { write decoded operand 3 <- status : bits<64> parent bits<64> zero_extend; }
+    when pc_test { write decoded operand 3 <- status : bits<64> parent bits<64> preserve; }
     let pc_test = cmp ne(aborted_pc, zero);
     branch pc_test to indirect(aborted_pc);
 }
 
-// TCANCEL: continue at the outer continuation PC.
+// TCANCEL: continue at the outer continuation PC, or fall through
+// when Non-transactional state leaves nothing to cancel.
 template transaction_cancel<B: opaque>() {
     expand binding_inputs;
     opaque (target) = B(word, low, high, pc, next_pc) : bits<64>;
-    jump indirect(target);
+    let aborted = cmp ne(target, next_pc);
+    branch aborted to indirect(target);
 }
 
 // RPRFM: range metadata in the second source register: [59:38] signed
@@ -106,7 +118,7 @@ template range_prefetch<B: opaque>() {
     let reuse = zext(reuse) : bits<64>;
     let work = const 1 : bits<64>;
     let count = binop add(count, work) : bits<64>;
-    // Reuse distance d = 0 is unlimited (all ones); otherwise it is
+    // Reuse distance d = 0 is unknown (all ones); otherwise it is
     // 32 KiB << ((15 - d) & 15) bytes.
     let work = const 15 : bits<64>;
     let work = binop sub(work, reuse) : bits<64>;
@@ -285,7 +297,7 @@ opaque intrinsic ttest_binding {
 
 opaque intrinsic gcspopm_binding {
     identity: "aarch64.system.gcspopm.binding";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -308,7 +320,7 @@ opaque intrinsic gcspopm_binding {
 
 opaque intrinsic gcsss2_binding {
     identity: "aarch64.system.gcsss2.binding";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -329,27 +341,39 @@ opaque intrinsic gcsss2_binding {
     };
 }
 
-opaque intrinsic chkfeat_binding {
-    identity: "aarch64.system.chkfeat.binding";
+opaque intrinsic chkfeat_gcs_enabled {
+    identity: "aarch64.system.chkfeat.gcs_enabled";
     revision: 0;
-    reason: external_environment;
+    reason: architecture_intrinsic;
     inputs: ();
     outputs: ();
-    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
-    memory: unknown;
-    faults: unknown;
+    default_output: value defined;
+    registers: ();
+    memory: none;
+    faults: none;
     control: fall_through;
-    choices: none;
+    choices: ();
     volatile: true;
     fidelity: {
         coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: (none);
-        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        determinism: deterministic;
+        choice_kinds: ();
+        facets: (external, ordering);
         approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state);
     };
+}
+
+// Arm A64 chkfeat.xml and AArch64_ChkFeat. Only selector bit 0 can change.
+// Without FEAT_CHK the encoding is an architectural NOP.
+template chkfeat() {
+    opaque (clear_gcs) = chkfeat_gcs_enabled() : bits<1>;
+    let selector = read operand 1 : bits<64>;
+    let keep = const 0xfffffffffffffffe : bits<64>;
+    let result = binop and(selector, keep) : bits<64>;
+    when clear_gcs { write decoded operand 3 <- result : bits<64> parent bits<64> preserve; }
+    finish fallthrough;
 }
 
 opaque intrinsic tcommit_binding {
@@ -746,11 +770,26 @@ opaque intrinsic clrbhb_binding {
 opaque intrinsic rprfm_binding {
     identity: "aarch64.system.rprfm.binding";
     revision: 0;
-    reason: external_environment;
-    inputs: ();
+    reason: architecture_intrinsic;
+    inputs: (value, address, value, value, value, value);
     outputs: ();
-    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
-    memory: unknown;
+    registers: ();
+    memory: events {
+        event cache_or_prefetch_visible {
+            address: input(1);
+            data: ();
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: unknown;
+            endian: unknown;
+            class: prefetch;
+            volatility: volatile;
+            ordering: not_applicable;
+            atomicity: non_atomic;
+            may_fault: never;
+        }
+    };
     faults: none;
     control: fall_through;
     choices: none;
@@ -759,10 +798,10 @@ opaque intrinsic rprfm_binding {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, registers, flags, memory, faults, control, progress);
+        facets: (external, ordering, memory);
         approximation: unknown;
         evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+        reasons: (opaque_primitive);
     };
 }
 
@@ -773,9 +812,9 @@ program TLBIP @slots(12) @identity("aarch64.system.tlbip.binding") route "TLBIP"
 program TSTART @slots(12) @identity("aarch64.system.tstart.binding") route "TSTART" = transaction_start<tstart_binding>();
 program TCANCEL @slots(12) @identity("aarch64.system.tcancel.binding") route "TCANCEL" = transaction_cancel<tcancel_binding>();
 program TTEST @slots(12) @identity("aarch64.system.ttest.binding") route "TTEST" = binding_read<ttest_binding>();
-program GCSPOPM @slots(12) @identity("aarch64.system.gcspopm.binding") route "GCSPOPM" = binding_read<gcspopm_binding>();
-program GCSSS2 @slots(12) @identity("aarch64.system.gcsss2.binding") route "GCSSS2" = binding_read<gcsss2_binding>();
-program CHKFEAT @slots(12) @identity("aarch64.system.chkfeat.binding") route "CHKFEAT" = binding_read<chkfeat_binding>();
+program GCSPOPM @slots(12) @identity("aarch64.system.gcspopm.binding") route "GCSPOPM" = gcs_read<gcspopm_binding>();
+program GCSSS2 @slots(12) @identity("aarch64.system.gcsss2.binding") route "GCSSS2" = gcs_read<gcsss2_binding>();
+program CHKFEAT @identity("aarch64.system.chkfeat") route "CHKFEAT" = chkfeat();
 program TCOMMIT @slots(12) @identity("aarch64.system.tcommit.binding") route "TCOMMIT" = binding<tcommit_binding>();
 program GCSPUSHM @slots(12) @identity("aarch64.system.gcspushm.binding") route "GCSPUSHM" = binding<gcspushm_binding>();
 program GCSSS1 @slots(12) @identity("aarch64.system.gcsss1.binding") route "GCSSS1" = binding<gcsss1_binding>();

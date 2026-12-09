@@ -1,6 +1,6 @@
 language asem 1.0;
 module arm64.fp_multiply_negate;
-import "registers.asem";
+import "fp_common.asem";
 
 opaque intrinsic fnmul_effects {
     identity: "aarch64.fnmul.effects";
@@ -35,29 +35,28 @@ pattern FNMUL {
     let b = read operand 2 : bits<dst_width>;
     let control = read reg FPCR : bits<32>;
     let parent @slot(10) = read decoded operand 1 parent bits<128>;
+    opaque (effective) = round_controls(control) : bits<3>;
+    let ah = trunc(effective) : bits<1>;
+    let shift = const 1 : bits<3>;
+    let merge_wide = binop lshr(effective, shift) : bits<3>;
+    let merging = trunc(merge_wide) : bits<1>;
     let product = fp_binop_ex mul(a, b) : bits<dst_width> round(control_reg FPCR);
     let result = fp_unop neg(product) : bits<dst_width>;
-    static if dst_width_eq(32) {
-        let magnitude_mask = const 2147483647 : bits<dst_width>;
-        let infinity = const 2139095040 : bits<dst_width>;
+    let magnitude_mask = const mask(sub(dst_width, 1)) : bits<dst_width>;
+    static if dst_width_eq(16) {
+        let infinity = const 0x7c00 : bits<dst_width>;
     } else {
-        let magnitude_mask = const 9223372036854775807 : bits<dst_width>;
-        let infinity = const 9218868437227405312 : bits<dst_width>;
+        static if dst_width_eq(32) {
+            let infinity = const 0x7f800000 : bits<dst_width>;
+        } else {
+            let infinity = const 0x7ff0000000000000 : bits<dst_width>;
+        }
     }
     let preserve_nan = binop and(product, magnitude_mask) : bits<dst_width>;
     let preserve_nan = cmp ugt(preserve_nan, infinity);
-    let shift = const 1 : bits<32>;
-    let ah = binop lshr(control, shift) : bits<32>;
-    let ah = trunc(ah) : bits<1>;
     let preserve_nan = binop and(preserve_nan, ah) : bits<1>;
     let result = select(preserve_nan, product, result);
     opaque () = fnmul_effects(a, b) : bits<dst_width>;
-    let clear = zext(result) : bits<128>;
-    let merge = vec_insert(parent, result, 0);
-    let shift = const 2 : bits<32>;
-    let nep = binop lshr(control, shift) : bits<32>;
-    let nep = trunc(nep) : bits<1>;
-    let full = select(nep, merge, clear);
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    expand scalar_nep_write(result, parent, merging);
     finish fallthrough;
 }

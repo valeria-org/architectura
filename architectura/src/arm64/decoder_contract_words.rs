@@ -1,7 +1,7 @@
 //! Generated farm64 decoder-form representatives.
 //! Regenerate with `cargo run -p architectura --features arm64,ir,record --example arm64_code_sweep > architectura/src/arm64/decoder_contract_words.rs`.
 
-// 7199 real farm64 representatives.
+// 7208 real farm64 representatives.
 pub(crate) const DECODER_CONTRACT_WORDS: &[u32] = &[
     0x5ac02000, 0xdac02000, 0x0e60b800, 0x4e60b800, 0x0ea0b800, 0x4ea0b800, 0x4ee0b800, 0x4e20b800,
     0x0e20b800, 0x5ee0b800, 0x1a000000, 0x9a000000, 0x3a000000, 0xba000000, 0x0b20401f, 0x0b200000,
@@ -903,4 +903,6 @@ pub(crate) const DECODER_CONTRACT_WORDS: &[u32] = &[
     0xe11f8060, 0xe13f8060, 0x0d418441, 0x4d418441, 0x0d018441, 0x4d018441, 0xdac18bfe, 0xdac18ffe,
     0xdac1bbfe, 0xdac1bffe, 0xf6200200, 0xf6600200, 0xd4200010, 0x76000240, 0x76000260, 0xf6000200,
     0xf6400200, 0xf6c00200, 0xf6e00200, 0xf6000240, 0xd503271f, 0xd50326df, 0xd50326ff,
+    0x00200001, 0x00200401, 0x00200801, 0x00200ffe, 0x0020145f, 0x00201460, 0x00201461, 0x00201462,
+    0x00201463, 0x00201308,
 ];

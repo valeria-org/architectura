@@ -657,3 +657,179 @@ program APPLE_VECFP @slots(5) @identity("aarch64.apple.vecfp.binding") route "VE
 program APPLE_MATINT @slots(5) @identity("aarch64.apple.matint.binding") route "MATINT" = binding<matint_binding>();
 program APPLE_MATFP @slots(5) @identity("aarch64.apple.matfp.binding") route "MATFP" = binding<matfp_binding>();
 program APPLE_GENLUT @slots(5) @identity("aarch64.apple.genlut.binding") route "GENLUT" = binding<genlut_binding>();
+
+// Apple MUL53 has no public Apple ISA manual. The hardware evidence is
+// InstrSem section 6.3 and Appendix D (https://misc0110.net/files/instrsem_sec26.pdf)
+// and the original H10 measurements
+// (https://gist.github.com/TrungNguyen1909/5b323edda9a21550a1621af506e8ce5f).
+// The destructive destination and the source each contribute two unsigned
+// 53-bit inputs in 64-bit lanes. Each output zero-extends its 53-bit half.
+template mul53(shift: width) {
+    let dest = read operand 0 : bits<128>;
+    let source = read operand 1 : bits<128>;
+    let result = const 0 : bits<128>;
+    static for lane in 0 .. 2 {
+        let lhs = vec_extract(dest, lane) : bits<64>;
+        let rhs = vec_extract(source, lane) : bits<64>;
+        let lhs = trunc(lhs) : bits<53>;
+        let rhs = trunc(rhs) : bits<53>;
+        let lhs = zext(lhs) : bits<128>;
+        let rhs = zext(rhs) : bits<128>;
+        let product = binop mul(lhs, rhs) : bits<128>;
+        let amount = const shift : bits<128>;
+        let half = binop lshr(product, amount) : bits<128>;
+        let half = trunc(half) : bits<53>;
+        let half = zext(half) : bits<64>;
+        let result = vec_insert(result, half, lane);
+    }
+    write operand 0 <- result;
+    finish fallthrough;
+}
+
+program APPLE_MUL53LO @identity("aarch64.apple.mul53lo") route "MUL53LO" = mul53(0);
+program APPLE_MUL53HI @identity("aarch64.apple.mul53hi") route "MUL53HI" = mul53(53);
+
+// Apple private system operations. Their full words preserve selector 31
+// and distinguish the four hardware-observed SDSB domains. The guest owns the
+// register/status results, memory or ordering effects and architectural faults.
+// Provenance and interpretation limits are in arm64::apple::system.
+template system_binding<B: opaque>() {
+    let word = const insn_word : bits<32>;
+    let pc = const insn_addr : bits<64>;
+    let next_pc = const next_addr : bits<64>;
+    opaque () = B(word, pc, next_pc) : bits<64>;
+    finish fallthrough;
+}
+
+opaque intrinsic wkdmc_binding {
+    identity: "aarch64.apple.system.wkdmc";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic wkdmd_binding {
+    identity: "aarch64.apple.system.wkdmd";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic at_as1elx_binding {
+    identity: "aarch64.apple.system.at_as1elx";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic sdsb_binding {
+    identity: "aarch64.apple.system.sdsb";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+program APPLE_WKDMC @slots(3) @identity("aarch64.apple.system.wkdmc") route "WKDMC" = system_binding<wkdmc_binding>();
+program APPLE_WKDMD @slots(3) @identity("aarch64.apple.system.wkdmd") route "WKDMD" = system_binding<wkdmd_binding>();
+program APPLE_AT_AS1ELX @slots(3) @identity("aarch64.apple.system.at_as1elx") route "AT_AS1ELX" = system_binding<at_as1elx_binding>();
+program APPLE_SDSB @slots(3) @identity("aarch64.apple.system.sdsb") route "SDSB" = system_binding<sdsb_binding>();
+
+// XNU supplies the PA in X8. Cache targets, completion and faults belong
+// to the platform service. The instruction's normal successor is its next PC.
+opaque intrinsic dc_incpa4k_binding {
+    identity: "aarch64.apple.system.dc_incpa4k";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, address);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+template dc_incpa4k() {
+    let word = const insn_word : bits<32>;
+    let pc = const insn_addr : bits<64>;
+    let next_pc = const next_addr : bits<64>;
+    let addr = read operand 0 : bits<64>;
+    opaque () = dc_incpa4k_binding(word, pc, next_pc, addr) : bits<64>;
+    finish fallthrough;
+}
+
+program APPLE_DC_INCPA4K @slots(4) @identity("aarch64.apple.system.dc_incpa4k") route "DC_INCPA4K" = dc_incpa4k();

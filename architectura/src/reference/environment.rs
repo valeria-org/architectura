@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize};
 use architectura_core::ReservationId;
 use architectura_core::{
     AddrSpace, AddressableUnitWidth, AtomicOp, Atomicity, BinOp, ChoiceContext, ChoiceDomainRef,
-    ChoiceSpec, FpCmp, FpOp, FpUnOp, GuardPolicy, MemoryAccessRequest, MemoryEndian,
+    ChoiceSpec, FenceRequest, FpCmp, FpOp, FpUnOp, GuardPolicy, MemoryAccessRequest, MemoryEndian,
     MemoryEventDescriptor, OpaqueExecutionId, OpaqueIntrinsic, RegisterDesc, RegisterId,
     RegisterWritePolicy, ReservationAction, RoundMode, TransferMask,
 };
@@ -33,7 +33,9 @@ pub struct OpaqueResult {
 }
 
 /// One concrete access inside a guest service. The virtual address excludes
-/// the pointer tag, where applicable, and has not been translated to a PA.
+/// the pointer tag where applicable. A physical PageTable fetch records the
+/// descriptor address there instead. Translated RCW uses it for the
+/// admitted backing address and preserves the original VA separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpaqueMemoryAccess {
     pub kind: MemoryAccessKind,
@@ -46,12 +48,65 @@ pub struct OpaqueMemoryAccess {
     pub outcome: Result<BitVector, EnvironmentError>,
 }
 
+/// One issued guarded compare/exchange, including the read value and any
+/// committed write even when the instruction ultimately faults.
+#[cfg(feature = "arm64-semantics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpaqueGcsCompareExchange {
+    pub logical_address: u64,
+    pub location: crate::arm64::gcs::AtomicStackLocation,
+    pub endian: MemoryEndian,
+    pub expected: u64,
+    pub desired: u64,
+    pub observed: Option<u64>,
+    pub written: Option<u64>,
+}
+
+#[cfg(feature = "arm64-semantics")]
+impl OpaqueGcsCompareExchange {
+    pub fn request(self) -> MemoryAccessRequest {
+        self.location.request(self.endian)
+    }
+
+    pub const fn descriptor(self) -> MemoryEventDescriptor {
+        use architectura_core::{
+            CompareExchangeFailureOrdering, FalseStatusValue, MemoryEventBindings, MemoryEventKind,
+        };
+        MemoryEventDescriptor::new(MemoryEventKind::CompareExchange)
+            .with_bindings(MemoryEventBindings::ABSENT)
+            .with_false_status(FalseStatusValue::NotApplicable)
+            .with_compare_exchange_failure_ordering(CompareExchangeFailureOrdering::SameAsEvent)
+    }
+
+    pub(crate) fn valid_write(self, faulted: bool) -> bool {
+        match self.observed {
+            None => faulted && self.written.is_none(),
+            Some(observed) if observed == self.expected => {
+                self.written == Some(self.desired) || (faulted && self.written.is_none())
+            }
+            Some(observed) => self.written.is_none() || self.written == Some(observed),
+        }
+    }
+}
+
 /// Intrinsic ordering authored by one dynamic service invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpaqueMemoryOrder {
     None,
     Aarch64MopsCopy,
+    /// An executed A64 GCSB effect with no associated memory access.
+    Aarch64GcsBarrier,
+    /// The GCSSS2 load and reseal attempts. A successful store's physical
+    /// address pairs it with the mutation, while the trace preserves its VA.
+    Aarch64GcsStackSwitch {
+        backing_write_address: Option<u64>,
+        synchronized: bool,
+    },
+    /// One GCSSS1 transaction. Its read and optional write are never listed
+    /// as separate memory accesses in the same trace.
+    #[cfg(feature = "arm64-semantics")]
+    Aarch64GcsCompareExchange(Option<OpaqueGcsCompareExchange>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +116,37 @@ pub struct OpaqueMemoryTrace {
 }
 
 impl OpaqueMemoryTrace {
+    pub(crate) fn effect_count(&self) -> usize {
+        #[cfg(feature = "arm64-semantics")]
+        if matches!(self.order, OpaqueMemoryOrder::Aarch64GcsCompareExchange(Some(_))) {
+            return self.accesses.len().saturating_add(1);
+        }
+        self.accesses.len()
+    }
+
+    pub(crate) fn retained_value_count(&self) -> usize {
+        let ordinary = self.accesses.len().saturating_mul(3);
+        #[cfg(feature = "arm64-semantics")]
+        if let OpaqueMemoryOrder::Aarch64GcsCompareExchange(Some(event)) = self.order {
+            // Logical, virtual and backing addresses, expected and desired,
+            // and whichever of the observed and written values are present.
+            return ordinary.saturating_add(
+                5 + usize::from(event.observed.is_some()) + usize::from(event.written.is_some())
+            );
+        }
+        ordinary
+    }
+
+    /// Position of the GCSB marker after the recorded attempts and, for
+    /// GCSSS2, after the GCSPR write and before the destination write.
+    pub fn gcs_barrier_position(&self) -> Option<usize> {
+        matches!(
+            self.order,
+            OpaqueMemoryOrder::Aarch64GcsBarrier
+                | OpaqueMemoryOrder::Aarch64GcsStackSwitch { synchronized: true, .. }
+        ).then_some(self.accesses.len())
+    }
+
     /// The C25582 same-VA MOPS edge. Indices identify accesses in this
     /// invocation. A copy's data provenance instead follows transfer offsets.
     pub fn intrinsic_order(&self, before: usize, after: usize) -> bool {
@@ -220,6 +306,16 @@ pub enum ExclusiveStoreEffect {
 }
 
 pub trait MemoryEnvironment {
+    /// Does this environment model the requested instruction-stream barrier?
+    fn supports_instruction_fence(&self, _request: &FenceRequest) -> bool {
+        false
+    }
+
+    /// Commit an admitted instruction-stream barrier. An error leaves the
+    /// environment unchanged. This hook conveys no data-memory ordering.
+    fn instruction_fence(&mut self, _request: &FenceRequest) -> Result<(), EnvironmentError> {
+        Err(EnvironmentError::unsupported("instruction fence", "missing instruction-stream policy"))
+    }
     /// Resolve the byte order of the admitted guest access. The default uses
     /// the request's declared order.
     fn memory_endian(&self, request: &MemoryAccessRequest) -> MemoryEndian {
@@ -665,6 +761,13 @@ impl<E: RegisterEnvironment> RegisterEnvironment for FaultInjectingEnvironment<E
 }
 
 impl<E: MemoryEnvironment> MemoryEnvironment for FaultInjectingEnvironment<E> {
+    fn supports_instruction_fence(&self, request: &FenceRequest) -> bool {
+        self.inner.supports_instruction_fence(request)
+    }
+
+    fn instruction_fence(&mut self, request: &FenceRequest) -> Result<(), EnvironmentError> {
+        self.inner.instruction_fence(request)
+    }
     fn memory_observation_bound(&self, request: &MemoryAccessRequest) -> Option<usize> {
         self.inner.memory_observation_bound(request)
     }
@@ -1013,6 +1116,12 @@ pub struct ConcreteEnvironment {
     #[cfg(feature = "arm64-guest")]
     arm64_services: crate::reference::aarch64_guest::State,
     #[cfg(feature = "arm64-guest")]
+    arm64_gxf: Option<super::aarch64_guest::gxf::Policy>,
+    #[cfg(feature = "arm64-guest")]
+    arm64_gxf_stack_banks: super::aarch64_guest::gxf::StackBankPolicy,
+    #[cfg(feature = "arm64-guest")]
+    arm64_wkdm_t8030: Option<super::aarch64_guest::apple_system::wkdm_t8030::Policy>,
+    #[cfg(feature = "arm64-guest")]
     arm64_stage1_load_walk: Option<(
         super::aarch64_walk::Stage1Walk,
         super::aarch64_walk::Stage1AccessLevel,
@@ -1100,6 +1209,12 @@ impl ConcreteEnvironment {
     pub fn with_arm64_bindings(mut self, bindings: crate::arm64::guest::Bindings) -> Self {
         self.arm64_bindings = Some(bindings);
         self
+    }
+
+    #[cfg(feature = "arm64-guest")]
+    fn arm64_fp_streaming(&self, bindings: &crate::arm64::guest::Bindings) -> bool {
+        self.register(crate::arm64::regmap::REG_STREAMING)
+            .map_or(bindings.scalable.streaming, |sm| sm.low_u64() != 0)
     }
 
     /// Resolve naturally aligned scalar data loads through live Non-secure
@@ -1458,6 +1573,197 @@ impl ConcreteEnvironment {
         self
     }
 
+    /// Install the opt-in resolved GXF adapter. Existing extension bindings
+    /// take precedence. No CPU admission or SPRR policy is selected here.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gxf(mut self, policy: super::aarch64_guest::gxf::Policy) -> Self {
+        self.arm64_gxf = Some(policy);
+        self.arm64_gxf_stack_banks = Default::default();
+        self
+    }
+
+    /// Install the resolved GXF adapter with stack banking for an admitted
+    /// GENTER from EL1h to GL1h. The policy still supplies PSTATE and SPRR.
+    /// GEXIT and other entry modes use the policy's existing stack effects.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gxf_el1h_stack_bank(
+        self,
+        policy: super::aarch64_guest::gxf::Policy,
+    ) -> Self {
+        let mut env = self.with_arm64_gxf(policy);
+        env.arm64_gxf_stack_banks.el1h_genter = true;
+        env
+    }
+
+    /// Apply the pinned QEMU-SPTM bank selection to admitted same-level
+    /// AArch64 GEXIT operations from the installed GXF adapter.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gxf_qemu_sptm_gexit_stack_bank(mut self) -> Self {
+        self.arm64_gxf_stack_banks.qemu_sptm_gexit = true;
+        self
+    }
+
+    /// Select the resolved QEMU-T8030 WKDM normal-RAM profile. Explicit
+    /// guest extension callbacks still take precedence.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_wkdm_t8030(
+        mut self,
+        policy: super::aarch64_guest::apple_system::wkdm_t8030::Policy,
+    ) -> Self {
+        self.arm64_wkdm_t8030 = Some(policy);
+        self
+    }
+
+    /// Install the effective privilege and backing policy for GCSSTR/GCSSTTR.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_store(mut self, policy: super::aarch64_guest::gcs::StorePolicy) -> Self {
+        self.arm64_services.gcs_store = Some(policy);
+        self
+    }
+
+    /// Refresh the effective GCS store policy as guest system state changes.
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_gcs_store_policy_mut(
+        &mut self,
+    ) -> Option<&mut super::aarch64_guest::gcs::StorePolicy> {
+        self.arm64_services.gcs_store.as_mut()
+    }
+
+    /// Install effective controls and guarded translation for GCSPUSHM,
+    /// GCSPOPM and GCSPOPX. Initialize each reached GCSPR_ELx register with
+    /// `arm64::gcs::stack_pointer`.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_stack(mut self, policy: super::aarch64_guest::gcs::StackPolicy) -> Self {
+        self.arm64_services.gcs_stack = Some(policy);
+        self
+    }
+
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_gcs_stack_policy_mut(
+        &mut self,
+    ) -> Option<&mut super::aarch64_guest::gcs::StackPolicy> {
+        self.arm64_services.gcs_stack.as_mut()
+    }
+
+    /// Supply the effective return-value check selection for active GCS RET.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_return_value_check(mut self, enabled: bool) -> Self {
+        self.arm64_services.gcs_return_value_check = Some(enabled);
+        self
+    }
+
+    #[cfg(feature = "arm64-guest")]
+    /// Use the reference authenticated GCS procedure handler when the guest
+    /// does not implement FEAT_BTI. Requires the existing GCS stack policy.
+    pub fn with_arm64_authenticated_gcs_without_bti(mut self) -> Self {
+        self.arm64_services.gcs_authenticated_transfers_without_bti = true;
+        self
+    }
+
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_gcs_return_value_check_mut(&mut self) -> Option<&mut bool> {
+        self.arm64_services.gcs_return_value_check.as_mut()
+    }
+
+    /// Install a combined guarded compare/exchange backend for the active
+    /// GCSSS1 path. The guarded stack policy supplies controls and endian.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_atomic_switch(
+        mut self,
+        policy: super::aarch64_guest::gcs::StackCompareExchangePolicy,
+    ) -> Self {
+        self.arm64_services.gcs_atomic_switch = Some(policy);
+        self
+    }
+
+    /// Enable GCSPUSHX and GCSPOPCX under the configured guarded-stack policy.
+    /// Initialize the reached ELR_ELx, SPSR_ELx and PSTATE.EXLOCK registers
+    /// using the identities in `arm64::gcs`.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_exception_controls(
+        mut self,
+        controls: crate::arm64::gcs::ExceptionControls,
+    ) -> Self {
+        self.arm64_services.gcs_exception_controls = Some(controls);
+        self
+    }
+
+    #[cfg(feature = "arm64-guest")]
+    /// Own banked ELR/SPSR writes when lifting the guarded MSR route.
+    /// Nested-virtualization memory accesses require a guest MSR binding.
+    pub fn with_arm64_gcs_exception_register_writes(
+        mut self,
+        controls: crate::arm64::gcs::exception_registers::WriteControls,
+    ) -> Self {
+        self.arm64_services.gcs_exception_register_writes = Some(controls);
+        self
+    }
+
+    /// Own direct GCSPR reads, writes and traps on the guarded register routes.
+    /// Redirected nested-memory accesses require a guest system-register binding.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_pointer_registers(
+        mut self,
+        controls: crate::arm64::gcs::pointer_registers::AccessControls,
+    ) -> Self {
+        self.arm64_services.gcs_pointer_registers = Some(controls);
+        self
+    }
+
+    /// Own GCSCR/GCSCRE0 access using the same topology as GCSPR. Provide
+    /// the distinct effective FGWTE3 trap for GCSCR_EL3 writes.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_control_registers(mut self, trap_el3_write: bool) -> Self {
+        self.arm64_services.gcs_control_trap_el3_write = Some(trap_el3_write);
+        self
+    }
+
+    /// Read the written architectural control fields of a physical bank.
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_gcs_control_fields(
+        &self,
+        level: crate::arm64::unprivileged::ExceptionLevel,
+    ) -> Option<crate::arm64::gcs::control_registers::ControlFields> {
+        use crate::arm64::gcs::{control_register, control_registers::ControlFields};
+        let value = self.register(control_register(level))?.low_u64();
+        Some(ControlFields::from_raw(level, value))
+    }
+
+    /// Refresh effective GCSPR access controls before executing at another EL.
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_gcs_pointer_registers_mut(
+        &mut self,
+    ) -> Option<&mut crate::arm64::gcs::pointer_registers::AccessControls> {
+        self.arm64_services.gcs_pointer_registers.as_mut()
+    }
+
+    /// Refresh the effective EXLOCK and fine-grained trap controls.
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_gcs_exception_controls_mut(
+        &mut self,
+    ) -> Option<&mut crate::arm64::gcs::ExceptionControls> {
+        self.arm64_services.gcs_exception_controls.as_mut()
+    }
+
+    /// Resolve guarded execution controls from the architectural GCS banks.
+    /// This single-PE profile also owns local ISB context synchronization.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_gcs_live_controls(
+        mut self,
+        policy: super::aarch64_guest::gcs_live::Policy,
+    ) -> Self {
+        self.arm64_services.gcs_live_controls = Some(policy);
+        self
+    }
+
+    /// Update the caller-supplied effective EL and global GCS gates.
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_gcs_live_controls_mut(
+        &mut self,
+    ) -> Option<&mut super::aarch64_guest::gcs_live::Policy> {
+        self.arm64_services.gcs_live_controls.as_mut()
+    }
+
     /// Select the permission and backing-map resolver for scalar and pair
     /// A64 unprivileged loads and stores.
     #[cfg(feature = "arm64-guest")]
@@ -1492,6 +1798,160 @@ impl ConcreteEnvironment {
         &mut self,
     ) -> Option<&mut crate::reference::aarch64_guest::LimitedOrderPolicy> {
         self.arm64_services.limited_order.as_mut()
+    }
+
+    /// Own EL0/EL1 AArch64 exception state transitions in the reference PE.
+    /// The caller sets packed PSTATE and the banked SP cells, and supplies
+    /// exception routing and system-wide synchronization.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_exception_pe(
+        mut self,
+        policy: super::aarch64_guest::exception_transition::Policy,
+    ) -> Self {
+        self.arm64_services.exception_pe = Some(policy);
+        self.arm64_services.exception_profile = None;
+        self
+    }
+
+    /// Install independently resolved AArch64 status and address controls
+    /// for each implemented exception level.
+    #[cfg(feature = "arm64-guest")]
+    pub fn with_arm64_exception_profile(
+        mut self,
+        profile: super::aarch64_guest::exception_transition::Profile,
+    ) -> Self {
+        self.arm64_services.exception_profile = Some(profile);
+        self
+    }
+
+    /// Commit a routed AArch64 exception separately from the instruction
+    /// that produced the architectural exit.
+    #[cfg(feature = "arm64-guest")]
+    pub fn enter_arm64_exception(
+        &mut self,
+        request: crate::arm64::gcs::exception_transition::EntryRequest,
+    ) -> Result<super::aarch64_guest::exception_transition::EntryOutcome, EnvironmentError> {
+        self.enter_arm64_exception_at(crate::arm64::unprivileged::ExceptionLevel::El1, request)
+    }
+
+    /// Deliver an exception after the embedding resolves its target EL.
+    #[cfg(feature = "arm64-guest")]
+    pub fn enter_arm64_exception_at(
+        &mut self,
+        target: crate::arm64::unprivileged::ExceptionLevel,
+        request: crate::arm64::gcs::exception_transition::EntryRequest,
+    ) -> Result<super::aarch64_guest::exception_transition::EntryOutcome, EnvironmentError> {
+        let profile = self.arm64_services.exception_execution_profile().ok_or_else(|| EnvironmentError::unsupported(
+            "AArch64 exception entry", "the reference PE transition policy is not installed",
+        ))?;
+        let mut live = self.arm64_services.gcs_live_controls;
+        let result = super::aarch64_guest::exception_transition::enter(self, profile, live.as_mut(), target, request, None)?;
+        self.arm64_services.gcs_live_controls = live;
+        Ok(result)
+    }
+
+    /// Deliver the recorded A64 IEEE trap after an admitted instruction.
+    /// The caller resolves the implementation-defined syndrome fields.
+    #[cfg(feature = "arm64-guest")]
+    pub fn dispatch_arm64_fp_exception(
+        &mut self,
+        address: u64,
+        execution: &super::ReferenceExecution,
+        controls: crate::arm64::fp_exception::TrapEntry,
+    ) -> Result<Option<super::aarch64_guest::exception_transition::EntryOutcome>, EnvironmentError> {
+        let Some(trapped) = super::aarch64::trapped_fp_exceptions(execution) else {
+            return Ok(None);
+        };
+        let Some((mode, false)) = self.arm64_exception_pe_state().filter(|_| address & 3 == 0) else {
+            return Err(EnvironmentError::unsupported(
+                "AArch64 floating-point exception",
+                "requires an admitted A64 fetch and live PE state",
+            ));
+        };
+        let profile = self.arm64_services.exception_execution_profile().expect("live PE profile");
+        let (target, request) = controls
+            .resolve(profile.regime, mode.exception_level(), address, trapped)
+            .map_err(|error| {
+                EnvironmentError::unsupported("AArch64 floating-point exception", format!("{error:?}"))
+            })?;
+        self.enter_arm64_exception_at(target, request).map(Some)
+    }
+
+    /// Resolve and deliver the decoded instruction's own synchronous exit.
+    /// The caller handles earlier fetch, debug, and transactional boundaries.
+    /// An admitted HLT produces a request for the external debug owner.
+    #[cfg(feature = "arm64-guest")]
+    pub fn dispatch_arm64_instruction_exception(
+        &mut self,
+        word: u32,
+        address: u64,
+        completion: &super::ReferenceCompletion,
+        controls: crate::arm64::instruction_exception::Controls,
+    ) -> Result<Option<super::aarch64_guest::exception_transition::InstructionOutcome>, EnvironmentError> {
+        use crate::arm64::instruction_exception::{Instruction, Resolution};
+        use architectura_core::{ControlDestination, ControlEdgeKind, ControlTransferInner};
+        use super::{
+            aarch64_guest::exception_transition::{self, InstructionOutcome},
+            ReferenceCompletion, ReferenceExitSource,
+        };
+
+        let Some(instruction) = Instruction::decode(word) else {
+            return Ok(None);
+        };
+        let kind = match completion {
+            ReferenceCompletion::Control(control) => {
+                let ControlTransferInner::Edges(edges) = control.inner() else {
+                    return Ok(None);
+                };
+                if edges.kind() != ControlEdgeKind::Trap {
+                    return Ok(None);
+                }
+                let [successor] = edges.successors() else {
+                    return Ok(None);
+                };
+                let ControlDestination::Trap(trap) = successor.destination() else {
+                    return Ok(None);
+                };
+                trap.kind()
+            }
+            ReferenceCompletion::ArchitecturalExit(exit)
+                if exit.source == ReferenceExitSource::UnconditionalFault => exit.kind,
+            _ => return Ok(None),
+        };
+        if kind.name != instruction.exit_name() {
+            return Ok(None);
+        }
+        let Some((mode, false)) = self.arm64_exception_pe_state().filter(|_| address & 3 == 0) else {
+            return Err(EnvironmentError::unsupported(
+                "AArch64 instruction exception", "requires an admitted A64 fetch and live PE state",
+            ));
+        };
+        let profile = self.arm64_services.exception_execution_profile().expect("live PE profile");
+        match controls.resolve(profile.regime, mode.exception_level(), instruction, address)
+            .map_err(|error| EnvironmentError::unsupported("AArch64 instruction exception", format!("{error:?}")))?
+        {
+            Resolution::Halt(halt) => Ok(Some(InstructionOutcome::Halt(halt))),
+            Resolution::Exception(exception) => {
+                let mut live = self.arm64_services.gcs_live_controls;
+                let entry = exception_transition::enter(
+                    self, profile, live.as_mut(), exception.target, exception.request, Some(exception),
+                )?;
+                self.arm64_services.gcs_live_controls = live;
+                Ok(Some(InstructionOutcome::Exception { exception, entry }))
+            }
+        }
+    }
+
+    /// Return the live AArch64 EL/SP selection and the Illegal Execution
+    /// state for the embedding's fetch and per-EL policy dispatch.
+    #[cfg(feature = "arm64-guest")]
+    pub fn arm64_exception_pe_state(
+        &self,
+    ) -> Option<(crate::arm64::gcs::exception_transition::Mode, bool)> {
+        use crate::arm64::gcs::exception_transition::{IL, PSTATE};
+        let profile = self.arm64_services.exception_execution_profile()?;
+        let bits = self.register(PSTATE)?.low_u64();
+        Some((profile.mode(bits)?, bits & IL != 0))
     }
 
     /// Deliver external events or update the effective pending-interrupt state.
@@ -1559,6 +2019,60 @@ impl ConcreteEnvironment {
         self.memory.get(&(key, address.clone())).copied()
     }
 
+    /// Commit a bounded, already-admitted normal-RAM write. Prepare all
+    /// byte keys and report values before publishing any part of the write.
+    #[cfg(feature = "arm64-guest")]
+    pub(super) fn commit_arm64_flat_ram_write(
+        &mut self,
+        address: u64,
+        contents: &[u8],
+    ) -> Result<super::StateDelta, EnvironmentError> {
+        let mut delta = super::StateDelta::default();
+        if contents.is_empty() {
+            return Ok(delta);
+        }
+        let count = u16::try_from(contents.len()).map_err(|_| {
+            EnvironmentError::failure("AArch64 flat RAM write", "unsupported transfer size")
+        })?;
+        address.checked_add(u64::from(count - 1)).ok_or_else(|| {
+            EnvironmentError::failure("AArch64 flat RAM write", "address range overflows")
+        })?;
+        let base = BitVector::from_u64(address, 64).expect("64-bit flat RAM address");
+        let keys = memory_keys(AddressSpaceKey::Data, &base, contents.len())?;
+        for (keys, bytes) in keys.chunks(64).zip(contents.chunks(64)) {
+            let bits = (bytes.len() * 8) as u16;
+            let request =
+                MemoryAccessRequest::new(AddrSpace::Data, 64, bits, 8, MemoryEndian::Little);
+            validate_concrete_memory_request(&request, self.sequential_atomic_accesses)?;
+            let previous: Option<Vec<_>> = keys
+                .iter()
+                .map(|key| self.memory.get(key).copied())
+                .collect();
+            let previous = previous
+                .map(|bytes| bytes_to_value(&bytes, request.endian, bits))
+                .transpose()?;
+            let value = bytes_to_value(bytes, request.endian, bits)?;
+            delta.memory.push(super::MemoryDelta {
+                address: keys[0].1.clone(),
+                request,
+                previous,
+                value,
+                aarch64_asimd_access: None,
+            });
+        }
+        self.memory
+            .extend(keys.into_iter().zip(contents.iter().copied()));
+        if self.arm64_exclusive_policy.invalidate_on_local_store
+            && self.arm64_exclusive_mark.is_some()
+        {
+            self.notify_arm64_external_exclusive_write(address, count);
+            if self.arm64_exclusive_mark.is_none() {
+                delta.reservation_clears.push(ReservationId(0));
+            }
+        }
+        Ok(delta)
+    }
+
     pub fn initialize_memory_bytes(
         &mut self,
         space: AddrSpace,
@@ -1593,6 +2107,20 @@ impl RegisterEnvironment for ConcreteEnvironment {
 }
 
 impl MemoryEnvironment for ConcreteEnvironment {
+    #[cfg(feature = "arm64-guest")]
+    fn supports_instruction_fence(&self, request: &FenceRequest) -> bool {
+        self.arm64_services.gcs_live_controls.is_some()
+            && crate::arm64::ordering::fetch::InstructionBoundary::from_request(request).is_some()
+    }
+
+    #[cfg(feature = "arm64-guest")]
+    fn instruction_fence(&mut self, request: &FenceRequest) -> Result<(), EnvironmentError> {
+        if !self.supports_instruction_fence(request) {
+            return Err(EnvironmentError::unsupported("instruction fence", "missing instruction-stream policy"));
+        }
+        self.arm64_services.gcs_live_controls.as_mut().expect("admitted local ISB").synchronize();
+        Ok(())
+    }
     #[cfg(feature = "arm64-guest")]
     fn load_memory_observation_bound(&self, request: &MemoryAccessRequest) -> Option<usize> {
         if self.arm64_stage1_load_walk.is_some() && Self::arm64_stage1_load_candidate(request) {
@@ -1636,7 +2164,11 @@ impl MemoryEnvironment for ConcreteEnvironment {
         &self,
         reservation: ReservationId,
     ) -> Result<(), EnvironmentError> {
-        if reservation == ReservationId(0) && self.supports_unprivileged_exclusives() {
+        // A64 instructions can clear the local monitor even when the guest
+        // has not enabled the separate unprivileged exclusive access service.
+        if reservation == ReservationId(0)
+            && (self.arm64_bindings.is_some() || self.supports_unprivileged_exclusives())
+        {
             Ok(())
         } else {
             Err(EnvironmentError::unsupported(
@@ -2660,6 +3192,21 @@ impl OpaqueEnvironment for ConcreteEnvironment {
             return Ok(Some(bound));
         }
         #[cfg(feature = "arm64-guest")]
+        if let Some(policy) = self.arm64_gxf
+            && super::aarch64_guest::gxf::owns(invocation)
+        {
+            return Ok(Some(policy.max_mutations(
+                invocation,
+                self.arm64_gxf_stack_banks,
+            )));
+        }
+        #[cfg(feature = "arm64-guest")]
+        if let Some(policy) = self.arm64_wkdm_t8030
+            && super::aarch64_guest::apple_system::wkdm_t8030::owns(invocation)
+        {
+            return Ok(Some(policy.max_mutations()));
+        }
+        #[cfg(feature = "arm64-guest")]
         if let Some(bound) = self.arm64_services.limited_order_effect_bound(invocation) {
             return Ok(Some(bound));
         }
@@ -2689,6 +3236,18 @@ impl OpaqueEnvironment for ConcreteEnvironment {
             return Ok(report);
         }
         #[cfg(feature = "arm64-guest")]
+        if let Some(policy) = self.arm64_gxf
+            && super::aarch64_guest::gxf::owns(invocation)
+        {
+            return policy.invoke(self.arm64_gxf_stack_banks, self, invocation);
+        }
+        #[cfg(feature = "arm64-guest")]
+        if let Some(policy) = self.arm64_wkdm_t8030
+            && super::aarch64_guest::apple_system::wkdm_t8030::owns(invocation)
+        {
+            return policy.invoke(self, invocation);
+        }
+        #[cfg(feature = "arm64-guest")]
         let memory = self.arm64_services.ordered_simd_memory();
         #[cfg(not(feature = "arm64-guest"))]
         let memory = Default::default();
@@ -2716,11 +3275,11 @@ impl OpaqueEnvironment for ConcreteEnvironment {
                 .registers
                 .get(&(crate::arm64::regmap::REG_FPCR.id, 32))
                 .map_or(bindings.fpcr, |v| v.low_u64() as u32);
-            let fpcr = bindings.effective_fpcr(fpcr);
+            let streaming = self.arm64_fp_streaming(bindings);
             let effect = crate::reference::aarch64::fp_effects(
                 invocation,
-                fpcr,
-                bindings.scalable.streaming && bindings.scalable.full_a64_enabled == Some(false),
+                bindings.effective_fpcr_at(fpcr, streaming),
+                bindings.fp_traps_suppressed(streaming) == Some(true),
                 &self.arm64_fp_trace,
             )?
             .ok_or_else(|| {
@@ -2728,17 +3287,11 @@ impl OpaqueEnvironment for ConcreteEnvironment {
             })?;
             self.arm64_fp_trace.clear();
             let mut effects = crate::reference::StateDelta::default();
-            if effect.enabled.is_some() {
+            if let Some(fault) = effect.trap_fault() {
                 return Ok(OpaqueResult {
                     outputs: Vec::new(),
                     effects: Some(effects),
-                    fault: Some(EnvironmentError::architectural_fault(
-                        architectura_core::FaultKind::new(
-                            "aarch64.floating_point",
-                            architectura_core::FaultTrigger::FloatingPoint,
-                            architectura_core::FaultClass::Fault,
-                        ),
-                    )),
+                    fault: Some(fault),
                 });
             }
             if effect.commit_status && effect.mask != 0 {
@@ -2867,8 +3420,10 @@ impl FloatingPointEnvironment for ConcreteEnvironment {
             .registers
             .get(&(crate::arm64::regmap::REG_FPCR.id, 32))
             .map_or(bindings.fpcr, |value| value.low_u64() as u32);
-        let result =
-            crate::reference::aarch64::evaluate_fp(request, bindings.effective_fpcr(fpcr))?;
+        let result = crate::reference::aarch64::evaluate_fp(
+            request,
+            bindings.effective_fpcr_at(fpcr, self.arm64_fp_streaming(bindings)),
+        )?;
         self.arm64_fp_trace.push((request.clone(), result.1));
         Ok(result)
     }
@@ -2927,16 +3482,19 @@ fn validate_concrete_memory_request(
         ));
     }
     let supported_atomicity = matches!(request.atomicity, Atomicity::NonAtomic)
-        || (sequential_atomic_accesses
+        || ((sequential_atomic_accesses || request.class == architectura_core::MemoryAccessClass::PageTable)
             && matches!(
                 request.atomicity,
                 Atomicity::Atomic(architectura_core::AtomicAccess {
                     unit: architectura_core::AtomicUnit::Access,
                     scope: architectura_core::AtomicScope::System,
-                    domain: architectura_core::AtomicDomain::FullSystem,
+                    domain,
                     group: None,
                     interleaving: architectura_core::AtomicInterleaving::EventIndivisible,
-                })
+                }) if domain == architectura_core::AtomicDomain::FullSystem
+                    || sequential_atomic_accesses && matches!(domain,
+                        architectura_core::AtomicDomain::InnerShareable
+                            | architectura_core::AtomicDomain::OuterShareable)
             ));
     if !matches!(request.transfer_mask, TransferMask::All)
         || !matches!(request.guard, GuardPolicy::Unconditional)

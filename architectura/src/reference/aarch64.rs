@@ -1,12 +1,55 @@
 //! Adapter from reference FP requests to the architecture-owned integer
 //! value/status implementation. It has no host FPU or architectural writes.
-use crate::reference::{BitVector, EnvironmentError, FloatingPointRequest};
+use crate::arm64::fp_exception::TrappedExceptions;
+use crate::reference::{
+    BitVector, EnvironmentError, FloatingPointRequest, ReferenceCompletion, ReferenceExecution,
+    ReferenceExitSource, ReferenceTraceEvent,
+};
+use architectura_core::{FaultClass, FaultKind, FaultTrigger};
+
+const FP_TRAP: FaultKind = FaultKind::new(
+    "aarch64.floating_point",
+    FaultTrigger::FloatingPoint,
+    FaultClass::Fault,
+);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FpEffect {
     pub mask: u32,
     pub enabled: Option<u8>,
     pub commit_status: bool,
 }
+
+impl FpEffect {
+    /// The reference policy reports the first enabled exception in trace order.
+    pub fn trap_fault(&self) -> Option<EnvironmentError> {
+        self.enabled.map(|flag| {
+            EnvironmentError::architectural_fault_with_value(
+                FP_TRAP,
+                BitVector::from_u64(u64::from(flag), 8).expect("8-bit FP trap cause"),
+            )
+        })
+    }
+}
+
+/// Get the A64 IEEE trap cause bits attached to a completed A64 instruction.
+pub fn trapped_fp_exceptions(execution: &ReferenceExecution) -> Option<TrappedExceptions> {
+    let ReferenceCompletion::ArchitecturalExit(exit) = execution.completion.as_ref().ok()? else {
+        return None;
+    };
+    if exit.kind != FP_TRAP || exit.source != ReferenceExitSource::GuestServiceFault {
+        return None;
+    }
+    execution.trace.iter().rev().find_map(|event| match event {
+        ReferenceTraceEvent::FaultWithValue { kind, value }
+            if *kind == FP_TRAP && value.bits() == 8 =>
+        {
+            TrappedExceptions::from_bits(value.low_u64() as u8)
+        }
+        _ => None,
+    })
+}
+
 fn packed(value: &BitVector) -> u128 {
     u128::from(value.limbs()[0]) | u128::from(value.limbs().get(1).copied().unwrap_or(0)) << 64
 }
@@ -285,33 +328,54 @@ pub fn fp_effects(
                     "numeric evaluator supplied no ordered status",
                 ));
             }
-            commit = true;
-            for (request, status) in pending {
-                let status = (status & 31) | ((status & 32) << 2);
-                let fz = !(matches!(request, FloatingPointRequest::Convert { to_bits: 16, .. }))
-                    && fpcr & (1 << if request.output_bits() == 16 { 19 } else { 24 }) != 0;
-                events.push((status, fz && status & 8 != 0));
-            }
+            return Ok(Some(legacy_numeric_effects(fpcr, suppressed, pending)));
         }
     } else {
         return Err(invalid());
     }
-    let fpcr = if suppressed { fpcr & !(1 << 11) } else { fpcr };
+    Ok(Some(resolve_fp_events(fpcr, suppressed, commit, events)))
+}
+
+pub(super) fn legacy_numeric_effects(
+    fpcr: u32,
+    suppressed: bool,
+    pending: &[(FloatingPointRequest, u32)],
+) -> FpEffect {
+    let events = pending.iter().map(|(request, status)| {
+        let status = (status & 31) | ((status & 32) << 2);
+        let fz = !matches!(request, FloatingPointRequest::Convert { to_bits: 16, .. })
+            && fpcr & (1 << if request.output_bits() == 16 { 19 } else { 24 }) != 0;
+        (status, fz && status & 8 != 0)
+    });
+    resolve_fp_events(fpcr, suppressed, true, events)
+}
+
+fn resolve_fp_events(
+    fpcr: u32,
+    suppressed: bool,
+    commit_status: bool,
+    events: impl IntoIterator<Item = (u32, bool)>,
+) -> FpEffect {
+    let fpcr = if suppressed {
+        fpcr & !crate::arm64::fp_exception::TRAP_ENABLE_MASK
+    } else {
+        fpcr
+    };
     let mut mask = 0;
     for (status, unconditional) in events {
         if let Some(flag) = flags(status, unconditional, fpcr, &mut mask) {
-            return Ok(Some(FpEffect {
+            return FpEffect {
                 mask,
                 enabled: Some(flag),
-                commit_status: commit,
-            }));
+                commit_status,
+            };
         }
     }
-    Ok(Some(FpEffect {
+    FpEffect {
         mask,
         enabled: None,
-        commit_status: commit,
-    }))
+        commit_status,
+    }
 }
 pub fn evaluate_fp(
     request: &FloatingPointRequest,
@@ -526,7 +590,7 @@ mod tests {
         assert_eq!(result.enabled, Some(8));
     }
     #[test]
-    fn streaming_underflow_suppression_preserves_other_enabled_exceptions() {
+    fn streaming_without_fa64_accumulates_enabled_exceptions() {
         let request = FloatingPointRequest::Binary {
             op: FpOp::Mul,
             left: value(0, 32),
@@ -534,25 +598,17 @@ mod tests {
             bits: 32,
             round: RoundMode::Nearest,
         };
-        let result = effect(
-            "aarch64.fmul.effects",
-            0,
-            &[],
-            1 << 8,
-            true,
-            &[(request.clone(), 1)],
-        );
-        assert_eq!(result.enabled, Some(1));
-        let result = effect(
-            "aarch64.fmul.effects",
-            0,
-            &[],
-            1 << 11,
-            true,
-            &[(request, 8)],
-        );
-        assert_eq!(result.enabled, None);
-        assert_eq!(result.mask, 8);
+        for flag in [1u8, 2, 4, 8, 16, 128] {
+            let status = if flag == 128 { 32 } else { u32::from(flag) };
+            let pending = [(request.clone(), status)];
+            let enabled = u32::from(flag) << 8;
+            let suppressed = effect("aarch64.fmul.effects", 0, &[], enabled, true, &pending);
+            assert_eq!(suppressed.enabled, None);
+            assert_eq!(suppressed.mask, u32::from(flag));
+            let active = effect("aarch64.fmul.effects", 0, &[], enabled, false, &pending);
+            assert_eq!(active.enabled, Some(flag));
+            assert_eq!(active.mask, 0);
+        }
     }
     #[test]
     fn sme_group_trace_orders_complete_registers_before_the_next_register() {

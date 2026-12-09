@@ -2384,8 +2384,8 @@ impl ExecutableProgram {
             }
         }
         crate::vm::preflight_atomics(&report, ctx.emitter)?;
-        if report.requires_fence_contracts {
-            ctx.emitter.preflight_fence_contract()?;
+        for request in &report.fence_requests {
+            ctx.emitter.preflight_fence_request(request)?;
         }
         for &reservation in &report.reservation_clears {
             ctx.emitter.preflight_reservation_clear(reservation)?;
@@ -2627,8 +2627,8 @@ impl ExecutableRepeatProgram {
             }
         }
         crate::vm::preflight_atomics(&report, ctx.emitter)?;
-        if report.requires_fence_contracts {
-            ctx.emitter.preflight_fence_contract()?;
+        for request in &report.fence_requests {
+            ctx.emitter.preflight_fence_request(request)?;
         }
         for &reservation in &report.reservation_clears {
             ctx.emitter.preflight_reservation_clear(reservation)?;

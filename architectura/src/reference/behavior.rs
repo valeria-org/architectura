@@ -648,7 +648,7 @@ fn event_count(events: &[ExecutionEvent]) -> usize {
             ..
         } = event
         {
-            count.saturating_add(trace.accesses.len())
+            count.saturating_add(trace.effect_count())
         } else {
             count
         }
@@ -672,10 +672,7 @@ fn event_value_count(events: &[ExecutionEvent]) -> usize {
                     fault,
                     Some(crate::reference::EnvironmentError::ArchitecturalValueFault { .. })
                 )))
-                .saturating_add(memory_trace.as_ref().map_or(0, |trace| {
-                    // Each attempt retains two addresses and at most one value.
-                    trace.accesses.len().saturating_mul(3)
-                }))
+                .saturating_add(memory_trace.as_ref().map_or(0, |trace| trace.retained_value_count()))
         } else {
             count
         }

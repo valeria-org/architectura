@@ -349,7 +349,11 @@ fn fixed_point_converts_lower_through_concrete_fp_ops_and_effects() {
             },
             mnemonic,
         );
-        assert_eq!(environment.opaque, [boundary]);
+        if matches!(mnemonic, "SCVTF" | "UCVTF") {
+            assert_eq!(environment.opaque, ["aarch64.fp.round.controls", boundary]);
+        } else {
+            assert_eq!(environment.opaque, [boundary]);
+        }
         assert_eq!(environment.fp.len(), 2, "{mnemonic}: {:?}", environment.fp);
         assert!(
             environment.fp.iter().any(|req| matches!(

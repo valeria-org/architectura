@@ -14,11 +14,104 @@
 //! Otherwise the boundary retains the guest's implementation-defined trapping
 //! and accumulation policy, including SME state. No host policy is assumed.
 
+use super::{
+    gcs::exception_transition::{controls::Regime, EntryRequest, Vector},
+    unprivileged::ExceptionLevel::{self, El0, El1, El2},
+};
+
 /// Version of the reciprocal unary and refinement `.effects` trace contracts.
 /// Their identities select different validated layouts below.
 pub const TRACE_REVISION: u32 = 1;
 /// Architectural cumulative exception bits; QC and other FPSR bits are preserved.
 pub const CUMULATIVE_MASK: u32 = 0x9f;
+/// FPCR.{IDE, IXE, UFE, OFE, DZE, IOE}, at the FPSR flag positions plus eight.
+pub const TRAP_ENABLE_MASK: u32 = CUMULATIVE_MASK << 8;
+
+/// Trapped IEEE exceptions in the corresponding FPSR and ESR bit positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrappedExceptions(u8);
+
+impl TrappedExceptions {
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits == 0 || bits & !(CUMULATIVE_MASK as u8) != 0 {
+            None
+        } else {
+            Some(Self(bits))
+        }
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// A scalar exception always uses `Valid`. A vector implementation can
+/// instead report TFV clear and an arbitrary value in the six cause fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyndromeFlags {
+    #[default]
+    Valid,
+    VectorUnknown(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrapEntry {
+    pub flags: SyndromeFlags,
+    /// Implementation's chosen value of the AArch64 UNKNOWN VECITR field.
+    pub vecitr: u8,
+    /// Optional choice for arbitrary FAR. None retains the old value.
+    pub far: Option<u64>,
+    pub zero_saved_btype: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapEntryError {
+    InvalidSyndromeFields,
+    SourceWidth(ExceptionLevel),
+    TargetWidth(ExceptionLevel),
+}
+
+impl TrapEntry {
+    /// Route AArch64_FPTrappedException after the FP trace selects a trap.
+    pub fn resolve(
+        self,
+        regime: Regime,
+        source: ExceptionLevel,
+        address: u64,
+        trapped: TrappedExceptions,
+    ) -> Result<(ExceptionLevel, EntryRequest), TrapEntryError> {
+        if !regime.aarch64(source) {
+            return Err(TrapEntryError::SourceWidth(source));
+        }
+        let target = match source {
+            El0 if regime.el2_enabled && regime.hcr_tge => El2,
+            El0 | El1 => El1,
+            higher => higher,
+        };
+        if !regime.aarch64(target) {
+            return Err(TrapEntryError::TargetWidth(target));
+        }
+        let (tfv, causes) = match self.flags {
+            SyndromeFlags::Valid => (1, trapped.bits()),
+            SyndromeFlags::VectorUnknown(value) => (0, value),
+        };
+        if self.vecitr > 7 || causes & !(CUMULATIVE_MASK as u8) != 0 {
+            return Err(TrapEntryError::InvalidSyndromeFields);
+        }
+        let esr = (0x2c << 26) | (1 << 25) | (tfv << 23) | (u64::from(self.vecitr) << 8)
+            | u64::from(causes);
+        Ok((
+            target,
+            EntryRequest {
+                vector: Vector::Synchronous,
+                preferred_return: address,
+                esr: Some(esr),
+                far: self.far,
+                zero_saved_btype: self.zero_saved_btype,
+            },
+        ))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExceptionStage {

@@ -116,8 +116,34 @@ pub fn conditional_branch_metadata(insn: &Instruction) -> Option<ConditionalBran
     })
 }
 
-/// A decoded farm64 instruction and its resolved intent-to-read feature.
-pub struct FarmInsn(Instruction, bool);
+/// A decoded farm64 instruction and its retained semantic feature choices.
+pub struct FarmInsn(Instruction, SemanticFeatures);
+
+struct SemanticFeatures {
+    instruction_prefetch: bool,
+    gcs: bool,
+    apple_apflg: bool,
+    apple_prsv: bool,
+    apple_afp: bool,
+    apple_afp_fmul: bool,
+    apple_afp_minmax: bool,
+    range_prefetch: bool,
+}
+
+impl Default for SemanticFeatures {
+    fn default() -> Self {
+        Self {
+            instruction_prefetch: false,
+            gcs: false,
+            apple_apflg: false,
+            apple_prsv: false,
+            apple_afp: false,
+            apple_afp_fmul: false,
+            apple_afp_minmax: false,
+            range_prefetch: true,
+        }
+    }
+}
 
 impl FarmInsn {
     /// Architecture-owned name, including exact forms absent from fARM64.
@@ -363,14 +389,14 @@ impl TryFrom<Instruction> for FarmInsn {
     fn try_from(insn: Instruction) -> Result<Self, Self::Error> {
         if Tlbi::in_namespace(insn.word()) {
             return Tlbi::from_word(insn.word())
-                .map(|_| Self(insn, false))
+                .map(|_| Self(insn, SemanticFeatures::default()))
                 .ok_or_else(|| {
                     DecoderFailure::new(DecoderFailureKind::InvalidEncoding, insn.ip(), insn.len())
                         .with_detail("unallocated AArch64 TLBI selector or pair register")
                 });
         }
         if crate::arm64::decoder_extensions::Form::decode(insn.word()).is_some() {
-            return Ok(Self(insn, false));
+            return Ok(Self(insn, SemanticFeatures::default()));
         }
         if insn.is_invalid() || !post_register_operands_are_well_formed(&insn) {
             return Err(DecoderFailure::new(
@@ -379,7 +405,7 @@ impl TryFrom<Instruction> for FarmInsn {
                 insn.len(),
             ));
         }
-        let candidate = Self(insn, false);
+        let candidate = Self(insn, SemanticFeatures::default());
         if candidate.grouped_operand_map().is_some() {
             return Ok(candidate);
         }
@@ -390,13 +416,41 @@ impl TryFrom<Instruction> for FarmInsn {
                     .with_detail(format!("farm64 operand conversion failed: {error}"))
             })?;
         }
-        Ok(Self(insn, false))
+        Ok(Self(insn, SemanticFeatures::default()))
     }
 }
 
 impl InsnView for FarmInsn {
     fn aarch64_prefetch_ir_enabled(&self) -> bool {
-        self.1
+        self.1.instruction_prefetch
+    }
+
+    fn aarch64_gcs_implemented(&self) -> bool {
+        self.1.gcs
+    }
+
+    fn aarch64_apple_apflg_implemented(&self) -> bool {
+        self.1.apple_apflg
+    }
+
+    fn aarch64_apple_prsv_implemented(&self) -> bool {
+        self.1.apple_prsv
+    }
+
+    fn aarch64_apple_afp_implemented(&self) -> bool {
+        self.1.apple_afp
+    }
+
+    fn aarch64_apple_afp_fmul_enabled(&self) -> bool {
+        self.1.apple_afp && self.1.apple_afp_fmul
+    }
+
+    fn aarch64_apple_afp_minmax_enabled(&self) -> bool {
+        self.1.apple_afp && self.1.apple_afp_minmax
+    }
+
+    fn aarch64_rprfm_implemented(&self) -> bool {
+        self.1.range_prefetch
     }
 
     fn operand_count(&self) -> usize {
@@ -466,7 +520,9 @@ impl InsnView for FarmInsn {
                 | crate::arm64::decoder_extensions::Form::Auth171615 { .. } => 64,
                 ExtensionForm::ConditionalFault(fault) => fault.width(self.0.word()),
                 ExtensionForm::SveOrdered { .. } => 2048,
-                ExtensionForm::ScopedReleaseBoundary | ExtensionForm::ScopeRelease => 64,
+                ExtensionForm::ScopedReleaseBoundary
+                | ExtensionForm::ScopeRelease
+                | ExtensionForm::AppleSystem(_) => 64,
                 _ => 128,
             };
         }
@@ -522,6 +578,12 @@ impl InsnView for FarmInsn {
         cond
     }
     fn vector_shape(&self) -> Option<(u16, u16)> {
+        if matches!(
+            ExtensionForm::decode(self.0.word()),
+            Some(ExtensionForm::AppleMul53 { .. })
+        ) {
+            return Some((64, 2));
+        }
         if let Some(bits) = crate::arm64::sme_luti6::element_bits(self.instruction()) {
             return Some((bits, 2048 / bits));
         }
@@ -969,6 +1031,10 @@ impl DecodedInsn for FarmInsn {
                 ExtensionForm::ScopedReleaseBoundary | ExtensionForm::ScopeRelease => {
                     Mnemonic::Hint
                 }
+                // The architecture catalog owns these vendor identities.
+                ExtensionForm::AppleMul53 { .. } | ExtensionForm::AppleSystem(_) => {
+                    Mnemonic::Invalid
+                }
                 crate::arm64::decoder_extensions::Form::Auth171615 {
                     authenticate,
                     key_b,
@@ -1125,7 +1191,16 @@ impl Decoder for Farm64Decoder {
             )));
         }
         let mut insn = FarmInsn::try_from(insn)?;
-        insn.1 = enabled.contains(crate::arm64::ARM64_FEATURE_PCDPHINT);
+        insn.1 = SemanticFeatures {
+            instruction_prefetch: enabled.contains(crate::arm64::ARM64_FEATURE_PCDPHINT),
+            gcs: enabled.contains(crate::arm64::ARM64_FEATURE_GCS),
+            apple_apflg: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_APFLG),
+            apple_prsv: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_PRSV),
+            apple_afp: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_AFP),
+            apple_afp_fmul: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_AFP_FMUL),
+            apple_afp_minmax: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_AFP_MINMAX),
+            range_prefetch: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_RPRFM),
+        };
         Ok(DecodeOutcome::unchanged(insn))
     }
 }
@@ -2648,6 +2723,50 @@ mod tests {
         assert!(profiles
             .iter()
             .all(|&profile| ARM64_MANIFEST.architecture_profile(profile).is_some()));
+    }
+
+    #[test]
+    fn apple_mul53_selects_vendor_feature_and_preserves_vector_operands() {
+        let no_vendor = DecodeContext::for_manifest(
+            &ARM64_MANIFEST,
+            crate::arm64::A64,
+            EnabledFeatures::empty(),
+            NoDecodeState,
+            &ResourceLimits::STANDARD,
+        )
+        .unwrap();
+        for (word, mnemonic, disassembly) in [
+            (0x0020_03e1u32, "MUL53LO", "mul53lo.2d v1, v31"),
+            (0x0020_07ff, "MUL53HI", "mul53hi.2d v31, v31"),
+        ] {
+            assert!(
+                Farm64Decoder
+                    .decode(&word.to_le_bytes(), 0, &no_vendor)
+                    .is_err()
+            );
+            let insn = decode(word);
+            assert_eq!(insn.mnemonic_name(), mnemonic);
+            assert_eq!(insn.vector_shape(), Some((64, 2)));
+            assert_eq!(insn.operand_count(), 2);
+            for (index, register) in [word & 31, word >> 5 & 31].into_iter().enumerate() {
+                assert_eq!(
+                    insn.operand(index),
+                    OperandView::Register(RegisterDesc::physical(
+                        regmap::VEC_BASE + register,
+                        regmap::ARCH,
+                        128,
+                    )),
+                );
+            }
+            assert_eq!(
+                ExtensionForm::decode(word).unwrap().disassembly(word),
+                disassembly
+            );
+            let index = sem_index(insn.instruction()).unwrap();
+            assert_eq!(ARM64_SEMANTICS[usize::from(index.get())].mnemonic, mnemonic);
+            assert!(!record_lift(&insn).actions.is_empty());
+        }
+        assert!(ExtensionForm::decode(0x0020_0800).is_none());
     }
 
     #[test]

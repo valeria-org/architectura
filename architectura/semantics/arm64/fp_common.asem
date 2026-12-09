@@ -30,6 +30,22 @@ opaque intrinsic round_controls {
     };
 }
 
+// Select the upper part of a scalar result using the effective FPCR.NEP.
+fragment scalar_nep_controls() -> (nep_merging) {
+    let nep_fpcr = read reg FPCR : bits<32>;
+    opaque (nep_effective) = round_controls(nep_fpcr) : bits<3>;
+    let nep_shift = const 1 : bits<3>;
+    let nep_wide = binop lshr(nep_effective, nep_shift) : bits<3>;
+    let nep_merging = trunc(nep_wide) : bits<1>;
+}
+
+fragment scalar_nep_write(result: bits<dst_width>, parent: bits<128>, merge: bits<1>) {
+    let merged = vec_insert(parent, result, 0);
+    let cleared = zext(result) : bits<128>;
+    let full = select(merge, merged, cleared);
+    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+}
+
 // FPCR with the AFP-only AH/FIZ/NEP bits cleared when FEAT_AFP is absent, and
 // UFE cleared when streaming without FA64 (an exact tiny result cannot trap).
 opaque intrinsic bfloat_controls {

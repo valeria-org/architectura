@@ -255,8 +255,9 @@ fragment compute_pac(data: bits<64>, modifier: bits<64>, key0: bits<64>, key1: b
 // canonical-check mask and corruption flip mask, the assigned bit-55 value
 // and mask, the authentication error mask and bits, and modifier2. Flags: 0
 // enabled, 1 PAuth2, 3:2 algorithm (0 QARMA5, 1 QARMA3, 2 PACIMP), 4 use
-// modifier2, 6 FPAC/FPACCOMBINE failure enabled for this form; for loads 7
-// NOP, 8 suppressed writeback, 9 unknown writeback, 10 writeback. Masks
+// modifier2, 5 EPAC (zero a noncanonical PAC), 6 FPAC/FPACCOMBINE failure
+// enabled for this form, 7 NOP for a load or an absent-feature hint.
+// For loads: 8 suppressed writeback, 9 unknown writeback, 10 writeback. Masks
 // derive only from the translation-regime controls and the range-select bit,
 // keeping TBI/TBID, MTX, LVA3, VA56 and CONSTPACFIELD.
 
@@ -309,6 +310,29 @@ opaque intrinsic exception_return_inputs {
     };
 }
 
+opaque intrinsic exception_return_inputs_gcs {
+    identity: "aarch64.pauth.exception_return.inputs";
+    revision: 1;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 // AArch64_ExceptionReturn from the captured SPSR, keeping illegal-return,
 // GCS and synchronization/fault ordering. ELR is not rewritten; the driver
 // resolves the returned dynamic mode.
@@ -316,6 +340,29 @@ opaque intrinsic exception_return_inputs {
 opaque intrinsic exception_return_state {
     identity: "aarch64.pauth.exception_return.state";
     revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic exception_return_state_gcs {
+    identity: "aarch64.pauth.exception_return.state";
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -366,6 +413,31 @@ opaque intrinsic authentication_failure {
 opaque intrinsic transfer_state {
     identity: "aarch64.pauth.transfer.state";
     revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, faults, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// The post-authentication state owner also returns the checked RETA* target.
+// BLRA* retains its authenticated target. The legacy state callback is unused.
+opaque intrinsic gcs_transfer_state {
+    identity: "aarch64.pauth.transfer.state";
+    revision: 1;
     reason: external_environment;
     inputs: ();
     outputs: ();
@@ -510,7 +582,7 @@ opaque intrinsic pacm_controls {
 // `sign`, `authenticate`, `generic` is set, none for XPAC (`computes` is
 // clear only for XPAC); at most one of `branch`, `link`, `ret`, `load`,
 // `eret`, `data` (the result goes to Xd); `writeback` for pre-indexed LDRA*.
-template pointer_auth(base: width, sign: width, authenticate: width, computes: width, generic: width, branch: width, link: width, ret: width, load: width, writeback: width, eret: width, data: width, explicit_second: width) @identity("aarch64.pauth") {
+template pointer_auth(base: width, sign: width, authenticate: width, computes: width, generic: width, branch: width, link: width, ret: width, load: width, writeback: width, eret: width, data: width, explicit_second: width, gcs: width) @identity("aarch64.pauth") {
     let pointer = read operand base : bits<64>;
     let modifier = read operand add(base, 1) : bits<64>;
     let word = read operand add(base, 2) : bits<32>;
@@ -520,7 +592,11 @@ template pointer_auth(base: width, sign: width, authenticate: width, computes: w
         // ELR_ELx is the pointer, the current SP the modifier, SPSR_ELx the
         // secondary input.
         let overlap = const 4 : bits<3>;
-        opaque (pointer, modifier, secondary) = exception_return_inputs(word, pc) : bits<64>;
+        static if gcs {
+            opaque (pointer, modifier, secondary) = exception_return_inputs_gcs(word, pc) : bits<64>;
+        } else {
+            opaque (pointer, modifier, secondary) = exception_return_inputs(word, pc) : bits<64>;
+        }
     }
     let original_pointer = snapshot(pointer) : bits<64>;
     let original_modifier = snapshot(modifier) : bits<64>;
@@ -591,7 +667,7 @@ template pointer_auth(base: width, sign: width, authenticate: width, computes: w
 
     static if sign {
         // AddPAC. Before PAuth2 a pointer with a non-canonical PAC field gets
-        // a corrupted PAC; PAuth2 XORs the PAC into the field instead of
+        // a corrupted PAC, or zero with EPAC. PAuth2 XORs the PAC into the field instead of
         // inserting it. Bit 55 then takes its assigned value.
         let field = binop and(original_pointer, canonical_mask) : bits<64>;
         let zero = const 0 : bits<64>;
@@ -601,7 +677,10 @@ template pointer_auth(base: width, sign: width, authenticate: width, computes: w
         let before_pauth2 = unop not(pauth2) : bits<1>;
         let noncanonical = binop and(noncanonical, before_pauth2) : bits<1>;
         let corrupted = binop xor(code, flip_mask) : bits<64>;
+        let epac = vec_extract(flags, 5) : bits<1>;
+        let clear = binop and(noncanonical, epac) : bits<1>;
         let code = select(noncanonical, corrupted, code);
+        let code = select(clear, zero, code);
         let code = binop and(code, insertion_mask) : bits<64>;
         let outside = unop not(insertion_mask) : bits<64>;
         let inserted = binop and(original_pointer, outside) : bits<64>;
@@ -651,8 +730,13 @@ template pointer_auth(base: width, sign: width, authenticate: width, computes: w
     let result = select(enabled, result, original_pointer);
 
     static if eret {
-        opaque () = exception_return_state(word, result, secondary, pc) : bits<1>;
-        return result mode dynamic;
+        static if gcs {
+            opaque (target) = exception_return_state_gcs(word, result, secondary, pc) : bits<64>;
+            return target mode dynamic;
+        } else {
+            opaque () = exception_return_state(word, result, secondary, pc) : bits<1>;
+            return result mode dynamic;
+        }
     }
     static if load {
         // flags<7> marks the load as a NOP.
@@ -681,17 +765,28 @@ template pointer_auth(base: width, sign: width, authenticate: width, computes: w
         jump indirect(result);
     }
     static if link {
-        opaque () = transfer_state(word, result, pc) : bits<1>;
+        static if gcs {
+            opaque (guarded_target) = gcs_transfer_state(word, result, pc) : bits<64>;
+        } else {
+            opaque () = transfer_state(word, result, pc) : bits<1>;
+        }
         let return_address = const next_addr : bits<64>;
         write reg LR <- return_address : bits<64>;
         call indirect(result) link return_address timing before_transfer;
     }
     static if ret {
-        opaque () = transfer_state(word, result, pc) : bits<1>;
-        return result;
+        static if gcs {
+            opaque (guarded_target) = gcs_transfer_state(word, result, pc) : bits<64>;
+            return guarded_target;
+        } else {
+            opaque () = transfer_state(word, result, pc) : bits<1>;
+            return result;
+        }
     }
     static if data {
-        write operand 0 <- result;
+        let nop = vec_extract(flags, 7) : bits<1>;
+        let commit = unop not(nop) : bits<1>;
+        when commit { write decoded operand 0 <- result : bits<64> parent bits<64> preserve; }
         finish fallthrough;
     }
 }
@@ -707,16 +802,19 @@ template pacm() @identity("aarch64.pauth.pacm") {
 }
 
 //                                          base    sign aut computes generic branch link ret load wb eret data
-program PAC route "PAC" = pointer_auth(           0, 1,   0,  1,       0,      0,     0,   0,  0,   0, 0, 1, 0);
-program AUT route "AUT" = pointer_auth(           0, 0,   1,  1,       0,      0,     0,   0,  0,   0, 0, 1, 0);
-program PAC_171615 route "PAC.171615" = pointer_auth(0, 1,  0,  1,       0,      0,     0,   0,  0,   0, 0, 1, 1);
-program AUT_171615 route "AUT.171615" = pointer_auth(0, 0,  1,  1,       0,      0,     0,   0,  0,   0, 0, 1, 1);
-program XPAC route "XPAC" = pointer_auth(         0, 0,   0,  0,       0,      0,     0,   0,  0,   0, 0, 1, 0);
-program PACGA route "PACGA" = pointer_auth(       1, 0,   0,  1,       1,      0,     0,   0,  0,   0, 0, 1, 0);
-program BRA route "BRA" = pointer_auth(           0, 0,   1,  1,       0,      1,     0,   0,  0,   0, 0, 0, 0);
-program BLRA route "BLRA" = pointer_auth(         0, 0,   1,  1,       0,      0,     1,   0,  0,   0, 0, 0, 0);
-program RETA route "RETA" = pointer_auth(         0, 0,   1,  1,       0,      0,     0,   1,  0,   0, 0, 0, 0);
-program LDRA @identity("aarch64.pauth.load") route "LDRA" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0);
-program LDRA_PRE @identity("aarch64.pauth.load") route "LDRA.pre" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0);
-program ERETA @identity("aarch64.pauth.exception_return") route "ERETA" = pointer_auth(0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0);
+program PAC route "PAC" = pointer_auth(           0, 1,   0,  1,       0,      0,     0,   0,  0,   0, 0, 1, 0, 0);
+program AUT route "AUT" = pointer_auth(           0, 0,   1,  1,       0,      0,     0,   0,  0,   0, 0, 1, 0, 0);
+program PAC_171615 route "PAC.171615" = pointer_auth(0, 1,  0,  1,       0,      0,     0,   0,  0,   0, 0, 1, 1, 0);
+program AUT_171615 route "AUT.171615" = pointer_auth(0, 0,  1,  1,       0,      0,     0,   0,  0,   0, 0, 1, 1, 0);
+program XPAC route "XPAC" = pointer_auth(         0, 0,   0,  0,       0,      0,     0,   0,  0,   0, 0, 1, 0, 0);
+program PACGA route "PACGA" = pointer_auth(       1, 0,   0,  1,       1,      0,     0,   0,  0,   0, 0, 1, 0, 0);
+program BRA route "BRA" = pointer_auth(           0, 0,   1,  1,       0,      1,     0,   0,  0,   0, 0, 0, 0, 0);
+program BLRA route "BLRA" = pointer_auth(         0, 0,   1,  1,       0,      0,     1,   0,  0,   0, 0, 0, 0, 0);
+program RETA route "RETA" = pointer_auth(         0, 0,   1,  1,       0,      0,     0,   1,  0,   0, 0, 0, 0, 0);
+program BLRA_GCS route "BLRA.gcs" = pointer_auth(0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1);
+program RETA_GCS route "RETA.gcs" = pointer_auth(0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1);
+program LDRA @identity("aarch64.pauth.load") route "LDRA" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0);
+program LDRA_PRE @identity("aarch64.pauth.load") route "LDRA.pre" = pointer_auth(1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0);
+program ERETA @identity("aarch64.pauth.exception_return") route "ERETA" = pointer_auth(0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0);
+program ERETA_GCS @identity("aarch64.pauth.exception_return.gcs") route "ERETA.gcs" = pointer_auth(0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1);
 program PACM route "PACM" = pacm();

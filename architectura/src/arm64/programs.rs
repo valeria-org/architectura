@@ -382,6 +382,7 @@ mod fp_mask_compare {
     include!(concat!(env!("OUT_DIR"), "/arm64/fp_mask_compare.rs"));
 }
 pub use fp_mask_compare::{FACGE, FACGT, FCMEQ, FCMGE, FCMGT, FCMLE, FCMLT};
+pub(crate) use fp_mask_compare::FCMEQ_APPLE_PRSV;
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod sve_predicate {
     include!(concat!(env!("OUT_DIR"), "/arm64/sve_predicate.rs"));
@@ -423,6 +424,8 @@ mod fp_minmax {
     include!(concat!(env!("OUT_DIR"), "/arm64/fp_minmax.rs"));
 }
 pub use fp_minmax::{FMAX, FMAXNM, FMIN, FMINNM};
+pub(crate) use fp_minmax::FMAX_APPLE_PRSV;
+pub(crate) use fp_minmax::{FMAX_APPLE_AFP, FMAX_APPLE_AFP_PRSV, FMIN_APPLE_AFP};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod fp_minmax_reduce {
     include!(concat!(env!("OUT_DIR"), "/arm64/fp_minmax_reduce.rs"));
@@ -467,13 +470,21 @@ mod fp_scalar_arith {
 pub use fp_scalar_arith::{
     FABD, FADD, FCSEL, FDIV, FMADD, FMOV, FMSUB, FMUL, FMULX, FNMADD, FNMSUB, FSQRT, FSUB,
 };
+pub(crate) use fp_scalar_arith::{
+    FADD_APPLE_PRSV, FCSEL_APPLE_PRSV, FDIV_APPLE_PRSV, FMADD_APPLE_PRSV, FMUL_APPLE_PRSV,
+};
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod apple_afp_fmul {
+    include!(concat!(env!("OUT_DIR"), "/arm64/apple_afp_fmul.rs"));
+}
+pub(crate) use apple_afp_fmul::{FMUL_APPLE_AFP, FMUL_APPLE_AFP_PRSV};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod fp_multiply_negate {
     include!(concat!(env!("OUT_DIR"), "/arm64/fp_multiply_negate.rs"));
 }
 pub use fp_multiply_negate::FNMUL;
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
-mod fp_convert {
+pub(crate) mod fp_convert {
     include!(concat!(env!("OUT_DIR"), "/arm64/fp_convert.rs"));
 }
 pub use fp_convert::{
@@ -525,6 +536,7 @@ mod branch_misc {
     include!(concat!(env!("OUT_DIR"), "/arm64/branch_misc.rs"));
 }
 pub use branch_misc::{ADR, ADRP, BL, BLR, BR, RET};
+pub(crate) use branch_misc::{BL_GCS, BLR_GCS, RET_GCS};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod system_barriers {
     include!(concat!(env!("OUT_DIR"), "/arm64/system_barriers.rs"));
@@ -532,6 +544,44 @@ mod system_barriers {
 pub use system_barriers::{
     BRK, CLREX, DMB, DSB, HLT, HVC, ISB, MRS, MSR, PRFM, PRFUM, SMC, SVC, UDF,
 };
+pub(crate) use system_barriers::{MRS_GCS_CONTROL, MRS_GCS_POINTER, MSR_GCS_CONTROL, MSR_GCS_EXCEPTION, MSR_GCS_POINTER};
+pub(crate) use system_barriers::{MRS_DAIF, MSR_DAIF, MSR_DAIF_IMMEDIATE};
+pub(crate) use system_barriers::{MRS_STACK_CONTROL, MSR_STACK_CONTROL, MSR_STACK_CONTROL_IMMEDIATE};
+pub(crate) use system_barriers::{MRS_RCW_MASK, MSR_RCW_MASK};
+pub(crate) use system_barriers::{MRS_APPLE_ASPSR, MSR_APPLE_ASPSR};
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod apple_afpcr {
+    include!(concat!(env!("OUT_DIR"), "/arm64/apple_afpcr.rs"));
+}
+pub(crate) use apple_afpcr::{MRS_APPLE_AFPCR, MSR_APPLE_AFPCR};
+pub(crate) fn state_register_program(
+    mnemonic: &str,
+    insn: &architectura_core::ValidatedInsn,
+) -> Option<&'static SemProgram> {
+    use architectura_core::{InsnView, OperandView};
+
+    let read = match mnemonic {
+        "MRS" => true,
+        "MSR" => false,
+        _ => return None,
+    };
+    if insn.operand_count() != 2 {
+        return None;
+    }
+    let OperandView::SystemRegister(selector) = insn.operand(usize::from(read)) else {
+        return None;
+    };
+    let apflg = insn.aarch64_apple_apflg_implemented();
+    match (selector.encoding(), read) {
+        (super::regmap::NZCV_SELECTOR, true) if apflg => Some(&system_barriers::MRS_NZCV_APFLG),
+        (super::regmap::NZCV_SELECTOR, false) if apflg => Some(&system_barriers::MSR_NZCV_APFLG),
+        (super::regmap::PAR_EL1_SELECTOR, true) => Some(&system_barriers::MRS_PAR),
+        (super::regmap::PAR_EL1_SELECTOR, false) => Some(&system_barriers::MSR_PAR),
+        (super::regmap::NZCV_SELECTOR, true) => Some(&system_barriers::MRS_NZCV),
+        (super::regmap::NZCV_SELECTOR, false) => Some(&system_barriers::MSR_NZCV),
+        _ => None,
+    }
+}
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod execution_hints {
     include!(concat!(env!("OUT_DIR"), "/arm64/execution_hints.rs"));
@@ -738,6 +788,25 @@ pub const LDP_WB_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4450_5742);
 pub const LDP_RT_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_344c_4450_5254);
 /// STP base overlap, with the same four selections as STR.
 pub const STP_WB_CHOICE_KEY: ChoiceKey = ChoiceKey::new(0x4136_3453_5450_5742);
+
+pub(crate) fn apple_apflg_program(mnemonic: &str) -> Option<&'static SemProgram> {
+    Some(match mnemonic {
+        "ADDS" => &scalar_int_alu::ADDS_APFLG,
+        "SUBS" => &scalar_int_alu::SUBS_APFLG,
+        "ADCS" => &scalar_int_alu::ADCS_APFLG,
+        "SBCS" => &scalar_alu_flags::SBCS_APFLG,
+        "NGCS" => &scalar_alu_flags::NGCS_APFLG,
+        "ANDS" => &scalar_int_alu::ANDS_APFLG,
+        "BICS" => &scalar_int_alu::BICS_APFLG,
+        "CMP" => &scalar_int_alu::CMP_APFLG,
+        "CMN" => &scalar_int_alu::CMN_APFLG,
+        "TST" => &scalar_int_alu::TST_APFLG,
+        "CCMP" => &conditional_ops::CCMP_APFLG,
+        "AXFLAG" => &crc_and_flags::AXFLAG_APFLG,
+        "XAFLAG" => &crc_and_flags::XAFLAG_APFLG,
+        _ => return None,
+    })
+}
 
 /// The generated route for a scalar shifted-register form (`<MNEMONIC>.shifted`).
 pub fn shifted_register_program_for(mnemonic: &str) -> Option<&'static SemProgram> {

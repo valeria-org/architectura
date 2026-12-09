@@ -5,6 +5,10 @@
 //! implementation-defined numerical primitive.
 use crate::arm64::programs::sysptr_pauth as generated;
 use architectura_core::SemProgram;
+
+#[path = "pauth_context.rs"]
+pub mod context;
+
 #[derive(Clone, Copy)]
 struct Form {
     kind: u8,
@@ -104,6 +108,43 @@ fn form(insn: &farm64::Instruction) -> Option<Form> {
 pub fn program_for(insn: &farm64::Instruction) -> Option<&'static SemProgram> {
     generated::program_for(route(form(insn)?))
 }
+/// Select the guarded variants only for the corresponding validated native
+/// form. The data PAC and BRA routes retain the original graph.
+#[cfg(feature = "arm64")]
+pub(crate) fn gcs_program(
+    insn: &architectura_core::ValidatedInsn,
+    mnemonic: &str,
+) -> Result<Option<&'static SemProgram>, architectura_core::LiftError> {
+    use architectura_core::{DecoderFailure, DecoderFailureKind, InsnView};
+
+    let route = match mnemonic {
+        "BLRAA" | "BLRAB" | "BLRAAZ" | "BLRABZ" => "BLRA.gcs",
+        "RETAA" | "RETAB" | "RETAASPPC" | "RETABSPPC" | "RETAASPPCR" | "RETABSPPCR" => "RETA.gcs",
+        "ERETAA" | "ERETAB" => "ERETA.gcs",
+        _ => return Ok(None),
+    };
+    if !insn.aarch64_gcs_implemented() {
+        return Ok(None);
+    }
+    let pc = insn.address();
+    let invalid = || {
+        DecoderFailure::new(DecoderFailureKind::InvalidEncoding, pc, insn.byte_len())
+            .with_detail("guarded authenticated AArch64 branch disagrees with decoded operands")
+    };
+    if insn.byte_len() != 4 || insn.next_address() != pc.wrapping_add(4) {
+        return Err(invalid().into());
+    }
+    let encoding = insn.encoding().ok_or_else(invalid)?;
+    let mut decoder = farm64::Decoder::new(encoding.as_bytes(), pc, farm64::DecoderOptions::NONE);
+    let native = decoder.decode();
+    if !native.mnemonic().name().eq_ignore_ascii_case(mnemonic)
+        || operands(&native).as_deref() != Some(insn.operands())
+    {
+        return Err(invalid().into());
+    }
+    Ok(generated::program_for(route))
+}
+
 #[cfg(feature = "arm64")]
 pub fn operands(insn: &farm64::Instruction) -> Option<Vec<architectura_core::OperandView>> {
     let f = form(insn)?;

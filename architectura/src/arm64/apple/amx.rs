@@ -645,7 +645,10 @@ impl State {
             match ((v >> 63) << 4) | (v >> 11 & 15) {
                 0 => (1, 1),
                 8 | 24 => (4, 4),
-                9 => (2, 4),
+                9 => {
+                    stride = 1;
+                    (2, 4)
+                }
                 10 => {
                     stride = 2;
                     (2, 4)
@@ -659,6 +662,9 @@ impl State {
                     (1, 2)
                 }
                 17 => (8, 8),
+                // The hardware-tested EXTRH/EXTRV selectors 25 and 26 take the
+                // 16-bit copy path on M1.
+                // https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/extr.c#L60-L70
                 25 | 26 if version(g) >= 2 => {
                     stride = if v >> 11 & 15 == 10 { 2 } else { 1 };
                     (2, 4)
@@ -669,9 +675,6 @@ impl State {
             let bytes = 8 >> (v >> 28 & 3);
             (bytes as usize, bytes as usize)
         };
-        if hv && v >> 11 & 15 == 9 {
-            stride = 1;
-        }
         let mut mask = u64::MAX;
         if hv {
             if version(g) >= 2 && bit(v, 31) {
@@ -970,19 +973,25 @@ impl State {
                 } else {
                     let mut xv = read(&x, i * bytes, bytes);
                     let mut yv = read(&y, j * bytes, bytes);
-                    if bits == 32 && bit(v, 61) {
-                        xv = vendor_convert(xv & 65535, 16, 32, false, false);
+                    let subtract = matches!(opcode, 11 | 13 | 16);
+                    let widen = |raw: u64| {
+                        let value = vendor_convert(raw & 0xffff, 16, 32, false, false);
+                        // Mixed FMS inputs negate a widened NaN before the ALU.
+                        // https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/fms.c#L46-L54
+                        if subtract && value & 0x7fff_ffff > 0x7f80_0000 {
+                            value ^ 0x8000_0000
+                        } else {
+                            value
+                        }
+                    };
+                    if wide || bits == 32 && bit(v, 61) {
+                        xv = widen(xv);
                     }
-                    if bits == 32 && bit(v, 60) {
-                        yv = vendor_convert(yv & 65535, 16, 32, false, false);
-                    }
-                    if wide {
-                        xv = vendor_convert(xv, 16, 32, false, false);
-                        yv = vendor_convert(yv, 16, 32, false, false);
+                    if wide || bits == 32 && bit(v, 60) {
+                        yv = widen(yv);
                     }
                     let width = (zb * 8) as u16;
                     let sign = 1u64 << (width - 1);
-                    let subtract = matches!(opcode, 11 | 13 | 16);
                     match v >> 27 & 7 {
                         0 => vendor_alu(u8::from(subtract), width, false, xv, yv, z),
                         1 => {
@@ -1023,12 +1032,86 @@ mod tests {
     impl Memory for NoMemory {
         type Error = ();
         fn read(&mut self, _: u64) -> Result<Row, ()> {
-            panic!("integer fixture must not read memory")
+            panic!("AMX register fixture must not read memory")
         }
         fn write(&mut self, _: u64, _: &Row) -> Result<(), ()> {
-            panic!("integer fixture must not write memory")
+            panic!("AMX register fixture must not write memory")
         }
     }
+    #[test]
+    fn extract_mixed_float_mode_copies_halfwords_on_m1() {
+        for generation in [Generation::M1, Generation::M2] {
+            for opcode in [8, 9] {
+                for bfloat in [false, true] {
+                    let mut state = State {
+                        enabled: true,
+                        ..State::default()
+                    };
+                    for row in &mut state.z {
+                        for lane in row.chunks_exact_mut(4) {
+                            lane.copy_from_slice(&0x3f80_0001u32.to_le_bytes());
+                        }
+                    }
+                    let to_y = opcode == 9;
+                    let operand = (1 << 63)
+                        | (u64::from(bfloat) << 62)
+                        | (1 << 26)
+                        | (9 << 11)
+                        | (u64::from(to_y) << 10);
+                    state
+                        .execute(generation, opcode, operand, &mut NoMemory)
+                        .unwrap();
+                    let actual = if to_y { &state.y[0] } else { &state.x[0] };
+                    for (index, lane) in actual.chunks_exact(2).enumerate() {
+                        let expected: u16 = match generation {
+                            Generation::M1 if !to_y && index % 2 == 1 => 0x3f80,
+                            Generation::M1 => 0x0001,
+                            _ if bfloat => 0x3f80,
+                            _ => 0x3c00,
+                        };
+                        assert_eq!(
+                            lane,
+                            &expected.to_le_bytes(),
+                            "{generation:?}, opcode {opcode}, bfloat {bfloat}, lane {index}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subtract_mixed_float_modes_negate_widened_nan_before_alu() {
+        for (alu_mode, half_flag, from_y) in [(3u64, 1u64 << 61, false), (5, 1 << 60, true)] {
+            for (opcode, operand) in [(13, (1 << 63) | half_flag), (16, 1 << 62)] {
+                let mut state = State {
+                    enabled: true,
+                    ..State::default()
+                };
+                let row = if from_y {
+                    &mut state.y[0]
+                } else {
+                    &mut state.x[0]
+                };
+                row[..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+                state
+                    .execute(
+                        Generation::M1,
+                        opcode,
+                        operand | (alu_mode << 27),
+                        &mut NoMemory,
+                    )
+                    .unwrap();
+                // The input negation and the ALU's negated-source mode cancel.
+                assert_eq!(
+                    read(&state.z[0], 0, 4),
+                    0x7fc0_0000,
+                    "opcode {opcode}, mode {alu_mode}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn integer_and_lookup_modes_match_the_upstream_hardware_research_oracle() {
         let mut count = 0;

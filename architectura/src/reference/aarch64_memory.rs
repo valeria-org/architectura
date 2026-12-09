@@ -1,7 +1,7 @@
 //! Built-in AArch64 address preparation for the reference and C ABI engines.
 use super::{
-    aarch64_ordered_simd, BitVector, EnvironmentError, MemoryAccessKind, MemoryEnvironment,
-    OpaqueInvocation, OpaqueResult, RegisterEnvironment, StateDelta,
+    aarch64_ordered_simd, BitVector, EnvironmentError, ExecutionEvent, MemoryAccessKind,
+    MemoryEnvironment, OpaqueInvocation, OpaqueResult, RegisterEnvironment, StateDelta,
 };
 use crate::arm64::{
     guest::{BindingError, Bindings},
@@ -381,6 +381,8 @@ pub fn effect_bound(i: OpaqueInvocation<'_>) -> Option<usize> {
             i.descriptor.identity.name.as_str(),
             STRUCTURED_SIMD_ACCESS
                 | "arm.prefetch"
+                | SVE_PREFETCH_HINT
+                | RANGE_PREFETCH_HINT
                 | "aarch64.unprivileged_pair.setup"
                 | "aarch64.unprivileged_atomic.access"
                 | "aarch64.unprivileged_exclusive.store_setup"
@@ -403,6 +405,79 @@ pub fn is_address(i: OpaqueInvocation<'_>) -> bool {
 
 pub const STRUCTURED_SIMD_ACCESS: &str = "aarch64.simd.structure.access";
 const STRUCTURED_SIMD_POSTINDEX: &str = "aarch64.simd.structure.postindex_address";
+const SVE_PREFETCH_HINT: &str = "aarch64.sve.prefetch.hint";
+const RANGE_PREFETCH_HINT: &str = "aarch64.system.rprfm.binding";
+
+/// One RPRFM memory-system hint with the range recorded as parameters.
+/// Cache selection and the decision to act on the range are implementation defined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangePrefetch {
+    pub address: u64,
+    pub length: i32,
+    pub stride: i32,
+    pub count: u32,
+    /// Reuse distance in bytes. An unknown distance is encoded by None.
+    pub reuse: Option<u32>,
+    /// The original six-bit PrefetchOp, including implementation-defined values.
+    pub operation: u8,
+}
+
+impl RangePrefetch {
+    pub fn from_execution(event: &ExecutionEvent) -> Option<Self> {
+        let ExecutionEvent::Opaque {
+            descriptor,
+            arguments,
+            fault: None,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        (descriptor.identity.name == RANGE_PREFETCH_HINT && descriptor.identity.revision == 0)
+            .then(|| Self::from_arguments(arguments))
+            .flatten()
+    }
+
+    fn from_arguments(args: &[BitVector]) -> Option<Self> {
+        let [word, address, length, stride, count, reuse] = args else {
+            return None;
+        };
+        if !args.iter().map(BitVector::bits).eq([32, 64, 64, 64, 64, 64]) {
+            return None;
+        }
+        let word = word.low_u64() as u32;
+        if word & 0xffe0_4c18 != 0xf8a0_4818 {
+            return None;
+        }
+        let length = length.low_u64() as i64;
+        let stride = stride.low_u64() as i64;
+        let signed_22 = -(1 << 21)..=(1 << 21) - 1;
+        let count = count.low_u64();
+        if !signed_22.contains(&length)
+            || !signed_22.contains(&stride)
+            || !(1..=65536).contains(&count)
+        {
+            return None;
+        }
+        let reuse = match reuse.low_u64() {
+            u64::MAX => None,
+            bytes if (1 << 15..=1 << 29).contains(&bytes) && bytes.is_power_of_two() => Some(bytes as u32),
+            _ => return None,
+        };
+        let operation = (((word >> 15) & 1) << 5)
+            | (((word >> 13) & 1) << 4)
+            | (((word >> 12) & 1) << 3)
+            | (word & 7);
+        Some(Self {
+            address: address.low_u64(),
+            length: length as i32,
+            stride: stride as i32,
+            count: count as u32,
+            reuse,
+            operation: operation as u8,
+        })
+    }
+}
 
 pub fn invoke<E: MemoryEnvironment + RegisterEnvironment>(
     env: &mut E,
@@ -411,9 +486,15 @@ pub fn invoke<E: MemoryEnvironment + RegisterEnvironment>(
     bindings: Option<&Bindings>,
 ) -> Result<Option<OpaqueResult>, EnvironmentError> {
     match i.descriptor.identity.name.as_str() {
-        "arm.prefetch" => {
+        "arm.prefetch" | SVE_PREFETCH_HINT | RANGE_PREFETCH_HINT => {
             // The flat byte image has no cache or translation timing state.
-            // Arm permits this implementation to ignore every prefetch hint.
+            // Arm's Hint_Prefetch permits an implementation to ignore every
+            // hint. The SVE trace retains its lane predicate and 4-bit hint.
+            let valid_arguments = match i.descriptor.identity.name.as_str() {
+                "arm.prefetch" => i.arguments.iter().map(BitVector::bits).eq([5, 64]),
+                SVE_PREFETCH_HINT => i.arguments.iter().map(BitVector::bits).eq([1, 64, 4]),
+                _ => RangePrefetch::from_arguments(i.arguments).is_some(),
+            };
             let valid_memory = matches!(&i.descriptor.memory,
                 OpaqueMemoryBehavior::Events(events) if events.len() == 1
                     && events[0].kind == architectura_core::MemoryEventKind::CacheOrPrefetchVisible
@@ -421,7 +502,7 @@ pub fn invoke<E: MemoryEnvironment + RegisterEnvironment>(
                     && events[0].may_fault == architectura_core::MayFaultPolicy::Never);
             if i.descriptor.identity.revision != 0
                 || !valid_memory
-                || !i.arguments.iter().map(BitVector::bits).eq([5, 64])
+                || !valid_arguments
                 || !i.descriptor.outputs.is_empty()
             {
                 return Err(EnvironmentError::failure(

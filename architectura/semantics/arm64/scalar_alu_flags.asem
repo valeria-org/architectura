@@ -1,5 +1,6 @@
 language asem 1.0;
 module arm64.scalar_alu_flags;
+import "apple_apflg.asem";
 
 // CSEL Xd, Xn, Xm, cond = cond ? Xn : Xm. The two-operand arm keeps the
 // shared conditional-select shape (false value from the destination), so this
@@ -65,7 +66,10 @@ program SDIV route "SDIV" = sdiv();
 // SBC{S} Rd, Rn, Rm - AArch64 subtraction-with-carry consumes NOT(C) as the
 // borrow-in. The row's flag rule (`entry`) applies the shared two-stage
 // SubBorrow recipe for SBCS and writes no flags for SBC.
-template sbc_body() {
+template sbc_body(apflg: width) {
+    static if apflg {
+        let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    }
     let n = read operand 1 : bits<dst_width>;
     let m = read operand 2 : bits<dst_width>;
     let c = read flag carry;
@@ -76,14 +80,22 @@ template sbc_body() {
     let result = binop sub(diff, borrow) : bits<dst_width>;
     write operand 0 <- result;
     emit_flags entry(result: result, a: n, b: m) : bits<dst_width>;
+    static if apflg {
+        expand apple_apflg_arithmetic(n, m, result) -> (flags);
+        expand apple_apflg_write(flags, enabled);
+    }
     finish fallthrough;
 }
 
-program SBC route "SBC" = sbc_body();
-program SBCS route "SBCS" = sbc_body();
+program SBC route "SBC" = sbc_body(0);
+program SBCS route "SBCS" = sbc_body(0);
+program SBCS_APFLG route "SBCS.apple_apflg" = sbc_body(1);
 
 // NGC{S} Rd, Rm is SBC{S} Rd, XZR, Rm.
-template ngc_body() {
+template ngc_body(apflg: width) {
+    static if apflg {
+        let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    }
     let zero = const 0 : bits<dst_width>;
     let m = read operand 1 : bits<dst_width>;
     let c = read flag carry;
@@ -94,11 +106,16 @@ template ngc_body() {
     let result = binop sub(diff, borrow) : bits<dst_width>;
     write operand 0 <- result;
     emit_flags entry(result: result, a: zero, b: m) : bits<dst_width>;
+    static if apflg {
+        expand apple_apflg_arithmetic(zero, m, result) -> (flags);
+        expand apple_apflg_write(flags, enabled);
+    }
     finish fallthrough;
 }
 
-program NGC route "NGC" = ngc_body();
-program NGCS route "NGCS" = ngc_body();
+program NGC route "NGC" = ngc_body(0);
+program NGCS route "NGCS" = ngc_body(0);
+program NGCS_APFLG route "NGCS.apple_apflg" = ngc_body(1);
 
 // CLS Rd, Rn counts leading copies of the sign bit, excluding the sign bit
 // itself. XOR with an all-sign-bit mask turns both positive and negative

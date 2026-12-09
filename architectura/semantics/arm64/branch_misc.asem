@@ -42,6 +42,83 @@ pattern RET @slots(1) {
     }
 }
 
+opaque intrinsic gcs_call {
+    identity: "aarch64.gcs.procedure_call";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: ();
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic gcs_return {
+    identity: "aarch64.gcs.procedure_return";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: ();
+    registers: (all_architectural_state read, all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: ();
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Arm AddGCSRecord precedes the LR write and the target transfer. The
+// indirect source is captured first, including BLR X30.
+template guarded_bl() {
+    let word = read operand 1 : bits<32>;
+    let return_address = const next_addr : bits<64>;
+    opaque () = gcs_call(word, return_address) : bits<64>;
+    write reg LR <- return_address : bits<64>;
+    call direct(imm_of_operand(0)) link return_address timing before_transfer;
+}
+
+template guarded_blr() {
+    let target = read operand 0 : bits<64>;
+    let word = read operand 1 : bits<32>;
+    let return_address = const next_addr : bits<64>;
+    opaque () = gcs_call(word, return_address) : bits<64>;
+    write reg LR <- return_address : bits<64>;
+    call indirect(target) link return_address timing before_transfer;
+}
+
+// Decode normalizes the default RET operand to X30 before this route.
+template guarded_ret() {
+    let target = read operand 0 : bits<64>;
+    let word = read operand 1 : bits<32>;
+    opaque (checked_target) = gcs_return(word, target) : bits<64>;
+    return checked_target;
+}
+
+program BL_GCS @slots(8) route "BL.gcs" = guarded_bl();
+program BLR_GCS @slots(8) route "BLR.gcs" = guarded_blr();
+program RET_GCS @slots(8) route "RET.gcs" = guarded_ret();
+
 // `ADR`/`ADRP` arrive from farm64 with an already-resolved absolute label,
 // represented as an immediate operand (operand 1); this is a value-only
 // PC-relative address compute with no control transfer.

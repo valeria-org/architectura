@@ -1,0 +1,47 @@
+language asem 1.0;
+module arm64.apple_afp_fmul;
+import "fp_common.asem";
+import "apple_afpcr.asem";
+import "apple_prsv.asem";
+
+opaque intrinsic afp_fmul_s {
+    identity: "aarch64.apple.afp.fmul_s";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: (value defined);
+    registers: (register(PSTATE) : bits<64> read, register(SM) : bits<1> read, register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber, register(APPLE_AFP_ENABLED) : bits<1> read, register(AFPCR_EL0) : bits<2> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (registers, faults, external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+template apple_fmul_s(prsv: width) {
+    let nep_merging = scalar_nep_controls();
+    let nep_parent = read decoded operand 1 parent bits<128>;
+    static if prsv {
+        let apple_enabled = read reg APPLE_PRSV_ENABLED : bits<1>;
+        let nep_merging = binop or(nep_merging, apple_enabled) : bits<1>;
+    }
+    let word = const insn_word : bits<32>;
+    let lhs = read operand 1 : bits<32>;
+    let rhs = read operand 2 : bits<32>;
+    opaque (result) = afp_fmul_s(word, lhs, rhs) : bits<32>;
+    let scalar = zext(result) : bits<dst_width>;
+    expand scalar_nep_write(scalar, nep_parent, nep_merging);
+    finish fallthrough;
+}
+
+program FMUL_APPLE_AFP route "FMUL.apple_afp" = apple_fmul_s(0);
+program FMUL_APPLE_AFP_PRSV route "FMUL.apple_afp_prsv" = apple_fmul_s(1);

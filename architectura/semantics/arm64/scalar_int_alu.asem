@@ -1,5 +1,6 @@
 language asem 1.0;
 module arm64.scalar_int_alu;
+import "apple_apflg.asem";
 
 // AArch64 base integer rows whose operation, flag rule and extension come from
 // the dispatching table row (`entry.op`, `entry.flags`, `entry.is_extend`,
@@ -12,7 +13,7 @@ module arm64.scalar_int_alu;
 // folds the same `entry.op` per lane instead, without carries crossing lanes.
 // Both scalar inputs are snapshotted before the destination write so the flag
 // formulas see pre-state when Rd aliases a source.
-template binary() {
+template binary(apflg: width) {
     static if is_vector {
         let lhs    = read operand 1 : bits<mul(elem_bits, lane_count)>;
         let rhs    = read operand 2 : bits<mul(elem_bits, lane_count)>;
@@ -20,6 +21,9 @@ template binary() {
         write operand 0 <- result;
         finish fallthrough;
     } else {
+        static if apflg {
+            let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+        }
         let lhs    = read operand 1 : bits<dst_width>;
         let rhs    = read operand 2 : bits<dst_width>;
         let snap_a = snapshot(lhs) : bits<dst_width>;
@@ -32,6 +36,13 @@ template binary() {
         }
         write operand 0 <- result;
         emit_flags entry(result: result, a: snap_a, b: snap_b) : bits<dst_width>;
+        static if eq(apflg, 1) {
+            expand apple_apflg_arithmetic(snap_a, snap_b, result) -> (flags);
+            expand apple_apflg_write(flags, enabled);
+        }
+        static if eq(apflg, 2) {
+            expand apple_apflg_logic(result, enabled);
+        }
         finish fallthrough;
     }
 }
@@ -103,20 +114,33 @@ template move() {
 }
 
 // CMP/CMN: `entry.op` for flags only, no writeback.
-template compare() {
+template compare(apflg: width) {
+    static if apflg {
+        let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    }
     let a = read operand 0 : bits<dst_width>;
     let b = read operand 1 : bits<dst_width>;
     let result = binop entry(a, b) : bits<dst_width>;
     emit_flags entry(result: result, a: a, b: b) : bits<dst_width>;
+    static if apflg {
+        expand apple_apflg_arithmetic(a, b, result) -> (flags);
+        expand apple_apflg_write(flags, enabled);
+    }
     finish fallthrough;
 }
 
 // TST: AND for flags only.
-template test() {
+template test(apflg: width) {
+    static if apflg {
+        let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    }
     let a = read operand 0 : bits<dst_width>;
     let b = read operand 1 : bits<dst_width>;
     let result = binop and(a, b) : bits<dst_width>;
     emit_flags logic(result: result, a: a, b: b) : bits<dst_width>;
+    static if apflg {
+        expand apple_apflg_logic(result, enabled);
+    }
     finish fallthrough;
 }
 
@@ -133,18 +157,18 @@ template nop() {
     finish fallthrough;
 }
 
-program ADD route "ADD" = binary();
-program ADDS route "ADDS" = binary();
-program ADC route "ADC" = binary();
-program ADCS route "ADCS" = binary();
-program SUB route "SUB" = binary();
-program SUBS route "SUBS" = binary();
-program AND route "AND" = binary();
-program ANDS route "ANDS" = binary();
-program ORN route "ORN" = binary();
-program EOR route "EOR" = binary();
-program EON route "EON" = binary();
-program BICS route "BICS" = binary();
+program ADD route "ADD" = binary(0);
+program ADDS route "ADDS" = binary(0);
+program ADC route "ADC" = binary(0);
+program ADCS route "ADCS" = binary(0);
+program SUB route "SUB" = binary(0);
+program SUBS route "SUBS" = binary(0);
+program AND route "AND" = binary(0);
+program ANDS route "ANDS" = binary(0);
+program ORN route "ORN" = binary(0);
+program EOR route "EOR" = binary(0);
+program EON route "EON" = binary(0);
+program BICS route "BICS" = binary(0);
 
 program MVN route "MVN" = unary();
 program MOVN route "MOVN" = unary();
@@ -159,11 +183,20 @@ program UXTB route "UXTB" = unary();
 program UXTH route "UXTH" = unary();
 
 program MOVZ route "MOVZ" = move();
-program CMP route "CMP" = compare();
-program CMN route "CMN" = compare();
-program TST route "TST" = test();
+program CMP route "CMP" = compare(0);
+program CMN route "CMN" = compare(0);
+program TST route "TST" = test(0);
 program CSET route "CSET" = cond_set();
 program CSETM route "CSETM" = cond_set();
 program NOP route "NOP" = nop();
 program HINT route "HINT" = nop();
 program HINTE route "HINTE" = nop();
+
+program ADDS_APFLG route "ADDS.apple_apflg" = binary(1);
+program SUBS_APFLG route "SUBS.apple_apflg" = binary(1);
+program ADCS_APFLG route "ADCS.apple_apflg" = binary(1);
+program ANDS_APFLG route "ANDS.apple_apflg" = binary(2);
+program BICS_APFLG route "BICS.apple_apflg" = binary(2);
+program CMP_APFLG route "CMP.apple_apflg" = compare(1);
+program CMN_APFLG route "CMN.apple_apflg" = compare(1);
+program TST_APFLG route "TST.apple_apflg" = test(1);

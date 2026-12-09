@@ -61,7 +61,7 @@ opaque intrinsic ls64_load {
             endian: little;
             class: normal_data;
             volatility: volatile;
-            ordering: unordered;
+            ordering: relaxed;
             atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }
@@ -99,7 +99,7 @@ opaque intrinsic ls64_store {
             endian: little;
             class: normal_data;
             volatility: volatile;
-            ordering: unordered;
+            ordering: relaxed;
             atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }
@@ -137,7 +137,7 @@ opaque intrinsic ls64_store_status {
             endian: little;
             class: normal_data;
             volatility: volatile;
-            ordering: unordered;
+            ordering: relaxed;
             atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }

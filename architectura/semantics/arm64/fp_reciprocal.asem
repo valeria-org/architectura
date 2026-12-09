@@ -368,10 +368,11 @@ fragment step_fused_graph(first: value, second: value, control: value, bits: con
 }
 
 // Reciprocal exponent is an encoding operation, not floating-point division.
-// NEP merges the old destination parent. The state marker precedes the write.
+// IsMerging(FPCR()) selects the old destination parent.
 pattern FRECPX {
+    let nep_merging = scalar_nep_controls();
+    let nep_parent = read decoded operand 0 parent bits<128>;
     let operand = read operand 1 : bits<elem_bits>;
-    let parent = read decoded operand 0 parent bits<128>;
     let control = read reg FPCR : bits<32>;
     expand recip_exponent_graph(operand, control, elem_bits)
         -> (nep, result, status_zero, exception_trace, raised, trap_raised);
@@ -388,21 +389,25 @@ pattern FRECPX {
     let write_status = binop and(untrapped, status_changed) : bits<1>;
     when write_status { write reg FPSR <- new_fpsr : bits<32>; }
 
-    let clear = zext(result) : bits<128>;
-    let merged = vec_insert(parent, result, 0);
-    let full = select(nep, merged, clear);
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    let scalar = zext(result) : bits<dst_width>;
+    expand scalar_nep_write(scalar, nep_parent, nep_merging);
     finish fallthrough;
 }
 
 // Two fused results carry explicit IEEE rounding. AH selects RNE and forces
 // input/output flushing; exceptional inputs are handled by the integer graph,
 // so neither FMA evaluates an invalid 0*infinity or a NaN payload.
-// Scalar NEP merges the FIRST SOURCE parent, not the old destination.
+// Scalar IsMerging(FPCR()) selects the first source parent.
 pattern FRECPS {
+    static if is_vector {
+        let nep_parent = const 0 : bits<128>;
+        let nep_merging = const 0 : bits<1>;
+    } else {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 1 parent bits<128>;
+    }
     let first = read operand 1 : bits<mul(elem_bits, lane_count)>;
     let second = read operand 2 : bits<mul(elem_bits, lane_count)>;
-    let parent = read decoded operand 1 parent bits<128>;
     let control = read reg FPCR : bits<32>;
     expand step_fused_graph(first, second, control, elem_bits, lane_count, 0)
         -> (nep, sticky_underflow, status_zero, status_ufc, raised, exception_trace, full, result);
@@ -423,9 +428,8 @@ pattern FRECPS {
         write operand 0 <- full;
     } else {
         let result = vec_extract(full, 0) : bits<elem_bits>;
-        let merged = vec_insert(parent, result, 0);
-        let full = select(nep, merged, full);
-        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        let scalar = zext(result) : bits<dst_width>;
+        expand scalar_nep_write(scalar, nep_parent, nep_merging);
     }
     finish fallthrough;
 }
@@ -436,9 +440,15 @@ pattern FRECPS {
 // format. NaNs, infinities, scalar NEP and the FP-state boundary match the
 // architectural FPRSqrtStepFused rules.
 pattern FRSQRTS {
+    static if is_vector {
+        let nep_parent = const 0 : bits<128>;
+        let nep_merging = const 0 : bits<1>;
+    } else {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 1 parent bits<128>;
+    }
     let first = read operand 1 : bits<mul(elem_bits, lane_count)>;
     let second = read operand 2 : bits<mul(elem_bits, lane_count)>;
-    let parent = read decoded operand 1 parent bits<128>;
     let control = read reg FPCR : bits<32>;
     expand step_fused_graph(first, second, control, elem_bits, lane_count, 1)
         -> (nep, sticky_underflow, status_zero, status_ufc, raised, exception_trace, full, result);
@@ -459,9 +469,8 @@ pattern FRSQRTS {
         write operand 0 <- full;
     } else {
         let result = vec_extract(full, 0) : bits<elem_bits>;
-        let merged = vec_insert(parent, result, 0);
-        let full = select(nep, merged, full);
-        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        let scalar = zext(result) : bits<dst_width>;
+        expand scalar_nep_write(scalar, nep_parent, nep_merging);
     }
     finish fallthrough;
 }

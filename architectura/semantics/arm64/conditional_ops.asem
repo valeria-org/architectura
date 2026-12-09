@@ -1,5 +1,6 @@
 language asem 1.0;
 module arm64.conditional_ops;
+import "apple_apflg.asem";
 
 // AArch64 conditional-select-with-modify and conditional-compare family.
 // CSEL itself lives in scalar_alu_flags.asem.
@@ -69,7 +70,10 @@ program CNEG route "CNEG" = cneg_impl();
 // `CCMP Rn, Rm, #nzcv, cond` = `cond ? NZCV(Rn - Rm) : #nzcv` (per flag).
 // Operand 0 = Rn, operand 1 = Rm, operand 2 = the 4-bit immediate NZCV value.
 // No destination register is written — only flags.
-template ccmp_impl() {
+template ccmp_impl(apflg: width) {
+    static if apflg {
+        let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    }
     let a          = read operand 0 : bits<dst_width>;
     let b          = read operand 1 : bits<dst_width>;
     let cond       = eval_cond insn_predicate;
@@ -99,9 +103,15 @@ template ccmp_impl() {
     let v_imm = const and(imm_of_operand(2), 1) : bits<1>;
     let v_sel = select(cond, v_raw, v_imm);
     write flag overflow <- v_sel;
+    static if apflg {
+        expand apple_apflg_arithmetic(a, b, r) -> (flags);
+        let commit = binop and(enabled, cond) : bits<1>;
+        when commit { write reg APPLE_APFLG_FLAGS <- flags : bits<2>; }
+    }
     finish fallthrough;
 }
-program CCMP route "CCMP" = ccmp_impl();
+program CCMP route "CCMP" = ccmp_impl(0);
+program CCMP_APFLG route "CCMP.apple_apflg" = ccmp_impl(1);
 
 // `CCMN Rn, Rm, #nzcv, cond` = `cond ? NZCV(Rn + Rm) : #nzcv` (per flag).
 template ccmn_impl() {

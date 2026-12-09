@@ -563,6 +563,9 @@ pub struct VerifyReport {
     /// At least one reachable path contains a typed fence. A backend must
     /// preflight its kind, scope, domain, access, and completion preservation.
     pub requires_fence_contracts: bool,
+    /// Distinct reachable fence requests, resolved against the decoded form
+    /// when verification is for a concrete instruction.
+    pub fence_requests: Vec<crate::FenceRequest>,
     /// Distinct local monitors cleared by reachable operations. Each must be
     /// admitted by the backend before the instruction opens.
     pub reservation_clears: Vec<crate::ReservationId>,
@@ -4106,8 +4109,12 @@ impl<'a> Verifier<'a> {
                     self.write(&mut state, ok, ValueWidth::Concrete(1), n_slots, depth);
                     state.observe_effect();
                 }
-                MicroOpRef::Fence { .. } => {
+                MicroOpRef::Fence { request } => {
                     self.report.requires_fence_contracts = true;
+                    let request = request.resolve(self.insn);
+                    if !self.report.fence_requests.contains(&request) {
+                        self.report.fence_requests.push(request);
+                    }
                     state.observe_effect();
                 }
                 MicroOpRef::ClearReservation { reservation } => {

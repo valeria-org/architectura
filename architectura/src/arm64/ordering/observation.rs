@@ -16,10 +16,12 @@ use crate::arm64::release_scope::ProgramPoint;
 use architectura_core::{LimitExceeded, ResourceKind, ResourceLimits};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub mod apple_tso;
 mod bbm;
 mod invalidation;
 mod read_group;
 mod search;
+pub mod tme;
 mod translation;
 #[cfg(feature = "reference")]
 mod walk;
@@ -143,6 +145,8 @@ impl ObservationEdge {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObservationCause {
+    AppleTso(apple_tso::Cause),
+    AppleM1M2(apple_tso::MeasuredCause),
     HardwareRequired,
     AtomicPair,
     LocalMemoryWriteSuccessor,
@@ -187,6 +191,8 @@ pub enum VisibilityViolation {
         coherence_after: ObservationEdge,
     },
     OrderedBeforeCycle,
+    /// A captured scalar CAS read has no atomic write in the M1/M2 profile.
+    AppleM1M2CasWithoutWriteback(ObservationId),
     InvalidationOrderReversesLocalRequirement(ObservationEdge),
 }
 
@@ -210,6 +216,7 @@ pub enum ObservationError {
     ProjectionCount { events: usize, effects: usize },
     InvalidProjectedEffect(ObservationId),
     Dependency(DependencyError),
+    AppleTso(apple_tso::EvidenceError),
 }
 
 impl From<LimitExceeded> for ObservationError {
@@ -268,6 +275,7 @@ impl std::fmt::Display for ObservationError {
                 write!(formatter, "projected effect disagrees with {event:?}")
             }
             Dependency(error) => error.fmt(formatter),
+            AppleTso(error) => error.fmt(formatter),
         }
     }
 }
@@ -277,6 +285,7 @@ impl std::error::Error for ObservationError {
         match self {
             Self::Limit(error) => Some(error),
             Self::Dependency(error) => Some(error),
+            Self::AppleTso(error) => Some(error),
             _ => None,
         }
     }
@@ -692,11 +701,51 @@ impl ObservationCandidate<'_> {
         self.analyze_internal(limits, instructions, Some(translation))
     }
 
+    /// Add the Apple TSO causes for the selected PEs to the existing Arm
+    /// graph. The embedding may supply its checked Arm instruction/translation
+    /// projections, or already-resolved Arm causes in hardware_required.
+    pub fn analyze_apple_tso(
+        &self,
+        tso: &apple_tso::Projection<'_>,
+        instructions: Option<&ObservationProjection<'_>>,
+        translation: Option<&TranslationProjection<'_>>,
+        limits: &ResourceLimits,
+    ) -> Result<ObservationGraph, ObservationError> {
+        self.analyze_with_profile(limits, instructions, translation, Some(tso), None)
+    }
+
+    /// Add the measured M1/M2 rules to both modes of the Apple compound
+    /// profile. Supply base Arm AMO phase edges that the ordinary instruction
+    /// projection does not capture through `hardware_required`. In
+    /// particular, provide outgoing edges from the release write of an
+    /// acquire-release AMO to its later explicit Normal effects.
+    pub fn analyze_apple_m1_m2(
+        &self,
+        tso: &apple_tso::Projection<'_>,
+        measured: &apple_tso::MeasuredProjection<'_>,
+        instructions: Option<&ObservationProjection<'_>>,
+        translation: Option<&TranslationProjection<'_>>,
+        limits: &ResourceLimits,
+    ) -> Result<ObservationGraph, ObservationError> {
+        self.analyze_with_profile(limits, instructions, translation, Some(tso), Some(measured))
+    }
+
     fn analyze_internal(
         &self,
         limits: &ResourceLimits,
         projection: Option<&ObservationProjection<'_>>,
         translation: Option<&TranslationProjection<'_>>,
+    ) -> Result<ObservationGraph, ObservationError> {
+        self.analyze_with_profile(limits, projection, translation, None, None)
+    }
+
+    fn analyze_with_profile(
+        &self,
+        limits: &ResourceLimits,
+        projection: Option<&ObservationProjection<'_>>,
+        translation: Option<&TranslationProjection<'_>>,
+        tso: Option<&apple_tso::Projection<'_>>,
+        measured: Option<&apple_tso::MeasuredProjection<'_>>,
     ) -> Result<ObservationGraph, ObservationError> {
         limits.check(ResourceKind::IrEvents, self.events.len() as u64)?;
         if translation.is_none() {
@@ -737,6 +786,9 @@ impl ObservationCandidate<'_> {
                 translation.invalidation_order,
                 &mut graph,
             )?;
+        }
+        if let Some(tso) = tso {
+            apple_tso::project(&facts, tso, measured, &mut graph)?;
         }
         let steps = graph.steps;
         let mut graph = graph.finish(self.events.len());

@@ -391,7 +391,7 @@ effect. Checked witnesses establish a decoder and lift route for each row.
 Fidelity, exceptions, and the feature-disabled outcomes need their own checks.
 [Arm A64 ISA XML, 2026-09](https://developer.arm.com/-/cdn-downloads/permalink/Exploration-Tools-A64-ISA/ISA_A64/ISA_A64_xml_A_profile-2026-09.tar.gz)
 
-The semantic table export reports 357 faithful, 1,137 partial, and 12 opaque
+The semantic table export reports 357 faithful, 1,143 partial, and 12 opaque
 rows. The decoder routes `BFM`, `SBFM`, and `UBFM` through their implemented
 aliases. The partial count includes
 typed ordinary and ordered transfers with a guest address preparation service.
@@ -436,10 +436,165 @@ finite and exceptional results in 32 SME BF16 min/max observations.
 | **SVE / SVE2 / SVE2p3** | `Z0`–`Z31` (`2048`-bit storage), `P0`–`P15` (`256`-bit predicates, `0x300+n`), and `FFR` (`256`-bit, `0x310`). Runtime `VL` supports 128–2048 bits in 128-bit increments (including non-powers-of-two). Scalable memory instructions model first-fault/non-fault `FFR` progress and guest-resolved permissions. |
 | **SME / SME2 / SME2p3** | `ZA` matrix (`256` rows of `2048` bits, `0x400+row`), `ZT0` (`512`-bit lookup table, `0x500`), `PSTATE.SM` (`0x501`), `PSTATE.ZA` (`0x502`), and `LUTI6` / outer-product / tile operations. |
 | **FP16 / BF16 / FP8** | Typed lane formats and integer-only `fp_values::fp8_dot_add` (E5M2/E4M3) primitives without host FPU dependence. |
-| **PAC (`PAuth`) & `PSTATE.PACM`** | QARMA3/5 integer rounds, pointer-tag insertion/authentication, explicit faults, and `PSTATE.PACM` (`0x503`) with guest-supplied keys and VA/TBI/MTX masks. |
+| **PAC (`PAuth`) & `PSTATE.PACM`** | The opt-in reference policy derives the PAC masks, modifier selection and fault syndromes from effective key controls and the active address regime. It uses the existing QARMA3/5 instruction graphs and the live `PSTATE.PACM` cell (`0x503`). The guest supplies keys, resolved translation controls and its PACIMP function when selected. |
+| **Branch Target Identification** | The opt-in reference fetch boundary checks the live BTYPE against the target instruction and resolved guarded-page status. It reports the routed Branch Target Exception and supplies a retirement token that publishes BTYPE after successful execution. Translation, fetch faults, and earlier debug exits belong to the embedding. |
 | **MTE (Memory Tagging)** | Tag arithmetic/packing, `RGSR` seed/tag (`0x680..0x681`), and allocation-tag vendor space (`0xA64`). |
-| **MOPS, LS64, RCW/RCWS, FEAT_LOR, Unprivileged** | Ordered copy/set/tag stages with deferred abort delivery (`MOPS`); single-copy 512-bit `LD64B`/`ST64B*` (`LS64`); lease-scoped `RCW`/`RCWS` (`guest_atomicity`); `AcquirePerLocation` (`RCpc`); `*_LimitedRegion` (`FEAT_LOR`); and `unprivileged` (`LDTR`/`STTR`) memory policies. |
-| **Apple AMX & GXF** | Explicit M1–M4 AMX `X`/`Y`/`Z` (`0x600+n`, `0x608+n`, `0x620+n`) matrix storage and integer/FP kernels (`AMX_ENABLED` `0x660`), plus `GXF` (`TINDEX`/`SAVED_TINDEX`/`TENTER_RETURN` `0x670..0x672`) with vendor guest callbacks. |
+| **MOPS, LS64, RCW/RCWS, FEAT_LOR, Unprivileged** | Ordered copy/set/tag stages with deferred abort delivery (`MOPS`); single-copy 512-bit LS64 transfers with opt-in trap routing for all eight forms; lease-scoped `RCW`/`RCWS` (`guest_atomicity`); `AcquirePerLocation` (`RCpc`); `*_LimitedRegion` (`FEAT_LOR`); and `unprivileged` (`LDTR`/`STTR`) memory policies. |
+| **RCW and RCWS masks** | The opt-in guest policy gives scalar and paired system-register access to `RCWMASK_EL1` and `RCWSMASK_EL1`. It applies feature-dependent reserved bits, routes traps, and snapshots both live masks for the following atomic operation. The policy separates system-register access from the effective D128 descriptor width. The flat atomic service assumes an admitted writable Normal memory region. |
+| **Translated RCW** | The cold Non-secure EL1&0 profiles check read and write permissions before issuing a data access. The scalar path can use stage 2, including for stage-1 descriptor fetches. The D128 paired path supports 4, 16 and 64 KiB stage-1 granules, effective PIR/PIRE0 indirection, and one 128-bit single-copy-atomic event per descriptor fetch. |
+| **Wait traps** | `HintState.wait_traps` resolves WFE, WFI, WFET and WFIT traps using effective EL controls. The embedding owns wakeup scheduling, optional FEAT_TWED delays and exception delivery. |
+| **Range prefetch** | With `rprfm` enabled, `RPRFM` records a non-faulting cache hint with signed range parameters and the exact operation code. The flat reference guest ignores the cache request. With the feature disabled, the instruction retires without reading either operand. |
+| **Arm FEAT_S1POE2 / FEAT_TEV** | `TINDEX`, `SAVED_TINDEX`, and `TENTER_RETURN` (`0x670..0x672`) track `TCHANGE` and `TENTER` with guest-resolved transition tables. |
+| **AT and PAR_EL1** | An optional guest policy covers the seven EL1&0 selectors in a cold Non-secure regime. The stage-1 policy accepts effective TTBR0 and TTBR1 widths and top-byte ignore. At EL2 outside host mode, the nested policy adds the four S12 selectors and translates stage-1 descriptor addresses through stage-2 tables. Both walks support 4, 16 and 64 KiB granules and the 64 KiB 52-bit physical address layout. The privileged policies add the six S1E2 and S1E3 selectors for Non-secure EL2 and Secure EL3 without RME. These profiles use direct permissions and software-managed access flags and share `PAR_EL1` (`0x2a0`) with `MRS` and `MSR`. Hardware descriptor updates, LPA2 and D128 use the guest binding. |
+| **NZCV system-register access** | The reference guest shares the four architectural flag cells with `MRS NZCV` and `MSR NZCV`. The two instructions transfer bits `[31:28]`. The read fills the other bits with zero. |
+| **DAIF interrupt masks** | The optional reference policy executes `MRS DAIF`, `MSR DAIF`, `DAIFSet` and `DAIFClr` against the packed PSTATE bank. It checks EL0 access before mutation and reports the encoded system access trap. ESB can use live PSTATE.A from the same bank. |
+| **Stack selection and exception level** | The exception PE profile supplies `CurrentEL`, both `SPSel` write forms and the `SP_EL0`–`SP_EL2` accesses. It shares the active SP and saved banks with exception entry and return. Effective nested-virtualization controls select the virtual EL, a system-register trap with the original Rt, or delegation to NVMem. |
+| **Guarded procedure calls and returns** | The `gcs` decode feature adds guarded-stack behavior to `BL`, `BLR`, `RET`, and authenticated procedure calls and returns. Calls push the return address before updating LR or transferring control. An active return pops the guarded address and uses the guest's effective `RVCHKEN` to decide whether to compare it with the instruction's target. The built-in authenticated transfer policy is for CPUs without FEAT_BTI. Guests with BTI can register revision 1 of `aarch64.pauth.transfer.state` to supply the complete GCS and `BTypeNext` transition. |
+| **Guarded exception-register writes** | With `gcs` enabled, ELR and SPSR writes use revision 1 of `arm.msr`, which carries the encoded instruction and PC. The optional reference policy resolves the target bank, EXLOCK, and the original Rt in a nested-virtualization trap. A redirected NVMem access requires a guest callback. Existing revision-0 callbacks remain supported. |
+| **Guarded stack-pointer registers** | The optional GCSPR policy gives `MRS` and `MSR` access to the four pointer banks used by guarded stack instructions. It resolves EL0 permissions, VHE aliases, trap priority and RES0 bits. Nested-memory accesses use the guest binding. The guest supplies effective GCS control settings. |
+| **Guarded stack controls** | The optional GCSCR policy owns four control banks with VHE aliases. Live controls use the bank fields for procedure records, return-value checks, exception locks, guarded stores and EL0 pointer reads. The reference offers immediate or context-synchronized visibility for indirect reads. The guest supplies effective SCR and HCRX gates, translation, and nested-memory access. |
+| **Guarded exception entry and return** | The optional AArch64 exception PE shares EXLOCK, NZCV, DAIF, SPSR and ELR with the other guest policies. The legacy builder selects EL0/EL1. A resolved per-EL profile adds EL2/EL3 vectors, exception registers, and SP banks, and handles `ERET` and `ERETAA/B` with fine-grained traps and NV3 routing. The embedding supplies effective system controls, routes exception entry, owns AArch32 transitions and external effects, and uses the resulting mode and illegal-state bit for the next fetch. |
+| **Transactional Memory Extension** | `reference::aarch64_flat_tme::FlatTme` owns one Non-secure EL0 PE and flat Normal RAM. It supports flattened nesting, store forwarding, grouped publication on outer commit, and X/SP/NZCV restoration on abort. `aarch64_flat_tme::shared::SharedFlatTme` schedules multiple PEs over shared RAM and checks a fixed byte-level observation witness before publication. Its restricted scalar and branch forms avoid unresolved dependencies. Dynamic translation and asynchronous delivery use the guest binding. |
+| **Virtual SError synchronization** | The optional AArch64 `ESB` guest policy writes `VDISR_EL2` and clears `HCR_EL2.VSE` when deferring a masked virtual SError. Unmasked delivery, physical errors and delegated errors use the guest binding. |
+| **Apple AMX & GXF** | Explicit M1–M4 AMX `X`/`Y`/`Z` (`0x600+n`, `0x608+n`, `0x620+n`) matrix storage and integer/FP kernels (`AMX_ENABLED` `0x660`). Vendor callbacks provide `GENTER` and `GEXIT` transitions and the resulting PC. |
+| **Apple MUL53** | `MUL53LO.2D` and `MUL53HI.2D` multiply unsigned 53-bit values independently in the two 64-bit lanes of the destination and source registers. Each lane receives the selected 53-bit half of its product. Select `apple_mul53` when configuring an explicit decode feature set for the Apple profile. |
+| **Apple scalar FP parent preservation** | The `apple_prsv` decode capability and `REG_APPLE_PRSV_ENABLED` cell select the M2 Pro upper-vector behavior for the measured encodings of FADD, FMUL, FDIV, FMAX, FCSEL, FMADD and scalar FCMEQ. The guest supplies the effective `ACTLR_EL1.EnPRSV` state. |
+| **Apple scalar AFP** | Select `apple_afp` and `apple_afp_fmul` for scalar FMUL.S with live `ACTLR_EL1.EnAFP`. At EL0 the value model applies AFPCR.DAZ to nonnegative finite inputs and AFPCR.FTZ to an exactly representable finite product. Select `apple_afp_minmax` for the published FMAX.S and FMIN.S quiet-NaN and mixed-zero cases. The guest supplies the FPSR and trap decision for the Apple value paths. |
+
+For live GCS controls, install the pointer-register policy, enable the control
+registers with `with_arm64_gcs_control_registers`, and select the effective
+gates with `with_arm64_gcs_live_controls`. Initialize each GCS bank the guest
+will access. `Policy::with_context_synchronized_controls` takes the initial
+indirect control values in EL0 through EL3 order. A GCSCR write updates its
+direct readback immediately. In the synchronized profile, ISB and eligible
+exception boundaries publish those writes to the guarded operations.
+[Arm Architecture Reference Manual, B2.6.1 and D24.11](https://support.arm.com/documentation/ddi0487/md/)
+
+AMX and GXF use vendor encodings. For example, AMX `EXTRH` and `EXTRV`
+selectors 25 and 26 copy 16-bit fields on M1 and convert FP32 to FP16 or BF16
+on M2 and later in the modeled profiles. [AMX hardware research](https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/extr.c#L60-L70) · [GXF hardware bring-up code](https://github.com/AsahiLinux/m1n1/blob/1c6e5d8914628250709350418546f6bdc426f8cd/src/gxf_asm.S#L6-L7)
+
+The MUL53 model follows the original H10 measurements and subsequent M-series
+hardware observations. The published `MUL53HI` inference restricts the
+input width to 53 bits, so independent hardware validation with nonzero
+upper input bits remains useful. [H10 measurements](https://gist.github.com/TrungNguyen1909/5b323edda9a21550a1621af506e8ce5f) · [InstrSem hardware study, §6.3 and Appendix D](https://misc0110.net/files/instrsem_sec26.pdf)
+
+GXF hardware bring-up exercises a normal EL-to-GL call and returns from
+guarded exceptions. The QEMU fork `qemu-sptm` implements those transitions
+and assumes valid guarded state. The guest supplies exact PSTATE
+transitions, the guarded return bank, and invalid-state exception routing.
+[GXF hardware bring-up code](https://github.com/AsahiLinux/m1n1/blob/1c6e5d8914628250709350418546f6bdc426f8cd/src/gxf_asm.S#L57-L89) · [QEMU fork GXF translation](https://github.com/jprx/qemu-sptm/blob/bad6336fb24211f8c4e8e946c259bd5b12417340/target/arm/tcg/translate-gxf.c#L16-L49)
+
+A guest that has resolved a successful same-level EL1 or EL2 transition
+can use `arm64::apple::gxf::prepare` inside its existing binding.
+GENTER selects the guarded entry vector, saves the next PC and supplies
+the immediate in ESR_GL[5:0]. GEXIT selects the saved ELR and reads the
+guarded-return bit from ASPSR_GL. The guest supplies PSTATE and the
+remaining saved fields and commits SP and SPRR effects with the plan.
+The concrete reference guest exposes this path through `with_arm64_gxf`.
+Existing extension callbacks take precedence. The adapter publishes a
+resolved PSTATE snapshot and NZCV, and accepts bounded full-cell register
+updates for platform controls. The guest supplies live admission and
+SPRR decisions. Accesses that need additional platform effects can use
+the existing GXF bindings. [Pinned m1n1 register definitions](https://github.com/AsahiLinux/m1n1/blob/1c6e5d8914628250709350418546f6bdc426f8cd/src/cpu_regs.h#L698-L735) · [Pinned Asahi instruction notes](https://github.com/AsahiLinux/docs/blob/91f1406b16b0cd0d2ff9c08d9f3cabc041b33e47/docs/hw/cpu/apple-instructions.md)
+
+Guests may select `with_arm64_gxf_el1h_stack_bank` for the observed
+GENTER transition from EL1h to GL1h. The adapter parks the live SP
+as SP_EL1 and activates the parked SP_GL1 through the ordinary
+decoded SP cell. This uses the effective EL1 bank after the caller
+resolves any aliases. Existing extension bindings take precedence.
+The guest continues to supply PSTATE and permission resolution,
+GEXIT, and entry stacks in other modes.
+[HVF stack-bank experiment](https://github.com/jprx/gxf-playground/blob/9d2b9f22701429e757b73c17b4383aea88dae410/main.c#L120-L135)
+[Arm exception stacks](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Exception%20model.pdf#page=15)
+
+
+A guest can opt into `with_arm64_gxf_qemu_sptm_gexit_stack_bank`
+after installing its GXF policy. For a resolved same-level GEXIT
+whose activated mode agrees with saved SPSR, this profile selects the
+source and target banks using the pinned QEMU-SPTM convention. It saves
+the live SP before selecting the destination and reloads that value
+directly when both selectors use the same bank. Registered callbacks
+keep their existing precedence. This profile covers the fork's bank
+selection under the admitted conditions.
+[Pinned GEXIT helper](https://github.com/jprx/qemu-sptm/blob/bad6336fb24211f8c4e8e946c259bd5b12417340/target/arm/tcg/translate-gxf.c#L18-L35)
+
+
+The Apple system forms have separately selectable decode features
+`apple_wkdm`, `apple_at_as1elx`, and `apple_sdsb`. WKDMC and WKDMD name
+the destination and source address registers. The source also receives
+status. AT_AS1ELx reads and writes its address register. A raw selector
+31 is shown as `#31` because its register interpretation remains
+unresolved. SDSB exposes the four observed domains `osh`, `nsh`, `ish`,
+and `sy`. [Pinned Asahi instruction notes](https://github.com/AsahiLinux/docs/blob/91f1406b16b0cd0d2ff9c08d9f3cabc041b33e47/docs/hw/cpu/apple-instructions.md) · [A13 instruction listing](https://gist.github.com/TrungNguyen1909/ffed9deed06e5a2cd9f3365e3739a908/93a83e1ea31de998a9ccf40cf9b76adb16e20c9d)
+
+The revision-0 bindings `aarch64.apple.system.wkdmc`, `wkdmd`,
+`at_as1elx`, and `sdsb` use the `aarch64.apple.system.` prefix and
+accept the 32-bit word and the current and next PCs as 64-bit values.
+A guest service resolves selectors and returns architectural mutations
+or a fault through its existing report. The internal relation remains
+opaque. Public measurements establish the in-place AT result and its
+MAIR byte. Apple's WKDM patent documents example hardware compression and
+ordering, with implementation-specific packet and memory behavior. A guest
+model still needs the applicable status, access, and fault rules.
+[Apple WKDM patent](https://patents.google.com/patent/US11500638B1/en) · [Pinned Asahi instruction notes](https://github.com/AsahiLinux/docs/blob/91f1406b16b0cd0d2ff9c08d9f3cabc041b33e47/docs/hw/cpu/apple-instructions.md)
+
+The separate `apple_dc_incpa4k` feature enables the exact `dc incpa4k, x8`
+word (`0x00201308`) emitted by XNU. The revision-0 service
+`aarch64.apple.system.dc_incpa4k` adds the raw 64-bit physical X8 value
+after the word and PCs. XNU issues one request per aligned 4 KiB subpage
+and follows the loop with DSB OSH. Cache targeting, completion,
+eligibility, and faults require a guest policy.
+[Pinned XNU maintenance call](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/pmap/pmap_data.c#L4326-L4340) · [Pinned H16 feature declaration](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/pexpert/pexpert/arm64/H16.h#L54-L58)
+
+The optional `apple_apflg` capability covers the measured Apple integer
+parity and adjust flag slice. The guest supplies its resolved
+`ACTLR_EL1.EnAPFLG` in `REG_APPLE_APFLG_ENABLED` and the live parity and
+adjust bits in `REG_APPLE_APFLG_FLAGS`, with parity at bit 0. When
+active, the modeled W/X integer forms compute even low-byte parity and
+carry or borrow out of bit 3. Logical operations clear adjust. An
+unsatisfied `CCMP` preserves both bits. `AXFLAG` and `XAFLAG` clear
+them when the mode is active. `MRS/MSR NZCV` exposes them at bits 26
+and 27 while retaining its normal NZCV binding. Configure both cells
+before executing the opt-in profile. The arithmetic coverage includes
+plain registers and immediates. Nontrivial register modifiers and the
+exact `FCMP` operand forms still need directed hardware measurements.
+[Apple XNU processor-register fields](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/osfmk/arm64/proc_reg.h#L3468-L3477) · [M2 Pro APFLG measurements](https://github.com/aurora-silicon/linux/pull/868)
+
+The unguarded M2 `Profile::with_apple_apflg` option saves P/A in
+`ASPSR_EL1` or `ASPSR_EL2` and restores it on legal plain A64 `ERET`
+when APFLG is effective. The embedding initializes the two ASPSR cells
+and supplies the other ASPSR fields and live Apple state on handler
+entry. The checked register access also covers the VHE EL12 alias and
+the resolved EL1 TIDCP trap. For EL2 returns into an enabled guest,
+the embedding can select the resolved restore independently of the
+host's ACTLR setting. Disabled-mode flag effects, illegal and
+authenticated returns, and guarded state require external resolution.
+[Aurora ASPSR selectors](https://github.com/aurora-silicon/linux/blob/08edb58872eae0b0172701938a652b11937d3816/arch/arm64/include/asm/apple_cpufeature.h#L12-L33) · [M2 Pro exception results](https://github.com/aurora-silicon/linux/pull/868)
+
+The concrete reference guest can opt into a QEMU-T8030 WKDM
+compatibility subset with `ConcreteEnvironment::with_arm64_wkdm_t8030`.
+The corresponding `Policy` takes the guest's effective EL, target page
+size in bits, and resolved flat normal-RAM extent. The profile uses SP
+for encoded selector 31 and snapshots its source before writing. It
+handles the four ordinary dictionary tags, bounded noncanonical streams,
+and the fork's initialized one-entry sparse decompression. It preserves
+the emulator's status and exact byte footprint, including exact-fill
+rejection. Successful sparse compression in the pinned fork can copy
+uninitialized scratch bytes, so that path requires a guest callback.
+Registered WKDM extension callbacks take precedence. The caller selects
+the decode feature and supplies Apple hardware behavior where applicable.
+[Pinned QEMU-T8030 translation](https://github.com/TrungNguyen1909/QEMU-T8030/blob/fd4b0f790903044d90b8a35fcf03758401252063/target/arm/translate-a64.c#L14603-L14625)
+[Pinned QEMU-T8030 memory helpers](https://github.com/TrungNguyen1909/QEMU-T8030/blob/fd4b0f790903044d90b8a35fcf03758401252063/target/arm/helper-a64.c#L1180-L1240)
+
+Apple's WKDMD hibernation path aligns the source to 64 bytes and uses
+a page-aligned destination. In Apple's assembler the source/result comes
+first, followed by the destination. XNU checks status bits `[14:12]` for
+zero and declares a population count in bits `[49:32]`. H16 and ACC8
+issue a separate DMB ISH. A hardware compatibility profile needs evidence
+for the packet format, result fields across outcomes, and access faults.
+[Pinned XNU hibernation path](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/hibernate_restore.c#L112-L139)
+
 
 ## Executable Guest Bindings (`arm64-guest` Feature)
 

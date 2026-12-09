@@ -152,13 +152,59 @@ def words(text):
                  if re.fullmatch(r"[a-f0-9]{16}", row.strip()))
 
 
+def verify_chkfeat(archive, probe, native):
+    with tarfile.open(archive) as source:
+        page = ET.parse(archive_member(source, "/chkfeat.xml"))
+        pseudocode = [" ".join("".join(section.itertext()).split())
+                      for section in page.iter("pstext")]
+        assert any("!IsFeatureImplemented(FEAT_CHK)" in section
+                   and "EndOfDecode(Decode_NOP)" in section for section in pseudocode)
+        assert "X{64}(16) = AArch64_ChkFeat(X{64}(16));" in pseudocode
+        shared = ET.parse(archive_member(source, "/shared_pseudocode.xml"))
+        helper = next(entry for entry in shared.iter("ps")
+                      if entry.get("name", "").endswith("/AArch64_ChkFeat"))
+        body = " ".join("".join(helper.itertext()).split())
+        assert "feat_en[0] = if IsFeatureImplemented(FEAT_GCS) && GCSEnabled(PSTATE.EL)" in body
+        assert "return feat_select AND NOT(feat_en);" in body
+
+    original = z3.BitVec("chkfeat_selector", 64)
+    implemented, gcs = z3.Bools("feat_chk effective_gcs")
+    feature_mask = z3.If(gcs, z3.BitVecVal(1, 64), z3.BitVecVal(0, 64))
+    expected = z3.If(implemented, original & ~feature_mask, original)
+    selected_bit = z3.If(z3.And(implemented, gcs), z3.BitVecVal(0, 1),
+                         z3.Extract(0, 0, original))
+    solver = z3.Solver()
+    solver.add(z3.Concat(z3.Extract(63, 1, original), selected_bit) != expected)
+    assert solver.check() == z3.unsat
+
+    unsigned_max = (1 << 64) - 1
+    inputs = 0, 1, 0x8000000000000003, unsigned_max
+    output = subprocess.run([probe, "--chkfeat"], capture_output=True, text=True, check=True)
+    compiled = words(output.stdout)
+    assert compiled == inputs * 3 + tuple(value & ~1 for value in inputs)
+    for path in native:
+        gcs_level, disabled, enabled = words(path.read_text())
+        assert disabled == unsigned_max, path
+        if gcs_level == 0:
+            assert enabled == unsigned_max, path
+        else:
+            assert enabled in (unsigned_max, unsigned_max - 1), path
+        print(f"{path.name}: GCS level {gcs_level}, active selector {enabled:016x}")
+    print(f"Arm CHKFEAT pseudocode, {len(compiled)} compiled cases, one 64-bit SMT obligation")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive")
     parser.add_argument("probe")
     parser.add_argument("--qemu", type=Path)
     parser.add_argument("--qemu-timed", type=Path)
+    parser.add_argument("--chkfeat-only", action="store_true")
+    parser.add_argument("--qemu-chkfeat", type=Path, action="append", default=[])
     options = parser.parse_args()
+    if options.chkfeat_only:
+        verify_chkfeat(options.archive, options.probe, options.qemu_chkfeat)
+        raise SystemExit(0)
     verify_arm(options.archive)
     count = prove_event_order() + prove_timed_order()
     compiled = words(subprocess.run([options.probe], capture_output=True, text=True, check=True).stdout)

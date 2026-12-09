@@ -166,6 +166,13 @@ pub fn for_instruction(insn: &super::decode::FarmInsn) -> Option<NativeFpInstruc
     use architectura_core::{InsnView, OperandView};
 
     let native = insn.instruction();
+    if (insn.aarch64_apple_prsv_implemented()
+        && super::apple::prsv::requires_checked_lift(native.word()))
+        || (insn.aarch64_apple_afp_minmax_enabled()
+            && super::apple::afp_minmax::Operation::decode(native.word()).is_some())
+    {
+        return None;
+    }
     let operation = Operation::decoded(native.mnemonic())?;
     if !matches!(
         classify_decoded_form(native),

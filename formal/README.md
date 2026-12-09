@@ -85,6 +85,118 @@ Key modules are:
 contains no `sorry`, custom axioms, `unsafe` declarations, or external solver
 calls; its printed dependencies are Lean's standard `propext`/`Quot.sound` only.
 
+## ARM64 transactional memory
+
+The decoded TME probe checks feature and privilege faults, the `TSTART`
+syndrome, and the local-monitor clear before the TRIVIAL status write. It
+exhausts the resolved access controls, all 255 active nesting depths, and all
+65536 cancel immediates. The checkpoint model requires the original
+continuation and register destination to survive nesting. It requires atomic
+publication only at the outer commit and checkpoint restoration before writing
+the abort status. The opaque path uses guest-owned checkpoint, memory, and
+inter-thread conflict handling.
+[Arm TME supplement, DDI0617 A.a](https://documentation-service.arm.com/static/62ff4dcbc3b04f2bd53e21d5)
+[March 2025 Arm A64 instruction set](https://documentation-service.arm.com/static/67e40f3398aa3c3b6eea6a85#page=1034)
+
+```sh
+cargo run --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_tme_probe
+```
+
+For emulator comparison, link `arm64_tme_probe.S` at `0x40200000` and load
+it on PE 0 of QEMU's `virt,secure=on,virtualization=on` machine with native
+semihosting. Link at `0x80200000` for the Arm Base RevC AEM FVP with
+`cluster0.has_tme=1`. The fixture selects the unsupported or forced-trivial
+profile using `ID_AA64ISAR0_EL1.TME`. Define `TEST_ACTIVE_TME` to check
+nesting, cancellation, and rollback on a simulator that can start a transaction
+with `SCTLR_EL3.TMT` clear. QEMU 11.1.0 returned undefined instruction for
+all four operations on `max`, `cortex-a53`, `cortex-a710` and `neoverse-n2`.
+FVP 11.18.16 passed the forced-trivial fixture.
+FVP 11.18.16 and 11.30.27 both returned TRIVIAL when the active fixture tried
+to start after writing `SCTLR_EL3.TMT` clear.
+[Arm Base RevC TME support](https://community.arm.com/forums/f/arm-virtual-hardware-forum/53233/how-to-use-transactional-memory-extension-tme-in-fvp-baserevc)
+
+`FlatTme` owns a single PE's flat RAM and the pre-transaction register
+image. Its successful profile admits scalar integer operations, ordinary
+loads and stores, and simple branches from Non-secure EL0. Nested commit
+updates depth. Outer commit publishes a single write batch, and abort
+discards the private overlay before writing the outer TSTART destination
+and resuming at its continuation. The proof covers this exclusive-owner
+publication boundary. Page walks and asynchronous delivery use the guest
+binding.
+
+`ObservationCandidate::analyze_flat_tme` checks a resolved byte-level
+reads-from and coherence witness against Arm §B1.4. It attaches
+transaction membership to the original observation edges and preserves
+the originating pair and interval for each derived edge. Empty outer
+commits also contribute local ordering. The verdict distinguishes an
+ordinary visibility failure, a commit-boundary cycle, and a cycle that
+requires a transactional observation edge. An embedding must check the
+candidate against the same committed history it publishes. The projection
+supplies evidence for a fixed witness; the embedding assigns a failure
+cause after validating its actual commit attempt.
+[Arm TME supplement, §B1.4 and C1](https://documentation-service.arm.com/static/62ff4dcbc3b04f2bd53e21d5#page=23)
+
+`SharedFlatTme` retires one instruction on a selected PE at a time. Each PE
+has immutable code and a private checkpoint. Loads use the latest published
+byte version or forward an earlier pending store from that PE. Equal-valued
+writes retain distinct identities. A successful outer commit publishes the
+PE state, RAM and resolved observation witness together. An external-visibility
+cycle introduced by an outer commit returns `MEM` with `RTRY` and discards
+its pending changes. Provenance failures and resource limits return host
+errors without retiring the instruction. The executable profile admits
+aligned scalar loads and stores with fixed address and data register roles,
+and branches independent of loaded values. Its fixed schedule and version
+selection describe a subset of Arm's allowed concurrent executions.
+[Arm TME supplement, §B1.3–B1.4 and C1](https://documentation-service.arm.com/static/62ff4dcbc3b04f2bd53e21d5#page=20)
+
+Gem5 24.1.0.1 with Ruby `MESI_Three_Level_HTM` observed outer and nested
+commits, store forwarding, and depth transitions 1, 2, 1, 0. Both tested
+CPU models restored SP and the sampled GPR and discarded the transactional
+writes after `TCANCEL #0x8123` and `UDF #0`. They retained speculative NZCV.
+The reference restores the pre-transaction NZCV as required by Arm §B1.3.2.
+The two-PE `arm64_tme_gem5_shared.S` workload uses gem5 syscall emulation
+with `clone` and shared memory. Ruby HTM returned `0x28000` after an old read,
+a peer overwrite, and the original transaction's attempted overwrite. It
+restored the sampled GPR and preserved the peer's store. Two overlapping
+transactions writing distinct cache lines both committed. The gem5 runs used
+one QEMU virtual CPU, single-thread TCG and 1 GiB of RAM.
+[Arm TME supplement, DDI0617 A.a](https://documentation-service.arm.com/static/62ff4dcbc3b04f2bd53e21d5) · [Gem5 TME model](https://www.gem5.org/project/2020/10/27/tme.html)
+
+```sh
+cargo run --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_flat_tme_probe
+cargo run --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_shared_flat_tme_probe
+python formal/arm64_flat_tme.py
+python formal/arm64_tme_ordering.py
+python formal/arm64_shared_flat_tme.py
+```
+
+The two `arm64_tme_gem5_*.S` fixtures are the AArch64 Linux programs used
+for the nested commit and rollback traces. A gem5 build needs the Ruby
+`MESI_Three_Level_HTM` protocol. With the 24.1.0.1 `ALL` build used for
+these traces, the legacy Python configuration names the L0, L1, L2, DMA
+and directory controller classes with their `MESI_Three_Level_HTM_`
+prefix. The run used that configuration adjustment and the original
+simulator code. The later upstream configuration already qualifies these
+names. [gem5 24.1.0.1 build profile](https://github.com/gem5/gem5/blob/v24.1.0.1/build_opts/ALL) · [Later Ruby configuration](https://github.com/gem5/gem5/blob/v26.0.0.0/configs/ruby/MESI_Three_Level_HTM.py)
+
+```sh
+clang --target=aarch64-linux-gnu -c \
+  architectura/tests/reference/fixtures/arm64_tme_gem5_commit.S -o tme-commit.o
+clang --target=aarch64-linux-gnu -Wa,-defsym,RUN_NESTED=1 -c \
+  architectura/tests/reference/fixtures/arm64_tme_gem5_rollback.S -o tme-rollback.o
+ld.lld -m aarch64linux -static -e _start tme-commit.o -o tme-commit.elf
+ld.lld -m aarch64linux -static -e _start tme-rollback.o -o tme-rollback.elf
+for fixture in tme-commit tme-rollback; do
+  gem5 --remote-gdb-port=0 -d "$fixture-out" \
+    "$GEM5_SRC/configs/deprecated/example/se.py" --ruby --protocol=MESI_Three_Level_HTM \
+    --cpu-type=ArmO3CPU --num-cpus=1 --num-l2caches=1 --mem-size=128MiB \
+    --cmd="$PWD/$fixture.elf"
+done
+```
+
 ## ARM64 memory contracts
 
 `arm64_memory_contracts.py` projects exported Asem programs onto a bounded
@@ -457,6 +569,40 @@ forms with strict SP alignment enabled and reports whether any trapped.
 
 [Arm PRFM instruction reference](https://developer.arm.com/documentation/ddi0602/2026-03/Base-Instructions/PRFM--literal---Prefetch-memory--literal--?lang=en)
 
+### AArch64 range prefetch
+
+The `rprfm` decode feature controls all 64 RPRFM operation codes.
+Absent-feature encodings retire before reading the base or metadata.
+Enabled instructions emit a fault-free cache hint with the original
+address, signed length and stride, adjusted count, optional reuse
+distance, and raw six-bit operation. The reference guest's memory
+image ignores the hint while retaining it in the execution trace.
+The same scalar prefetch proof checks six range equations against
+the September Arm XML and 320 decoded cases. The separate QEMU
+fixture enables SP alignment checks and attempts all 64 encodings
+from an unmapped, misaligned SP. It records the emulator's advertised
+RPRFM feature bit.
+[Arm RPRFM instruction reference](https://support.arm.com/documentation/ddi0602/2026-09/Base-Instructions/RPRFM--Range-prefetch-memory-)
+
+### ARM64 SVE prefetch
+
+The `PRFB`, `PRFH`, `PRFW`, and `PRFD` routes retain the lane predicate,
+effective address, and encoded hint. The flat guest discards the cache
+effect as permitted by Arm's `Hint_Prefetch`. The gather forms require
+FEAT_SVE before the non-streaming or FA64 access check.
+[Arm SVE load and store instructions](https://support.arm.com/documentation/ddi0487/md/-Part-C-The-AArch64-Instruction-Set/-Chapter-C3-A64-Instruction-Set-Overview/-C3-3-Loads-and-stores---SVE--SVE2)
+
+```sh
+cargo test --locked -p architectura --no-default-features \
+  --features arm64-guest --lib arm64::sve_prefetch::tests
+```
+
+Assemble `arm64_sve_prefetch_probe.S` and link at `0x40200000`. Load it
+on PE 0 of QEMU's `virt,secure=on,virtualization=on` machine under TCG
+with `max,sve=on` and native semihosting. The fixture executes the 36
+forms with active and inactive predicates at addresses unsuitable for
+ordinary data loads.
+
 ## ARM64 translation maintenance
 
 The TLBI probe drives the checked decoder across the single-register and
@@ -805,6 +951,35 @@ the emulator observation alongside the formal result.
 
 [Arm A64 instruction data](https://support.arm.com/documentation/109389/)
 [QEMU AArch64 indexed load translator](https://github.com/qemu/qemu/blob/master/target/arm/tcg/translate-a64.c#L4372-L4408)
+
+### ARM64 scalar FP register conversions
+
+The `fprcvt_scalar_forms_obey_the_effective_merging_policy` check exercises
+all 48 `FEAT_FPRCVT` cross-width encodings using independent expected
+conversion values. It checks cumulative FPSR updates and the old
+destination's upper bits under different AFP, FPCR.NEP, and streaming
+controls. It also checks the overlapping Z write at a 256-bit vector
+length, including the concrete reference's choice to preserve storage
+above the active length.
+
+```sh
+cargo test --locked -p architectura --no-default-features \
+  --features arm64-guest,record --lib fprcvt_scalar_forms_obey_the_effective_merging_policy
+llvm-mc -triple=aarch64 -filetype=obj \
+  architectura/tests/reference/fixtures/arm64_fprcvt_probe.S -o fprcvt.o
+ld.lld -Ttext=0x40200000 -e _start fprcvt.o -o fprcvt.elf
+qemu-system-aarch64 -M virt,secure=on,virtualization=on -cpu max -accel tcg \
+  -display none -serial none -monitor none -semihosting-config enable=on,target=native \
+  -device loader,file=fprcvt.elf,cpu-num=0
+```
+
+Arm's September 2026 instruction definitions use the `*_sisd.xml` entries
+for this family and the shared `IsMerging` pseudocode. QEMU 11.1's
+`max` profile provides a differential for `FCVTNS` and `SCVTF` in both
+non-streaming FPCR.NEP modes.
+
+[Arm A64 instruction data](https://support.arm.com/documentation/109389/)
+[QEMU A-profile CPU features](https://qemu.readthedocs.io/en/stable-11.1/system/arm/emulation.html)
 
 ### ARM64 SVE predicated integer division
 
@@ -1393,6 +1568,26 @@ On Windows, pass `target/debug/examples/arm64_semantic_probe.exe`.
 
 ## ARM64 event and wait hints
 
+The opt-in WFx trap policy resolves the EL0 SCTLR, EL2 HCR and EL3 SCR
+trap hierarchy, including EL3 debug priority and TGE redirection. Any
+enabled WFE or WFET delay uses the originally selected bank. The
+embedding supplies timing and delivers the routed exception. The
+September ISA and register checks cover the trap and delay predicates.
+[Arm machine-readable architecture](https://support.arm.com/documentation/109389/)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_event_hints_probe
+python formal/arm64_wfx_routing.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_event_hints_probe
+```
+
+The bare-metal `arm64_wfx_routing_probe.S` replay verified WFE/WFI
+routing to EL1, EL2 and EL3, and WFET/WFIT ESR, source register and ELR.
+Link it at `0x40200000` and load it with QEMU's `loader` device on
+`virt,secure=on,virtualization=on`, CPU `max`, and native semihosting.
+The run used one vCPU with 128 MiB of RAM and single-threaded TCG.
+
 `State.hints` enables the reference PE's Event Register and resolved WFx
 policy. A set Event Register is consumed before WFE can trap. WFI checks
 the effective pending-interrupt state before consulting the wait resolver,
@@ -1430,6 +1625,19 @@ cargo build --locked -p architectura --no-default-features \
 python formal/arm64_event_hints.py ISA_A64_xml_A_profile-2026-09.tar.gz \
   target/debug/examples/arm64_event_hints_probe --qemu event-hints-qemu.log \
   --qemu-timed timed-hints-qemu.log
+```
+
+For CHKFEAT, supply FEAT_CHK and effective GCS enablement through
+`Bindings::with_chkfeat` or `archsem_machine_bind_arm64_chkfeat`. The
+checker anchors the 64-bit X16 result in Arm's `AArch64_ChkFeat` helper and
+compares all four control combinations with the compiled reference. Build
+the hint fixture with `-DCHKFEAT` and pass its QEMU output with
+`--qemu-chkfeat` to compare the selector before and after enabling GCS at
+EL3 on profiles that implement GCS. [Arm A64 ISA XML](https://support.arm.com/documentation/109389/)
+
+```sh
+python formal/arm64_event_hints.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  target/debug/examples/arm64_event_hints_probe --chkfeat-only
 ```
 
 For the native comparison, assemble `arm64_event_hints_probe.S`, link
@@ -1504,3 +1712,1009 @@ cargo build --locked -p architectura --no-default-features \
 python formal/arm64_descriptor_read_atomicity.py arm-ddi0487md.pdf \
   herd/libdir/aarch64/ArmARM-M.d/aarch64.cat target/debug/examples/arm64_release_scope_probe
 ```
+
+### Apple MUL53 dataflow
+
+The proof extracts both decoded forms from checked lifting and checks both
+output lanes and definedness in Z3. It reproduces the H10 hardware example
+and compares compiled results with a `MUL`/`UMULH`/`EXTR` sequence on QEMU.
+QEMU 11.1.0 `max` raises Undefined Instruction for the two private opcodes
+in the H10 example. [H10 hardware observations](https://gist.github.com/TrungNguyen1909/5b323edda9a21550a1621af506e8ce5f)
+[InstrSem, §6.3 and Appendix D](https://misc0110.net/files/instrsem_sec26.pdf)
+[Arm A64 arithmetic](https://developer.arm.com/-/media/Files/pdf/graphics-and-multimedia/ARMv8_InstructionSetOverview.pdf#page=25)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64,symex,serde --example arm64_apple_mul53_probe
+python formal/arm64_apple_mul53.py target/debug/examples/arm64_apple_mul53_probe
+```
+
+### AT, PAR and NZCV
+
+The SysReg check matches all 17 selectors and the PAR field
+positions. The SMT model checks disjoint success and fault fields over
+symbolic input and implementation-defined values. The decoded Rust probe
+also checks the order and address of each descriptor fetch. The emulator
+stage-1 fixture compares eleven PAR results. Both probes exercise all 16 NZCV
+values with the reserved source bits set and verify the XZR write case.
+
+The nested fixture executes from Non-secure EL2 outside host mode. It checks
+all four S12 selectors, translation of the stage-1 descriptor addresses,
+fault precedence, a concatenated stage-2 table, FWB and the VM-disabled
+path. It uses resolved `VTCR_EL2` and `VTTBR_EL2` controls for a 4 KiB,
+untagged, 64-bit descriptor profile with direct permissions, software-managed
+access flags and `HCR_EL2.DC=0`. The Rust probe also injects typed descriptor
+read faults and checks the exact prefix up to the exception. The ASL check
+covers nested fault reporting. The 170 SMT checks cover initial-table indexes
+and alignment for the three stage-2 granules, including concatenation.
+[Arm Architecture Reference Manual](https://support.arm.com/documentation/ddi0487/md/) · [Arm SysReg definitions](https://support.arm.com/documentation/111107/2026-09/AArch64-Instructions)
+
+QEMU 11.1 `max` reports FEAT_XS. The reference profile preserves the
+combined XS attribute in PAR. The nGnRE result is `0x05` versus QEMU's
+`0x04`, and the Normal Non-cacheable result is `0x40` versus QEMU's `0x44`.
+On the `HCR_EL2.PTW` Device fault QEMU reports level 0. The Arm walk retains
+the rejecting descriptor's level 3. The comparison checks the exact result
+pair for each of the three observed differences. [QEMU stage-2 walk source](https://github.com/qemu/qemu/blob/v11.1.0/target/arm/ptw.c#L731-L743)
+
+The EL3 fixture exercises `S1E2R/W/A` against the Non-secure EL2
+regime and `S1E3R/W/A` against Secure EL3. It checks read-only leaves,
+access flags, inherited read-only permissions, the address range, leaf NS,
+and the one-way `NSTable` transition. The Rust probe also puts distinct
+data at the same physical address in the two address spaces and compares
+the descriptor trace with the expected address space at each level. Six
+SMT properties check the descriptor and output address-space selection.
+[Arm Architecture Reference Manual](https://support.arm.com/documentation/ddi0487/md/) · [Arm AArch64 Address Translation encodings](https://support.arm.com/documentation/111107/2026-09/AArch64-Instructions)
+
+The geometry fixture checks asymmetric TTBR0/TTBR1 widths, tagged
+addresses, 16 KiB block validity and the 64 KiB 52-bit PA layout. Rust
+checks the exact address of each descriptor in the three layouts. The
+SMT checks cover initial table indexes, upper-range matching and the
+extended output bits. With the 64 KiB layout and an effective 48-bit
+output size, Arm decodes the descriptor's high address bits and checks
+them against that size. QEMU 11.1 gates extraction on an output size
+above 48 and therefore returns a truncated address in that case. The
+comparison checks the full pair of PAR results for this difference.
+[Arm TCR_EL1 geometry](https://support.arm.com/documentation/111107/2026-09/AArch64-Registers/TCR-EL1--Translation-Control-Register--EL1-) · [QEMU descriptor decoding](https://github.com/qemu/qemu/blob/v11.1.0/target/arm/ptw.c#L2066-L2082)
+
+The nested geometry fixture checks a 16 KiB concatenated first table,
+read-only page and level-2 block, as well as a 64 KiB page and blocks with
+52-bit PAs. Nine of ten PAR results matched QEMU 11.1. With the 64 KiB
+descriptor layout and a 48-bit output size, Arm reports a stage-2 address
+size fault. QEMU returns the truncated address as it does at stage 1.
+[Arm VMSAv8-64 descriptor formats](https://support.arm.com/documentation/ddi0487/latest/-Part-D-The-AArch64-System-Level-Architecture/-Chapter-D8-The-AArch64-Virtual-Memory-System-Architecture/-D8-3-Translation-table-descriptor-formats/-D8-3-1-VMSAv8-64-descriptor-formats) · [QEMU descriptor decoding](https://github.com/qemu/qemu/blob/v11.1.0/target/arm/ptw.c#L2066-L2082)
+
+```sh
+cargo run --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_at_probe
+clang --target=aarch64-none-elf -DSTAGE1_AT -c \
+  architectura/tests/reference/fixtures/arm64_stage1_walk_probe.S -o at.o
+ld.lld -Ttext=0x40200000 at.o -o at.elf
+qemu-system-aarch64 -M virt -cpu max -accel tcg,thread=single -smp 1 -m 128 \
+  -display none -monitor none -serial none -nic none \
+  -semihosting-config enable=on,target=native -kernel at.elf
+
+target/debug/examples/arm64_at_probe --stage2 > stage2-reference.txt
+clang --target=aarch64-none-elf -c \
+  architectura/tests/reference/fixtures/arm64_stage2_at_probe.S -o stage2-at.o
+ld.lld -Ttext=0x40200000 stage2-at.o -o stage2-at.elf
+qemu-system-aarch64 -M virt,virtualization=on -cpu max -accel tcg,thread=single \
+  -smp 1 -m 128 -display none -monitor none -serial none -nic none \
+  -semihosting-config enable=on,target=native -kernel stage2-at.elf \
+  > stage2-qemu.txt 2>&1
+python formal/arm64_at.py SysReg_xml_A_profile-2026-09.tar.gz \
+  --isa-archive ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --qemu-stage2 stage2-reference.txt stage2-qemu.txt
+
+target/debug/examples/arm64_at_probe --privileged > privileged-reference.txt
+clang --target=aarch64-none-elf -c \
+  architectura/tests/reference/fixtures/arm64_privileged_at_probe.S -o privileged-at.o
+ld.lld -Ttext=0x40200000 privileged-at.o -o privileged-at.elf
+qemu-system-aarch64 -M virt,secure=on,virtualization=on -cpu max -accel tcg,thread=single \
+  -smp 1 -m 128 -display none -monitor none -serial none -nic none \
+  -semihosting-config enable=on,target=native -kernel privileged-at.elf \
+  > privileged-qemu.txt 2>&1
+python formal/arm64_at.py SysReg_xml_A_profile-2026-09.tar.gz \
+  --qemu-privileged privileged-reference.txt privileged-qemu.txt
+
+target/debug/examples/arm64_at_probe --geometry > geometry-reference.txt
+clang --target=aarch64-none-elf -c \
+  architectura/tests/reference/fixtures/arm64_geometry_at_probe.S -o geometry-at.o
+ld.lld -Ttext=0x40200000 geometry-at.o -o geometry-at.elf
+qemu-system-aarch64 -M virt,virtualization=on -cpu max -accel tcg,thread=single \
+  -smp 1 -m 128 -display none -monitor none -serial none -nic none \
+  -semihosting-config enable=on,target=native -kernel geometry-at.elf \
+  > geometry-qemu.txt 2>&1
+python formal/arm64_at.py SysReg_xml_A_profile-2026-09.tar.gz \
+  --isa-archive ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --qemu-geometry geometry-reference.txt geometry-qemu.txt
+
+target/debug/examples/arm64_at_probe --stage2-geometry > stage2-geometry-reference.txt
+clang --target=aarch64-none-elf -c \
+  architectura/tests/reference/fixtures/arm64_stage2_geometry_at_probe.S -o stage2-geometry.o
+ld.lld -Ttext=0x40200000 stage2-geometry.o -o stage2-geometry.elf
+qemu-system-aarch64 -M virt,virtualization=on -cpu max -accel tcg,thread=single \
+  -smp 1 -m 128 -display none -monitor none -serial none -nic none \
+  -semihosting-config enable=on,target=native -device loader,file=stage2-geometry.elf,cpu-num=0 \
+  > stage2-geometry-qemu.txt 2>&1
+python formal/arm64_at.py SysReg_xml_A_profile-2026-09.tar.gz \
+  --isa-archive ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --qemu-stage2-geometry stage2-geometry-reference.txt stage2-geometry-qemu.txt
+```
+
+### Masked virtual SError synchronization
+
+The decoded `ESB` probe checks the two register mutations in order, as
+well as the feature-disabled and non-deferral cases. The SMT model checks
+the routing and syndrome for arbitrary supplied control bits and register
+values. QEMU compares the `AMO` and `PSTATE.A` deferral path, three
+non-deferral cases, and feature-disabled retirement. [Arm ARM M.d, D20.5](https://support.arm.com/documentation/ddi0487/md/) · [QEMU ESB helper](https://github.com/qemu/qemu/blob/master/target/arm/tcg/op_helper.c#L1417-L1454)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_esb_probe
+python formal/arm64_esb.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_esb_probe
+```
+
+### PSB and TSB admission
+
+The decoded probe checks the feature-disabled path and the fine-grained
+EL2 trap conditions and syndromes. Arm's ISA and system-register XML
+specify the controls and their precedence. QEMU confirms retirement when
+the features are absent. Arm Base RevC 11.30.27 matches both EL2 trap
+syndromes and the faulting PCs, then retires both instructions when the
+corresponding trap bits are cleared. Profiling and trace stream effects
+use a guest service.
+[Arm September 2026 ISA and pseudocode](https://support.arm.com/documentation/109389/) · [QEMU v11.1.0 hint decoder](https://github.com/qemu/qemu/blob/v11.1.0/target/arm/tcg/a64.decode#L217-L246)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_profile_sync_probe
+python formal/arm64_profile_sync.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_profile_sync_probe
+```
+
+For the positive Arm FVP replay, link
+`architectura/tests/reference/fixtures/arm64_profile_sync_fvp.S` at
+`0x80200000` and load it with `-a cluster0.cpu0=profile_sync_fvp.elf`.
+Use an AArch64 core configured with the following parameters.
+
+```text
+bp.secure_memory=0
+cluster0.NUM_CORES=1
+cluster1.NUM_CORES=0
+cluster0.has_arm_v9-6=1
+cluster0.has_statistical_profiling=1
+cluster0.has_v9_6_spe_extension=2
+cluster0.has_self_hosted_trace_extension=2
+cluster0.has_trbe=1
+cluster0.trbe_implemented_version=2
+cluster0.has_fgt=2
+cluster0.has_fgt2=2
+```
+
+### GCSB ordering and CSDB speculative consumption
+
+The decoded probe projects a distinct GCSB effect from the checked execution.
+The Arm model orders it with a preceding or following GCS access on the
+same PE. It also checks when ordinary coherence applies to mixed GCS and
+explicit accesses to the same location. QEMU checks feature handling and
+architectural state preservation. Its TCG barrier is broader than Arm's
+GCSB relation, so the Arm manual and SMT checks cover the relation itself.
+[Arm ARM M.d, B2.6.12 and D11.10.1](https://support.arm.com/documentation/ddi0487/md/) · [QEMU v11.1.0 GCSB lowering](https://github.com/qemu/qemu/blob/v11.1.0/target/arm/tcg/translate-a64.c#L2113-L2119)
+
+The same probe projects CSDB separately from memory ordering. The decoded
+and SMT cases check unresolved data, NZCV and SVE predication consumption,
+including the producer and consumer branch exceptions. The QEMU fixture
+checks retirement and architectural state preservation.
+[Arm ARM M.d, B2.6.4](https://support.arm.com/documentation/ddi0487/md/)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gcsb_probe
+python formal/arm64_gcsb.py ISA_A64_xml_A_profile-2026-09.tar.gz arm-ddi0487md.pdf \
+  --native target/debug/examples/arm64_gcsb_probe
+```
+
+### Guarded Control Stack procedure and exception records
+
+`GCSPUSHM` writes one guarded doubleword before decrementing the current
+`GCSPR_ELx`. `GCSPOPM` checks the procedure marker before changing the
+pointer and destination, and preserves both when GCS is disabled.
+`GCSPOPX` checks the exception marker and reads the remaining three words
+individually before advancing the pointer. The concrete probe checks each
+fault prefix and verifies that revision-0 `GCSPOPM` callbacks still commit
+their returned value. `GCSPUSHX` records four writes in descending address
+order. `GCSPOPCX` compares the exception marker and saved registers in
+ascending address order and stops at the first mismatch. Both defer GCSPR
+and EXLOCK mutation until all required memory accesses complete. The SMT
+model checks the transitions over symbolic pointers, records and access
+outcomes. On successful `GCSSS2`, the trace records the load and reseal,
+then the pointer update and a fused GCSB before Xt is written. Disabled
+execution leaves Xt untouched. The ordering projection retains the
+marker's position within the instruction. `GCSSS1` uses one guarded
+compare-and-exchange observation. The backend resolves combined read and
+write permissions, watchpoints and shareability, and reports committed
+translation and reservation effects even when the data access faults.
+The flat reference probe exercises a single PE.
+The guarded `BL`, `BLR`, and `RET` cases check the call store and link
+register order, `BLR X30` operand capture, `RET` value comparison and
+substitution, and the pointer update before a target alignment fault.
+The QEMU fixture runs GCS-enabled and GCS-absent CPU models one at a time
+with one virtual CPU and 128 MiB each. [Arm machine-readable architecture](https://support.arm.com/documentation/ddi0487/md/251-chdhfbec)
+[Arm system-register and instruction definitions](https://support.arm.com/documentation/111107/2026-09/AArch64-Instructions)
+[QEMU Guarded Control Stack translation](https://github.com/qemu/qemu/blob/master/target/arm/tcg/translate-a64.c)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gcs_stack_probe
+python formal/arm64_gcs_stack.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_gcs_stack_probe
+```
+
+### Authenticated guarded procedure branches
+
+The decoded Rust probe exercises the four BLRA variants and six RETA
+variants, including the PAuth_LR forms. The Arm model checks authentication
+before GCS, call-record publication before LR, and return-target substitution
+after the GCS load and comparison. The QEMU fixture exercises real pointer
+authentication and both key-specific GCS failure syndromes with one virtual
+CPU and 128 MiB of RAM.
+
+A guarded decode selects revision 1 of `aarch64.pauth.transfer.state`.
+Its 64-bit result supplies the return target. Authenticated calls branch to
+their authenticated operand. The reference guest can opt into this revision
+on CPUs without FEAT_BTI. The full transfer owner for a BTI-capable guest
+also handles `BTypeNext`. The legacy decode profile uses revision 0, and
+exception returns retain their separate state transition.
+[Arm Architecture Reference Manual](https://support.arm.com/documentation/ddi0487/md/) · [Arm machine-readable architecture](https://support.arm.com/documentation/ddi0487/md/251-chdhfbec)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gcs_pauth_probe
+python formal/arm64_gcs_pauth.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_gcs_pauth_probe
+```
+
+### Guarded ELR and SPSR writes
+
+The probe checks all eight register-source MSR forms for `ELR_ELx` and
+`SPSR_ELx`, including the EL12 aliases. It compares normal bank writes,
+the EXLOCK exception, and nested-virtualization traps that retain the raw
+Rt. The Rust probe also exercises effective VHE and NV combinations,
+NVMem delegation, and compatibility with revision-0 callbacks. The QEMU
+fixture checks same-EL writes before and after the exception-state lock,
+as well as the surrounding exception entry and return behavior. The
+guarded register policy owns the MSR effects. The separate exception PE
+owns entry and return for its EL0/EL1 configuration.
+[Arm SPSR_EL1](https://support.arm.com/documentation/ddi0601/2026-09/AArch64-Registers/SPSR-EL1--Saved-Program-Status-Register--EL1-) · [Arm ESR_EL1](https://support.arm.com/documentation/111107/2026-09/AArch64-Registers/ESR-EL1--Exception-Syndrome-Register--EL1-)
+
+QEMU 11.1 left EXLOCK clear after same-EL entry and after restoring a
+saved EXLOCK through ERETAA. Its `pstate_write` complements a 32-bit mask
+before storing the 64-bit state, losing bit 34. The probe observes both
+transitions separately and acquires the live lock through GCSPUSHX and
+GCSPOPCX before checking each of the two MSR exceptions.
+[QEMU PSTATE definitions and write](https://github.com/qemu/qemu/blob/v11.1.0/target/arm/cpu.h#L1491-L1544)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gcs_exlock_probe
+python formal/arm64_gcs_exlock.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_gcs_exlock_probe
+```
+
+### AArch64 EL0/EL1 exception transitions
+
+The reference PE receives routed EL1 exceptions after pre-entry
+synchronization. It saves the source state before changing live EXLOCK,
+selects the vector from VBAR, changes the live SP bank and records the
+resolved syndrome. The return profile covers `ERET` and `ERETAA/B`. With
+live GCS controls a synchronizing return makes pending control writes
+effective before checking EXLOCK and mode legality. The profile restores saved
+state on a legal return and preserves live EXLOCK when setting PSTATE.IL
+on an illegal return. The probe checks the bank mutations, target TBI,
+and the local exclusive clear and event-latch sequence. For authenticated
+returns it also verifies that a trapping PAC failure precedes any return
+mutation. The Arm XML and 19 SMT properties cover the profile's ordered
+steps. The QEMU comparison above records the high-bit restoration
+differences observed on that emulator.
+[Arm machine-readable architecture](https://support.arm.com/documentation/ddi0487/md/251-chdhfbec)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gcs_exception_pe_probe
+python formal/arm64_gcs_exception_pe.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_gcs_exception_pe_probe
+```
+
+### AArch64 branch target identification
+
+The BTI boundary receives the decoded word and the effective guarded-page
+attribute after earlier fetch and debug checks. It checks PSTATE.BTYPE
+before executing the target and commits the next BTYPE at retirement.
+The Arm XML and 47 SMT obligations cover branch source types, target
+compatibility, trap priority and syndrome, and preservation of other
+PSTATE fields. The native probe executes decoded BR, BLR and RET and
+delivers a Branch Target Exception into the reference exception banks.
+The QEMU fixture maps guarded and unguarded code pages and checks
+the feature-present and feature-absent paths in separate boots.
+[Arm machine-readable architecture](https://support.arm.com/documentation/ddi0487/md/251-chdhfbec)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_bti_probe
+python formal/arm64_bti.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_bti_probe
+```
+
+### Scalar AArch64 pointer authentication context
+
+The reference policy supplies effective key admission and derives PAC
+fields from the active translation range, TBI, TBID, MTX, and the
+selected PAuth variant. The graph computes QARMA and combines it
+with the context fields. The policy includes EPAC's invalid-pointer
+rule and FPAC syndrome and writeback behavior. The embedding owns
+PACIMP and the complete authenticated control and memory accesses.
+When using the BTI fetch boundary, the driver supplies landing
+admission there. The proof checks 24 encodings and 11 shared Arm
+helpers. The QEMU comparison uses two explicit QARMA configurations.
+[Arm machine-readable architecture](https://support.arm.com/documentation/ddi0487/md/251-chdhfbec) · [Arm EPAC erratum](https://documentation-service.arm.com/static/6824b7398f79851ff2c3e6aa#page=24)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_pauth_context_probe
+python formal/arm64_pauth_context.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_pauth_context_probe
+```
+
+### Standard scalar FP result merging
+
+Scalar FP operations use effective `FPCR.NEP` to select the upper part of
+the result. This batch covers scalar arithmetic, indexed multiply and
+fused multiply-add, square root, conversions, and reciprocal operations.
+It uses the old destination, first source, or addend as specified by the
+instruction. The embedding resolves FP access and supplies the effective
+AFP and streaming controls. The QEMU replays distinguish each parent and
+verify the disabled merge and integer-destination cases.
+[Arm September A64 ISA](https://support.arm.com/documentation/109389/)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_apple_prsv_probe --example arm64_scalar_nep_convert_probe
+python formal/arm64_scalar_nep.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_apple_prsv_probe
+python formal/arm64_scalar_nep_convert.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_scalar_nep_convert_probe
+```
+
+Pass `--include arm64_scalar_nep_cases.inc` to the arithmetic verifier to
+generate the instruction list for `arm64_scalar_nep_qemu.S`. Assemble both
+fixtures for AArch64 and link them at `0x40200000`. Load each separately
+using QEMU's loader device and native semihosting. The conversion fixture
+starts at EL3 with `virt,secure=on,virtualization=on`. The arithmetic fixture
+starts at EL1 with `virt`. Both ran on CPU `max` with one vCPU, 128 MiB of
+RAM and single-threaded TCG.
+
+### Apple scalar FP parent preservation
+
+The Apple `apple_prsv` decode capability and the effective guest
+`ACTLR_EL1.EnPRSV` cell independently select the measured behavior.
+On the M2 Pro, the eight supported forms preserve upper bits from Vn
+for FADD.S, FADD.D, FMUL.S, FDIV.S, FMAX.S and FCSEL.S, from Va for
+FMADD.S, and from Vm for scalar FCMEQ.S. FCSEL.S takes its upper bits
+from Vn for either condition result. The exact encoding and parent
+checks use Arm's September XML and the hardware report. The native
+probe exercises the live enable and the independent FPCR.NEP path.
+[Apple XNU control definitions](https://github.com/apple-oss-distributions/xnu/blob/f6217f89/osfmk/arm64/proc_reg.h#L2952-L2955) · [M2 Pro measurements](https://github.com/aurora-silicon/linux/pull/870)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_apple_prsv_probe
+python formal/arm64_apple_prsv.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_apple_prsv_probe
+```
+
+### Apple AFPCR_EL0 access
+
+Select `apple_afp` to route AFPCR_EL0 accesses through the opt-in guest
+policy. The measured M2 profile uses live `ACTLR_EL1.EnAFP` to admit EL0
+and stores the two exposed DAZ and FTZ bits. The policy accepts a resolved
+TIDCP trap and leaves other privileged outcomes with the guest binding.
+The probe checks register state, suppressed writes, and existing callback
+precedence.
+[Apple XNU EnAFP definition](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm64/proc_reg.h#L2952-L2955) · [M2 Pro and KVM AFP measurements](https://github.com/aurora-silicon/linux/pull/869)
+
+### Apple AFP exact scalar multiplication
+
+Select both `apple_afp` and `apple_afp_fmul` to route scalar single-precision
+`FMUL` through the bounded model. With live `ACTLR_EL1.EnAFP` set, the built-in
+value path covers EL0 with FPCR zero or FZ only, nonnegative finite inputs,
+and a finite exactly representable product after applying AFPCR.DAZ. AFPCR.FTZ
+maps an exact subnormal product to zero. The effective PRSV and Arm NEP
+controls still select the upper V parent and the destination follows V/Z
+overlap.
+
+The m1n1 fixture exercises separate input and result flushing and reads only
+the result bits. The embedding supplies `State::apple_afp_fmul_status` to
+resolve Apple FPSR and FP traps before destination writeback. An exact guest
+extension binding can own further cases. The native probe compares the
+disabled path to the standard route and checks custom status and trap
+decisions. The formal script checks the Arm instruction shape, 16 concrete
+IEEE results and 18 control, status and overlap implications. The fixture
+requires Apple hardware to observe FPSR and trap behavior directly.
+[Arm ISA XML](https://support.arm.com/documentation/109389/) · [Asahi control notes](https://github.com/AsahiLinux/docs/blob/0301b32b26f5422478b2785fb53a05d9cc965926/docs/hw/cpu/system-registers.md#L604-L631) · [Pinned m1n1 hardware experiment](https://github.com/AsahiLinux/m1n1/blob/ce2b8a43cea4220b602af1005dc9dbfc59c9624e/proxyclient/experiments/fptest.py#L20-L110)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_apple_afp_fmul_probe
+python formal/arm64_apple_afp_fmul.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_apple_afp_fmul_probe
+```
+
+### Apple AFP scalar min/max
+
+Select both `apple_afp` and `apple_afp_minmax` for scalar FMAX.S and FMIN.S.
+With live EnAFP enabled at EL0, the bounded model selects the second source
+for a quiet NaN or signed-zero pair and uses the existing numerical ordering
+for other admitted values. The control domain is FPCR zero or FZ only,
+without subnormal inputs or signaling NaNs. FMAX retains the independently
+measured PRSV upper-parent selection. The guest supplies FPSR and fault
+resolution before Apple destination writeback. With EnAFP clear, the same
+Arm min/max graph and trace contract apply, including legacy effect bindings.
+
+The M2 Pro report describes both mnemonics and both special cases. Its
+printed bare-metal and KVM result is the FMAX first-NaN case. The exact
+hardware source, NaN payload variants, and status/trap outcomes need a
+hardware replay. The formal script checks the September Arm ISA XML and 15
+result/control implications. The decoded probe exercises the active and
+inactive paths and deliberate guest FP-status and trap policies.
+[Arm ISA XML](https://support.arm.com/documentation/109389/) · [Aurora M2 Pro AFP report](https://github.com/aurora-silicon/linux/pull/869)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_apple_afp_minmax_probe
+python formal/arm64_apple_afp_minmax.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_apple_afp_minmax_probe
+```
+
+### AArch64 instruction exception delivery
+
+After the checked body exit, `dispatch_arm64_instruction_exception`
+resolves SVC, HVC, SMC, BRK, UDF and HLT against the live AArch64 PE.
+It distinguishes genuine service calls from trapped calls. A genuine
+call saves the next PC and clears PACM before PSTATE is saved. The
+trapped form saves the instruction PC without that pre-entry clear.
+For ExS with EIS clear, the returned fetch boundary distinguishes
+genuine calls and BRK from trapped calls and undefined instructions.
+A valid HLT returns the instruction's restart address to the external
+debug owner. The guest supplies effective controls, software-step
+advance and the arbitrary FAR choice. Earlier fetch, debug and
+transactional boundaries still belong to the embedding.
+[Arm September A64 ISA and ASL](https://support.arm.com/documentation/109389/)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_instruction_exception_probe
+python formal/arm64_instruction_exception.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_instruction_exception_probe
+```
+
+The bare-metal `arm64_instruction_exception_qemu.S` fixture links at
+`0x40200000`. Load it on CPU `max` with QEMU
+`virt,secure=on,virtualization=on`, native semihosting, and one vCPU with
+128 MiB of RAM. The fixture reports the fine-grained trap path separately.
+
+### Floating-point traps in Streaming SVE
+
+With live PSTATE.SM set and full A64 disabled, the reference and C ABI
+execution paths suppress all six FPCR exception trap enables. The raw
+FPCR retains its programmed bits. Raised exceptions accumulate in FPSR
+under the ordinary arithmetic rules. Exact tiny FMUL and UCVTF results
+also use the suppressed underflow trap control during rounding.
+The compiled reference probe varies the live SM bit, configured SM
+fallback and full A64 state. It checks all six trap gates and both exact
+underflow paths. The reference reports the first enabled exception in
+trace order as an eight-bit payload using the ESR cause positions.
+`dispatch_arm64_fp_exception` uses it to deliver precise EL1 or EL2
+entry and save the faulting PC. The embedding chooses the implementation's
+VECITR and vector TFV behavior. The formal check discharges 50
+obligations against Arm's September ISA and register specifications.
+[Arm SME architecture supplement](https://documentation-service.arm.com/static/62015c6c965f7d118e3f5f4c#page=41) · [Arm A64 ISA XML](https://support.arm.com/documentation/109389/)
+
+```sh
+cargo build --locked -j 1 -p architectura --no-default-features \
+  --features arm64-guest --example arm64_streaming_fp_traps_probe
+python formal/arm64_streaming_fp_traps.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_streaming_fp_traps_probe
+```
+
+The `arm64_streaming_fp_traps_probe.S` fixture links at `0x40200000`
+for QEMU `virt,secure=on,virtualization=on` with CPU `max,sme_fa64=off`
+and native semihosting. The QEMU run used a single vCPU pinned to one host
+logical core with 128 MiB of RAM. It verified the value and FPSR cases.
+The native Windows Arm Base RevC AEM 11.30.27 run links the same fixture
+at `0x80200000`. With SME enabled, FA64 disabled, and `vfp-traps=1`, it
+also matched all six nonstreaming traps, their ESR causes and their
+return addresses. It used one modeled core on one pinned host logical
+core. Pass `--emulator-log` and `--require-traps` to check the full model
+result.
+
+### AArch64 EL2/EL3 exception transitions
+
+The resolved per-EL profile adds EL2 and EL3 exception and SP banks,
+vector selection, destination address normalization, and NV3 virtual
+return selection. For ERETAA/B it checks FGT and nested-virtualization
+traps before reading PAC operands, and reads the saved status for the
+return after successful authentication. The expanded checked-lift probe
+covers routed entry, banked state, security, and NV3. The 27 SMT
+implications check the finite control model against the September Arm
+ISA and system register descriptions. The bare-metal fixture checks
+same-EL vectors from SP0 and SPx, signed returns using the source SP,
+and the exact FGT syndromes for ERET, ERETAA, and ERETAB. It boots
+EL2 and EL3 sequentially with one vCPU, single-thread TCG and 128 MiB
+of guest RAM per boot.
+[Arm machine-readable architecture](https://support.arm.com/documentation/ddi0487/md/251-chdhfbec)
+
+```sh
+python formal/arm64_gcs_higher_exception.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz
+```
+
+### AArch64 stack selection and exception level
+
+The reference exception profile shares its live PSTATE and physical SP
+banks with `CurrentEL`, `SPSel` and `SP_EL0`–`SP_EL2` access. The decoded
+probe exercises bank handoff, privilege checks, virtual `CurrentEL`,
+the original register number in trapped accesses, and NVMem delegation.
+The formal check covers 10 encoding forms and 42 SMT obligations.
+
+Arm Base RevC AEM 11.30.27 on Windows confirmed the physical bank and
+SPSel behavior, EL0 faults, NV remapping of `CurrentEL`, and the ESR and
+ELR of trapped `SP_EL1` reads and writes. The bare-metal
+`arm64_stack_control_fvp_probe.S` fixture links at `0x80200000` using
+one modeled core with `cluster0.has_nested_virtualization=1`.
+[Arm A-profile architecture registers](https://support.arm.com/documentation/ddi0601/)
+
+```sh
+cargo build --locked -j 1 -p architectura --no-default-features \
+  --features arm64-guest --example arm64_stack_control_probe
+python formal/arm64_stack_control.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_stack_control_probe
+```
+
+### Guarded stack-pointer registers
+
+The probe checks both directions for every GCSPR name, including the VHE
+alias, the shared guarded stack-pointer banks, trap priorities and exact
+syndromes, nested-memory delegation, and compatibility with revision-0
+callbacks. The September Arm ISA and SysReg checks and 22 SMT implications
+cover routing and RES0. The two QEMU boots compare EL1 direct access, EL0
+permissions and Rt, and the EL2 VHE aliases. Each uses one virtual CPU and
+128 MiB of RAM. The sequential reference makes both register names see
+the same bank immediately. Arm permits other orderings of unsynchronized
+EL3 accesses through the EL1 and EL12 names in host mode.
+[Arm GCSPR_EL1 and GCSPR_EL12](https://support.arm.com/documentation/111107/2026-03/AArch64-Registers/GCSPR-EL1--Guarded-Control-Stack-Pointer-Register--EL1-) · [Arm machine-readable architecture](https://support.arm.com/documentation/ddi0487/md/251-chdhfbec)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gcspr_probe
+python formal/arm64_gcspr.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_gcspr_probe
+```
+
+### Live guarded stack controls
+
+The probe checks GCSCRE0_EL1 and the GCSCR banks, including VHE and nested
+virtualization routing. With synchronized visibility selected, a direct
+read sees the latest write. ISB publishes pending writes to indirect reads.
+Exception entry and return do the same when the effective EIS or EOS rule
+requires context synchronization. Both the immediate and synchronized
+profiles keep GCS memory ordering separate from register visibility.
+The local ISB path assumes a single PE whose driver owns fetch and profiling.
+The XML and SMT checks cover register masks, trap priority and the ordering
+of publication before the exception lock checks.
+[Arm Architecture Reference Manual, B2.6.1 and D24.11](https://support.arm.com/documentation/ddi0487/md/)
+
+The QEMU fixture checks CHKFEAT, an EL0 GCSPR read after setting nTR and
+executing ISB, and the EL2 VHE control aliases. QEMU 11.1 read back all ones
+after writing all ones to GCSCR_EL1 and GCSCRE0_EL1. The native reference
+applies Arm's RES0 masks to those banks.
+[QEMU GCS register definitions](https://github.com/qemu/qemu/blob/v11.1.0/target/arm/cpregs-gcs.c)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gcs_control_registers_probe
+python formal/arm64_gcs_control_registers.py SysReg_xml_A_profile-2026-09.tar.gz \
+  --isa-archive ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_gcs_control_registers_probe
+```
+
+### DAIF and live virtual SError masking
+
+DAIF register accesses and immediate updates share the packed PSTATE bank
+with exception transitions. EL0 access traps before writing even when
+the immediate is zero. The native proof and probe cover the four mask bits,
+underlying state preservation, effective EL0 routing, legacy callback shapes
+and ESB's live PSTATE.A path. The QEMU fixture checks EL0 and EL2 updates,
+traps to EL1 and EL2, and the faulting ELR and saved masks. QEMU 11.1 swaps
+Op1 and Op2 in the immediate DAIF trap syndrome. Named DAIF access
+syndromes match the Arm encoding.
+[Arm PSTATE access rules](https://support.arm.com/documentation/ddi0487/mb/-Part-D-The-AArch64-System-Level-Architecture/-Chapter-D1-The-AArch64-System-Level-Programmers--Model/-D1-5-Process-state--PSTATE/-D1-5-1-PSTATE-fields-that-are-meaningful-in-AArch64-state) · [QEMU DAIF helper](https://github.com/qemu/qemu/blob/master/target/arm/tcg/helper-a64.c)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_daif_probe
+python formal/arm64_daif.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_daif_probe
+```
+
+### Apple private system instruction contracts
+
+The probe checks all 2,084 published WKDMC, WKDMD, AT_AS1ELx, and SDSB
+words plus the exact DC INCPA4K X8 word emitted by XNU against their
+per-family feature gates. It checks raw register selectors through the
+production decoder. Synthetic guest replies check the lifted input contract, fault forwarding, and refusal without a
+binding. A standard QEMU `max` guest probes representative raw words
+for Undefined Instruction. The check covers decoding and the guest
+interface. Codec, address-translation, and ordering behavior require a
+resolved Apple hardware or guest policy. The DC INCPA4K case verifies
+that the service receives the raw physical X8 value and retains opaque
+memory, fault, and ordering facets. XNU uses 4 KiB aligned physical
+addresses and issues DSB OSH after the loop.
+[Pinned XNU maintenance call](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/arm/pmap/pmap_data.c#L4326-L4340)
+[Pinned Asahi instruction notes](https://github.com/AsahiLinux/docs/blob/91f1406b16b0cd0d2ff9c08d9f3cabc041b33e47/docs/hw/cpu/apple-instructions.md)
+[Apple hardware compression patent](https://patents.google.com/patent/US11500638B1/en)
+[Arm Architecture Reference Manual](https://developer.arm.com/documentation/ddi0487/md/)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_apple_system_probe
+python formal/arm64_apple_system.py target/debug/examples/arm64_apple_system_probe --no-qemu
+python formal/arm64_apple_system.py target/debug/examples/arm64_apple_system_probe
+```
+
+
+### Apple APFLG parity and adjust flags
+
+The Z3 obligations compare the lifted bit formulas with independent
+nibble carry, nibble borrow, and even low-byte parity definitions at both
+A64 integer widths. They check conditioned writes and the NZCV bit
+layout. The directed native probe compares ordinary register and NZCV
+mutations to the baseline lift and checks the optional feature disabled
+and enabled, source/destination overlap, compare aliases, XZR, and both
+conditions of CCMP. It checks all input NZCV values for AXFLAG/XAFLAG
+and the independent FlagM2 feature requirement. Four more obligations
+cover ASPSR bank selection, bits 2:1, and restore after a saved flag
+update. The exception probe checks the normal M2 profile, EL12 alias
+and TIDCP trap on the real lifted instructions. With a pinned Aurora
+header and the September Arm ISA XML, the script also checks both raw
+directions of all three ASPSR selectors. The Apple hardware measurements
+ran on an M2 Pro.
+[Arm Architecture Reference Manual](https://developer.arm.com/documentation/ddi0487/md/) · [Apple XNU processor-register fields](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/osfmk/arm64/proc_reg.h#L3468-L3477) · [M2 Pro APFLG measurements](https://github.com/aurora-silicon/linux/pull/868)
+
+```sh
+python formal/arm64_apple_apflg.py
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_apple_apflg_probe --example arm64_gcs_exception_pe_probe
+python formal/arm64_apple_apflg.py --isa-xml ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --aspsr-header path/to/apple_cpufeature.h --native target/debug/examples/arm64_apple_apflg_probe \
+  --exception-native target/debug/examples/arm64_gcs_exception_pe_probe
+```
+
+The bare-metal `arm64_flagm2_qemu_probe.S` fixture checks standard
+AXFLAG/XAFLAG against QEMU for every NZCV input. The Apple P/A effects
+use the published hardware measurements as their comparison.
+
+### Live AArch64 RCW masks
+
+The opt-in RCW policy exposes both mask registers through MRS, MSR,
+MRRS and MSRR. It applies the architectural RES0 fields and preserves
+the high half on scalar writes. The guest checks feature availability,
+fine-grained traps and EL3 debug priority before accessing a bank.
+It snapshots the current masks for the next RCW operation and checks
+the effective D128 width before SP and data alignment. The flat
+single-agent probe covers protected descriptors in writable Normal
+memory. It checks suppressed writes and the optional atomic writeback
+of the observed old value when the RCW checks fail. A translated
+memory backend must admit read and write jointly before the load.
+[Arm machine-readable architecture](https://support.arm.com/documentation/109389/) · [Arm erratum R24849](https://documentation-service.arm.com/static/69aac74fe79f9a1d642aa91f?token=#page=129)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_rcw_masks_probe
+python formal/arm64_rcw_masks.py SysReg_xml_A_profile-2026-09.tar.gz \
+  ISA_A64_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_rcw_masks_probe
+```
+
+Arm Base RevC AEM FVP 11.30.27 verified scalar and paired accesses,
+RES0 masks and high-half preservation. It also checked effective
+D128 width before alignment, SCR/HCRX and FGT/FGT2 trap routing,
+and the EL0 Undefined Instruction outcomes. The fixture leaves the
+memory transfer itself to the decoded reference probe. The emulator
+ran one modeled core in a one-vCPU QEMU guest with 1.5 GiB RAM.
+
+```sh
+llvm-mc -triple=aarch64-none-elf -filetype=obj \
+  architectura/tests/reference/fixtures/arm64_rcw_masks_fvp_probe.S -o rcw-fvp.o
+ld.lld -m aarch64elf -Ttext=0x80200000 -e _start rcw-fvp.o -o rcw-fvp.elf
+FVP_Base_RevC-2xAEMvA -C bp.secure_memory=0 -C bp.dram_size=2 \
+  -C bp.vis.disable_visualisation=1 -C bp.terminal_0.start_telnet=0 \
+  -C bp.terminal_1.start_telnet=0 -C bp.terminal_2.start_telnet=0 \
+  -C bp.terminal_3.start_telnet=0 -C cluster0.NUM_CORES=1 -C cluster1.NUM_CORES=0 \
+  -C cluster0.has_arm_v9-4=1 -C cluster0.has_translation_hardening=2 \
+  -C cluster0.has_128_bit_tt_descriptors=2 -C cluster0.has_sysreg128=2 \
+  -C cluster0.has_tcr2=2 -C cluster0.has_permission_indirection_s2=2 \
+  -C cluster0.has_fgt=2 -C cluster0.has_fgt2=2 -a cluster0.cpu0=rcw-fvp.elf
+```
+
+### Joint translation for scalar RCW
+
+The opt-in cold Non-secure EL1&0 profile admits both read and write
+permissions during one stage-1 walk and, when enabled, one stage-2 walk
+of the final IPA. Stage-1 table fetches also use stage 2. A fault prevents
+the physical data read, including when a later compare could have
+suppressed the write. Traces keep the original VA, backing addresses,
+and the effective sharing domain. Typed aborts retain the failing IPA,
+DFSC, WnR and S1PTW for the embedding's exception delivery policy.
+The scalar profile uses legacy descriptors, direct permissions,
+software-managed descriptor flags, and untagged, write-back shareable
+Normal memory. Hardware descriptor updates and multi-PE locking require
+another backend.
+[Arm September A64 ISA and ASL](https://support.arm.com/documentation/109389/)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_rcw_translation_probe
+python formal/arm64_rcw_translation.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_rcw_translation_probe
+```
+
+Arm Base RevC AEM FVP 11.30.27 verified a translated CAS, both S2 WnR
+outcomes, and an S2 fault while fetching a stage-1 descriptor. The
+`arm64_rcw_translation_fvp_probe.S` fixture also checks the hardware
+ESR, FAR, HPFAR and exception return address. Link this fixture at
+`0x80200000` and use the same one-core model settings as the RCW mask
+fixture above. The wrapper used one QEMU vCPU and 1.5 GiB RAM.
+
+### Stage-1 D128 translation for paired RCW
+
+`State::rcw_translation_d128` selects the opt-in cold Non-secure
+EL1&0 walk with stage 2 disabled. The 4, 16 and 64 KiB geometries
+handle supported levels 0–3, TTBR and descriptor skip levels, both
+descriptor byte orders and 56-bit output addresses. D128 uses mandatory
+permission indirection through effective PIR_EL1 and PIRE0_EL1. Each
+descriptor fetch records one single-copy-atomic 128-bit access. AF,
+PAN, permission and dirty-bit faults are resolved before paired RCW
+can read or modify its target. The joint lease preserves the width and
+orders of the protected data access. Stage 2, hardware descriptor
+updates, tags and permission overlays are external to this profile.
+The decoded probe covers 30 cases and the formal check discharges 170
+obligations. Native Windows Arm Base RevC AEM 11.30.27 matched a 4 KiB
+paired CAS, two D128 AT preflights, and invalid skip, AF, permission and
+PAN faults. Link `arm64_rcw_d128_fvp_probe.S` at `0x80200000` using the
+RCW model settings above with `cluster0.has_permission_indirection_s1=2`.
+[Arm September A64 ISA and ASL](https://support.arm.com/documentation/109389/)
+
+```sh
+cargo build --locked -j 1 -p architectura --no-default-features \
+  --features arm64-guest --example arm64_rcw_d128_probe
+python formal/arm64_rcw_d128.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_rcw_d128_probe
+```
+
+### Ordered LS64 guest admission
+
+The four LSC64B forms emit one ordered 512-bit event each. The reference
+guest admits the acquire load with a zero-mutation bound and the release
+stores with a one-mutation bound. The probe checks both byte orders,
+status and ACCDATA forms, and store rejection before mutation when the
+budget is zero. Four symbolic encoding equivalences use the September
+Arm XML, including the register-group restrictions and the guest event
+descriptors. Device response and translation policy remain with the guest.
+[Arm A64 ISA XML](https://support.arm.com/documentation/109389/) · [Arm LS64 trap controls](https://support.arm.com/documentation/ddi0601/2026-09/AArch64-Registers/SCTLR-EL1--System-Control-Register--EL1-)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_ls64_probe
+python formal/arm64_lsc64b_admission.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  --native target/debug/examples/arm64_ls64_probe
+```
+
+The optional LS64 access controls apply to all eight ordered and
+unordered forms. They check feature admission, EL3 debug priority,
+EL0 SCTLR, eligible EL2 HCRX gates, and the EL3 ACCDATA restriction
+before the instruction enters its memory service. Each baseline form
+uses a relaxed, single-copy atomic 512-bit memory request. The access
+proof compares the September instruction and register XML and discharges
+89 SMT obligations. The 154 decoded access checks cover memory request
+ordering, trap syndromes, SP alignment before data alignment, and
+callback precedence.
+
+```sh
+python formal/arm64_ls64_access.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_ls64_probe
+```
+
+Arm Base RevC AEM FVP 11.30.27 verified baseline FIFO transfers, ACCDATA
+substitution, EL1 through EL3 traps, and SP and data alignment priority.
+Its `ID_AA64ISAR3_EL1.LSCP` was zero, and all four ordered words raised
+Undefined Instruction. Ordered transfer and retirement behavior has
+native and SMT evidence. External debug priority has ASL and SMT
+evidence. The FVP run used one modeled core in a one-vCPU QEMU guest
+with 1.5 GiB RAM.
+[Arm FVP platform reference](https://documentation-service.arm.com/static/69a9d61ad8672f544bd03349?token=#page=21)
+
+```sh
+llvm-mc -triple=aarch64-none-elf -filetype=obj \
+  architectura/tests/reference/fixtures/arm64_ls64_fvp_probe.S -o ls64-fvp.o
+ld.lld -m aarch64elf -Ttext=0x80200000 -e _start ls64-fvp.o -o ls64-fvp.elf
+FVP_Base_RevC-2xAEMvA -C bp.secure_memory=0 -C bp.dram_size=2 \
+  -C bp.vis.disable_visualisation=1 -C bp.terminal_0.start_telnet=0 \
+  -C bp.terminal_1.start_telnet=0 -C bp.terminal_2.start_telnet=0 \
+  -C bp.terminal_3.start_telnet=0 -C cluster0.NUM_CORES=1 \
+  -C cluster1.NUM_CORES=0 -C cluster0.has_arm_v9-4=1 \
+  -C cluster0.arm_v8_7_accelerator_support_level=3 \
+  -C bp.ls64_testing_fifo.buffer_size=1 -C bp.ls64_testing_fifo.op_type=0 \
+  -a cluster0.cpu0=ls64-fvp.elf
+```
+
+### QEMU-T8030 WKDM compatibility subset
+
+The differential fixture compares the decoded concrete reference
+execution with the pinned fork helper and codec over 29 cases for
+each target page size from 1 to 16 KiB. It compares all status bits and
+both complete RAM pages. Cases include each dictionary tag, sparse
+decompression, noncanonical streams, SP selection, buffer aliasing,
+capacity rejection and exact-fill rejection. The reference probe also
+checks that unsafe streams leave memory unchanged and verifies the
+precedence of registered callbacks. The pinned QEMU-T8030 helper runs
+inside stock QEMU with its scratch stack mapped as Normal memory. The
+fixtures run one at a time with one virtual CPU and 128 MiB of RAM. The
+pinned translator source supplies the private opcode dispatch evidence.
+The 78 SMT checks cover the budget, dictionary, packing, and scratch
+array bounds. Apple hardware packet format, access rules, faults and
+ordering require hardware evidence.
+[Pinned QEMU-T8030 memory helpers](https://github.com/TrungNguyen1909/QEMU-T8030/blob/fd4b0f790903044d90b8a35fcf03758401252063/target/arm/helper-a64.c#L1180-L1240)
+[Pinned QEMU-T8030 codec source](https://github.com/TrungNguyen1909/QEMU-T8030/tree/fd4b0f790903044d90b8a35fcf03758401252063/target/arm)
+[Apple hardware compression patent](https://patents.google.com/patent/US11500638B1/en)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_wkdm_t8030_probe
+python formal/arm64_wkdm_t8030.py target/debug/examples/arm64_wkdm_t8030_probe
+python formal/arm64_wkdm_t8030_bounds.py
+```
+
+
+
+### Apple guarded execution success path
+
+The decoded reference probe exercises all 32 GENTER immediates at EL1 and
+EL2. It also checks both GEXIT return modes, a changed saved return address,
+the opposite guard bank, a policy-supplied fault and legacy binding
+precedence. Z3 checks an independent symbolic relation for bank selection,
+saved fields and target selection. Stock QEMU probes the 33 raw words for
+Undefined Instruction. The QEMU fork provides source evidence for the
+relation. The probe leaves hardware admission, live PSTATE resolution,
+SP-bank selection, SPRR and fault precedence to the guest.
+[m1n1 GXF bring-up](https://github.com/AsahiLinux/m1n1/blob/1c6e5d8914628250709350418546f6bdc426f8cd/src/gxf_asm.S#L21-L94)
+[QEMU fork guarded exception entry](https://github.com/jprx/qemu-sptm/blob/bad6336fb24211f8c4e8e946c259bd5b12417340/target/arm/helper.c#L9556-L9601)
+[QEMU fork GEXIT](https://github.com/jprx/qemu-sptm/blob/bad6336fb24211f8c4e8e946c259bd5b12417340/target/arm/tcg/translate-gxf.c#L18-L48)
+[Arm Architecture Reference Manual](https://developer.arm.com/documentation/ddi0487/md/)
+
+The EL1h GENTER stack fixture reproduces the two decoded SP writes
+from the Apple HVF hardware probe. It checks that GENTER parks the
+ordinary live SP, activates the existing guarded stack, and that a
+later ordinary decoded SP write accesses the guarded live cell while
+the parked ordinary value is preserved. The Z3 check compares the
+parked-cell representation with two logical stack banks. The fixture
+keeps PSTATE, SPRR, admission and GEXIT stack behavior in the guest
+policy.
+[HVF starting EL1h control](https://github.com/jprx/gxf-playground/blob/9d2b9f22701429e757b73c17b4383aea88dae410/hvf_utils.c#L90-L91)
+[HVF mode encoding](https://github.com/jprx/gxf-playground/blob/9d2b9f22701429e757b73c17b4383aea88dae410/aarch64.h#L11)
+[HVF instructions](https://github.com/jprx/gxf-playground/blob/9d2b9f22701429e757b73c17b4383aea88dae410/tests/gxf_sp.s#L5-L14)
+[HVF bank readback](https://github.com/jprx/gxf-playground/blob/9d2b9f22701429e757b73c17b4383aea88dae410/main.c#L120-L135)
+
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gxf_probe
+python formal/arm64_gxf.py target/debug/examples/arm64_gxf_probe
+```
+
+### QEMU-SPTM GEXIT stack-bank projection
+
+The optional source-compatibility profile uses the pinned fork's
+save-before-return and restore-after-return stack selection. It
+covers resolved same-level AArch64 EL1 and EL2 returns, both SP
+selectors, both resulting guard states and shared-bank aliasing.
+The guest continues to supply admission, PSTATE and SPRR.
+
+The differential script extracts the pinned fork's helper and its
+stack save/restore routines, links them into a small freestanding
+C guest and compares the resulting stack and control rows against the
+lifted Rust example. It uses one vCPU with single-thread TCG and
+128 MiB of RAM. This verifies the bank projection using the fork's
+helper. The existing stock-QEMU checks cover raw opcode rejection
+on the stock CPU model. Public M1 Max boot output corroborates ordinary
+GL2h to EL2h restoration indirectly through successful m1n1 startup.
+Other rows are scoped to the pinned emulator convention.
+[Pinned GEXIT helper](https://github.com/jprx/qemu-sptm/blob/bad6336fb24211f8c4e8e946c259bd5b12417340/target/arm/tcg/translate-gxf.c#L18-L35)
+[Pinned stack-bank helpers](https://github.com/jprx/qemu-sptm/blob/bad6336fb24211f8c4e8e946c259bd5b12417340/target/arm/internals.h#L602-L627)
+[Hardware boot transcript](https://gist.github.com/amarioguy/6d14f247f8453517c5491986caf9079b)
+[Matching m1n1 stack-dependent return](https://github.com/AsahiLinux/m1n1/blob/e971f99c530bc35674371c60c4bab09218eb5df9/src/gxf_asm.S#L12-L58)
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_gxf_probe
+python formal/arm64_gxf.py target/debug/examples/arm64_gxf_probe --no-qemu
+python formal/arm64_gxf_sptm_oracle.py target/debug/examples/arm64_gxf_probe
+```
+
+### ARM64 DAIF
+
+The DAIF probe executes the named register and immediate forms through the
+checked reference lifter. It covers the mask matrix, zero-register operands,
+EL0 access and routing, the shared PSTATE bank for ESB and EL1 exception
+entry, and existing revision-0 bindings. The Python check selects the exact
+September 2026 Arm ISA and system-register XML members. The SMT model checks
+the four masks, trap admission and routing, and the syndrome fields.
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-guest --example arm64_daif_probe
+llvm-mc -triple=aarch64-none-elf -filetype=obj \
+  architectura/tests/reference/fixtures/arm64_daif_qemu_probe.S -o daif.o
+ld.lld -Ttext=0x40200000 daif.o -o daif.elf
+qemu-system-aarch64 -M virt,virtualization=on -cpu max -smp 1 -m 256 \
+  -accel tcg,thread=single -nographic -monitor none -serial none \
+  -semihosting-config enable=on,target=native -kernel daif.elf > daif.log 2>&1
+python formal/arm64_daif.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  SysReg_xml_A_profile-2026-09.tar.gz --native target/debug/examples/arm64_daif_probe \
+  --qemu-log daif.log
+```
+
+[Arm A-profile architecture reference manual](https://developer.arm.com/documentation/ddi0487/latest)
+
+### Apple ARM64 TSO observation profile
+
+The checked candidate retains the regular Arm graph for every PE. The
+embedding selects the Apple TSO mode per PE and identifies its resolved
+Normal-memory bytes. The overlay records preserved program order, completed
+DMB SY/ISH, and the incoming or outgoing phase of a resolved SWP, LDADD, or
+CAS with the original operation retained. A failed CAS applies incoming
+locked-read order and contributes a locked write only where the candidate
+contains a same-value writeback witness. LL/SC uses its normal read/store
+events and ordinary Arm atomic-pair relation.
+
+The original DMB option identifies the additional full-fence cause because
+the existing checked fence contract normalizes the observed domain.
+A split sequential-reference LSE trace supplies no indivisible witness.
+Mode switches within the candidate, Device accesses, and nondata effects
+require an external model.
+
+`analyze_apple_m1_m2` also applies the three measured ordering rules in
+both Arm and TSO threads. They cover same-location store to acquire,
+store to later data across a completed load barrier, and read to later
+write. With complete scalar CAS evidence, it checks that a failed
+comparison has a matching same-value writeback phase. The embedding
+supplies the resolved base Arm acquire-release AMO edges when those edges
+fall outside the plain instruction projection. The pinned models and
+directed checks treat the two Apple modes and unrelated PE pairs separately.
+The measurements are specific to the studied M1 and M2 processors.
+
+The source/model check pins the authors' CAT files and the September Arm
+encoding XML. Its directed Rust probe covers the observation graph, cause
+provenance and phase admission using the same profile.
+
+```sh
+cargo build --locked -p architectura --no-default-features \
+  --features arm64-semantics --example arm64_apple_tso_probe
+python formal/arm64_apple_tso.py ISA_A64_xml_A_profile-2026-09.tar.gz \
+  path/to/apple-tso-litmus --xnu-registers path/to/proc_reg.h \
+  --native target/debug/examples/arm64_apple_tso_probe
+```
+
+[Apple per-thread ACTLR.TSOEN documentation](https://developer.apple.com/documentation/virtualization/accelerating-the-performance-of-rosetta) ·
+[Apple XNU EnTSO register field](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/osfmk/arm64/proc_reg.h#L3474) ·
+[Pinned M1/M2 model](https://github.com/vijay-nagarajan/apple-tso-litmus/tree/e97e3941582749c9924312999228c7e6632a9c83/models)

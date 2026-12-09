@@ -188,7 +188,6 @@ template bfcvt(kind: width, scalable: width, scalar: width, upper: width, top: w
     let fiz = vec_extract(fpcr, 0) : bits<1>;
     let fz = vec_extract(fpcr, 24) : bits<1>;
     let dn = vec_extract(fpcr, 25) : bits<1>;
-    let nep = vec_extract(fpcr, 2) : bits<1>;
     // AH forces round-to-nearest.
     let rmode = const 22 : bits<32>;
     let rmode = binop lshr(fpcr, rmode) : bits<32>;
@@ -207,8 +206,10 @@ template bfcvt(kind: width, scalable: width, scalar: width, upper: width, top: w
         } else {
             let result = const 0 : bits<128>;
         }
-        // FPCR.NEP keeps the upper bits of a scalar destination.
+        // IsMerging(FPCR()) also accounts for streaming mode without FA64.
         static if scalar {
+            opaque (effective) = round_controls(raw_fpcr) : bits<3>;
+            let nep = vec_extract(effective, 1) : bits<1>;
             let result = select(nep, parent, result);
         }
     }

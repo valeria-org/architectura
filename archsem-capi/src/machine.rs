@@ -1626,16 +1626,29 @@ impl architectura::arm64::apple::amx::Memory for AmxMemory<'_> {
     }
 }
 impl Machine {
-    fn selected_guest_service(
-        &self,
-        i: OpaqueInvocation<'_>,
-    ) -> Option<(GuestServiceHandler, usize)> {
+    fn named_guest_service(&self, i: OpaqueInvocation<'_>) -> Option<(GuestServiceHandler, usize)> {
         self.named_guest_services
             .get(&(
                 i.descriptor.identity.name.clone(),
                 i.descriptor.identity.revision,
             ))
             .copied()
+    }
+
+    fn selected_guest_service(
+        &self,
+        i: OpaqueInvocation<'_>,
+    ) -> Option<(GuestServiceHandler, usize)> {
+        self.named_guest_service(i)
+            .or_else(|| {
+                if architectura::reference::aarch64_guest::has_legacy_extension_invocation(i) {
+                    self.named_guest_services
+                        .get(&(i.descriptor.identity.name.clone(), 0))
+                        .copied()
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
                 self.guest_service
                     .map(|handler| (handler, self.guest_service_bound))
@@ -1645,6 +1658,7 @@ impl Machine {
         &mut self,
         i: OpaqueInvocation<'_>,
     ) -> Result<architectura::reference::OpaqueResult, EnvironmentError> {
+        architectura::reference::aarch64_guest::apple_system::Invocation::decode(i)?;
         let (handler, bound) = self
             .selected_guest_service(i)
             .expect("installed guest service");
@@ -2026,6 +2040,9 @@ impl OpaqueEnvironment for Machine {
                     .identity
                     .name
                     .starts_with("aarch64.apple.")
+                && !architectura::arm64::apple::system::is_binding(
+                    &invocation.descriptor.identity.name,
+                )
             {
                 Some(337)
             } else if self.opaque.is_none()
@@ -2043,8 +2060,28 @@ impl OpaqueEnvironment for Machine {
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<architectura::reference::OpaqueResult, EnvironmentError> {
+        use architectura::reference::aarch64_guest::{
+            has_legacy_extension_invocation, invoke_legacy_extension,
+        };
+        let legacy_invocation = has_legacy_extension_invocation(invocation)
+            && self.named_guest_service(invocation).is_none();
         if self.selected_guest_service(invocation).is_some() {
+            if legacy_invocation {
+                return invoke_legacy_extension(self, invocation, |machine, legacy| {
+                    machine.invoke_guest_service(legacy)
+                });
+            }
             return self.invoke_guest_service(invocation);
+        }
+        if legacy_invocation && self.opaque.is_some() {
+            return invoke_legacy_extension(self, invocation, |machine, legacy| {
+                machine.invoke_opaque(legacy)
+                    .map(|outputs| architectura::reference::OpaqueResult {
+                        outputs,
+                        effects: None,
+                        fault: None,
+                    })
+            });
         }
         let built_in = self.opaque.is_none()
             || architectura::reference::aarch64_memory::is_address(invocation)
@@ -2208,19 +2245,12 @@ impl OpaqueEnvironment for Machine {
                 if let Some(effect) = architectura::reference::aarch64::fp_effects(
                     invocation,
                     bindings.effective_fpcr(fpcr),
-                    bindings.scalable.streaming
-                        && bindings.scalable.full_a64_enabled == Some(false),
+                    bindings.fp_traps_suppressed(bindings.scalable.streaming) == Some(true),
                     &self.arm64_fp_trace,
                 )? {
                     self.arm64_fp_trace.clear();
-                    if effect.enabled.is_some() {
-                        return Err(EnvironmentError::architectural_fault(
-                            architectura_core::FaultKind::new(
-                                "aarch64.floating_point",
-                                architectura_core::FaultTrigger::FloatingPoint,
-                                architectura_core::FaultClass::Fault,
-                            ),
-                        ));
+                    if let Some(fault) = effect.trap_fault() {
+                        return Err(fault);
                     }
                     if effect.commit_status && effect.mask != 0 {
                         let old =
@@ -2244,6 +2274,7 @@ impl OpaqueEnvironment for Machine {
                 }
             }
             if name.starts_with("aarch64.apple.")
+                && !architectura::arm64::apple::system::is_binding(name)
                 && let Some((generation, mut state)) = self.apple_amx.take()
             {
                 // Named architectural storage is authoritative after API
@@ -2707,9 +2738,13 @@ impl Machine {
                 let fpcr = Machine::read_register(self, architectura::arm64::regmap::REG_FPCR)
                     .ok()
                     .map_or(bindings.fpcr, |value| value[0] as u32);
+                let streaming =
+                    Machine::read_register(self, architectura::arm64::regmap::REG_STREAMING)
+                        .ok()
+                        .map_or(bindings.scalable.streaming, |value| value[0] != 0);
                 let result = architectura::reference::aarch64::evaluate_fp(
                     request,
-                    bindings.effective_fpcr(fpcr),
+                    bindings.effective_fpcr_at(fpcr, streaming),
                 )?;
                 self.arm64_fp_trace.push((request.clone(), result.1));
                 return Ok(result);

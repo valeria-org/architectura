@@ -2198,7 +2198,9 @@ archsem_status archsem_machine_set_named_guest_service_handler_v2(archsem_machin
     void *context, uint32_t max_mutations, archsem_error **error);
 /* Borrow the most recently published fault's value until the next published
  * execution or machine free. Absent/null machine returns NULL and zero counts.
- * Output pointers may be NULL. Clones start without a published fault value. */
+ * Output pointers may be NULL. Clones start without a published fault value.
+ * The built-in AArch64 IEEE trap reports the first enabled cause in one
+ * eight-bit value, using the ESR cause positions [7, 4:0]. */
 const uint64_t *archsem_machine_fault_value(const archsem_machine *machine,
     uint16_t *bits, uint32_t *limb_count);
 
@@ -2231,6 +2233,10 @@ archsem_status archsem_machine_bind_arm64_sve2p2(archsem_machine *machine,
  * Both arguments accept 0 or 1. */
 archsem_status archsem_machine_bind_arm64_bit_permute(archsem_machine *machine,
     uint8_t sve, uint8_t streaming, archsem_error **error);
+/* Configure FEAT_CHK and effective GCS enablement at the current guest EL.
+ * Both arguments accept 0 or 1. */
+archsem_status archsem_machine_bind_arm64_chkfeat(archsem_machine *machine,
+    uint8_t implemented, uint8_t gcs_enabled, archsem_error **error);
 /* Select M1/M2/M3/M4 AMX value behavior (generation 1..4). SET enables AMX.
  * Its X/Y/Z state is available through the amx_x/amx_y/amx_z register banks.
  * Memory uses this machine's byte image; opaque handlers take priority. */

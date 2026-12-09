@@ -1,6 +1,8 @@
 language asem 1.0;
 module arm64.system_barriers;
 import "memory_address.asem";
+import "registers.asem";
+import "apple_apflg.asem";
 
 // System & barriers: DMB/DSB/ISB, PRFM/PRFUM, SVC/HVC/SMC/BRK/HLT/UDF, CLREX,
 // MRS/MSR. Barriers consume the decoder-supplied fence request; the exception
@@ -45,14 +47,14 @@ opaque intrinsic arm_mrs {
     };
 }
 
-template mrs() {
+template mrs<B: opaque>() {
     let selector = const system_register_selector(1) : bits<operand_width(1)>;
-    opaque (value) = arm_mrs(selector) : bits<dst_width>;
+    opaque (value) = B(selector) : bits<dst_width>;
     write operand 0 <- value;
     finish fallthrough;
 }
 
-program MRS @slots(2) route "MRS" = mrs();
+program MRS @slots(2) route "MRS" = mrs<arm_mrs>();
 
 // `MSR <sysreg>, Xt` and `MSR <pstatefield>, #imm`: the two selector
 // namespaces remain distinct opaque operations; both preserve the exact
@@ -105,11 +107,11 @@ opaque intrinsic arm_msr_pstate {
     };
 }
 
-template msr() {
+template msr<B: opaque>() {
     static if operand_is_system_register(0) {
         let selector = const system_register_selector(0) : bits<operand_width(0)>;
         let value = read operand 1 : bits<operand_width(1)>;
-        opaque () = arm_msr(selector, value) : bits<operand_width(1)>;
+        opaque () = B(selector, value) : bits<operand_width(1)>;
         finish fallthrough;
     } else {
         let selector = const imm_of_operand(0) : bits<operand_width(0)>;
@@ -119,7 +121,535 @@ template msr() {
     }
 }
 
-program MSR @slots(2) route "MSR" = msr();
+program MSR @slots(2) route "MSR" = msr<arm_msr>();
+
+// DAIF's checked register path preserves the old selector/value prefix for guest
+// callbacks and adds the original instruction for exact system-trap ISS.
+opaque intrinsic arm_mrs_daif {
+    identity: "arm.mrs";
+    revision: 2;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: (register(PSTATE) : bits<64> read, register(HCR_EL2) : bits<64> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+opaque intrinsic arm_msr_daif {
+    identity: "arm.msr";
+    revision: 2;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (
+        register(PSTATE) : bits<64> read,
+        register(PSTATE) : bits<64> conservative_clobber,
+        register(HCR_EL2) : bits<64> read
+    );
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+opaque intrinsic arm_msr_daif_immediate {
+    identity: "arm.msr.pstate";
+    revision: 2;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (
+        register(PSTATE) : bits<64> read,
+        register(PSTATE) : bits<64> conservative_clobber,
+        register(HCR_EL2) : bits<64> read
+    );
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+template mrs_daif() {
+    let selector = const system_register_selector(1) : bits<16>;
+    let word = const insn_word : bits<32>;
+    opaque (value) = arm_mrs_daif(selector, word) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program MRS_DAIF @slots(3) route "MRS.daif" = mrs_daif();
+
+template msr_daif() {
+    let selector = const system_register_selector(0) : bits<16>;
+    let value = read operand 1 : bits<64>;
+    let word = const insn_word : bits<32>;
+    opaque () = arm_msr_daif(selector, value, word) : bits<64>;
+    finish fallthrough;
+}
+program MSR_DAIF @slots(3) route "MSR.daif" = msr_daif();
+
+template msr_daif_immediate() {
+    let selector = const imm_of_operand(0) : bits<operand_width(0)>;
+    let value = read operand 1 : bits<operand_width(1)>;
+    let word = const insn_word : bits<32>;
+    opaque () = arm_msr_daif_immediate(selector, value, word) : bits<operand_width(1)>;
+    finish fallthrough;
+}
+program MSR_DAIF_IMMEDIATE @slots(3) route "MSR.daif.immediate" = msr_daif_immediate();
+
+register ACTIVE_SP = physical 31 arch 1;
+register SP_EL0 = system 1685 arch 1;
+register SP_EL1 = system 1686 arch 1;
+register SP_EL2 = system 1698 arch 1;
+register SP_EL3 = system 1699 arch 1;
+
+// CurrentEL, SPSel and SP_ELx share the live exception-PE state. Retain the
+// selector/value prefix for existing revision-0 guest callbacks.
+opaque intrinsic arm_mrs_stack_control {
+    identity: "arm.mrs";
+    revision: 3;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: (
+        register(PSTATE) : bits<64> read,
+        register(SP_EL0) : bits<64> read,
+        register(SP_EL1) : bits<64> read,
+        register(SP_EL2) : bits<64> read
+    );
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic arm_msr_stack_control {
+    identity: "arm.msr";
+    revision: 3;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (
+        register(PSTATE) : bits<64> read,
+        register(PSTATE) : bits<64> conservative_clobber,
+        register(ACTIVE_SP) : bits<64> read,
+        register(ACTIVE_SP) : bits<64> conservative_clobber,
+        register(SP_EL0) : bits<64> read,
+        register(SP_EL0) : bits<64> conservative_clobber,
+        register(SP_EL1) : bits<64> read,
+        register(SP_EL1) : bits<64> conservative_clobber,
+        register(SP_EL2) : bits<64> read,
+        register(SP_EL2) : bits<64> conservative_clobber,
+        register(SP_EL3) : bits<64> read,
+        register(SP_EL3) : bits<64> conservative_clobber
+    );
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults, memory);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic arm_msr_stack_control_immediate {
+    identity: "arm.msr.pstate";
+    revision: 3;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (
+        register(PSTATE) : bits<64> read,
+        register(PSTATE) : bits<64> conservative_clobber,
+        register(ACTIVE_SP) : bits<64> read,
+        register(ACTIVE_SP) : bits<64> conservative_clobber,
+        register(SP_EL0) : bits<64> read,
+        register(SP_EL0) : bits<64> conservative_clobber,
+        register(SP_EL1) : bits<64> read,
+        register(SP_EL1) : bits<64> conservative_clobber,
+        register(SP_EL2) : bits<64> read,
+        register(SP_EL2) : bits<64> conservative_clobber,
+        register(SP_EL3) : bits<64> read,
+        register(SP_EL3) : bits<64> conservative_clobber
+    );
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template mrs_stack_control() {
+    let selector = const system_register_selector(1) : bits<16>;
+    let word = const insn_word : bits<32>;
+    opaque (value) = arm_mrs_stack_control(selector, word) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program MRS_STACK_CONTROL @slots(3) route "MRS.stack_control" = mrs_stack_control();
+
+template msr_stack_control() {
+    let selector = const system_register_selector(0) : bits<16>;
+    let value = read operand 1 : bits<64>;
+    let word = const insn_word : bits<32>;
+    opaque () = arm_msr_stack_control(selector, value, word) : bits<64>;
+    finish fallthrough;
+}
+program MSR_STACK_CONTROL @slots(3) route "MSR.stack_control" = msr_stack_control();
+
+template msr_stack_control_immediate() {
+    let selector = const imm_of_operand(0) : bits<operand_width(0)>;
+    let value = read operand 1 : bits<operand_width(1)>;
+    let word = const insn_word : bits<32>;
+    opaque () = arm_msr_stack_control_immediate(selector, value, word) : bits<operand_width(1)>;
+    finish fallthrough;
+}
+program MSR_STACK_CONTROL_IMMEDIATE @slots(3) route "MSR.stack_control.immediate" = msr_stack_control_immediate();
+
+
+// Keep the selector and value prefix for existing arm.msr clients. The raw
+// write supplies Rt for nested-virtualization traps and identifies the alias.
+opaque intrinsic arm_msr_gcs_register {
+    identity: "arm.msr";
+    revision: 1;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value, value, value);
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template msr_gcs_register() {
+    let selector = const system_register_selector(0) : bits<16>;
+    let value = read operand 1 : bits<64>;
+    let word = const insn_word : bits<32>;
+    let pc = const insn_addr : bits<64>;
+    opaque () = arm_msr_gcs_register(selector, value, word, pc) : bits<64>;
+    finish fallthrough;
+}
+program MSR_GCS_EXCEPTION @slots(4) route "MSR.gcs_exception" = msr_gcs_register();
+program MSR_GCS_POINTER @slots(4) route "MSR.gcs_pointer" = msr_gcs_register();
+program MSR_GCS_CONTROL @slots(4) route "MSR.gcs_control" = msr_gcs_register();
+
+opaque intrinsic arm_mrs_gcs_pointer {
+    identity: "arm.mrs";
+    revision: 1;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template mrs_gcs_pointer() {
+    let selector = const system_register_selector(1) : bits<16>;
+    let word = const insn_word : bits<32>;
+    let pc = const insn_addr : bits<64>;
+    opaque (value) = arm_mrs_gcs_pointer(selector, word, pc) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+program MRS_GCS_POINTER @slots(4) route "MRS.gcs_pointer" = mrs_gcs_pointer();
+program MRS_GCS_CONTROL @slots(4) route "MRS.gcs_control" = mrs_gcs_pointer();
+program MRS_RCW_MASK @slots(4) route "MRS.rcw_mask" = mrs_gcs_pointer();
+program MSR_RCW_MASK @slots(4) route "MSR.rcw_mask" = msr_gcs_register();
+
+opaque intrinsic arm_mrs_par {
+    identity: "arm.mrs";
+    revision: 0;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector);
+    outputs: ();
+    registers: (register(PAR_EL1) : bits<64> read);
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+program MRS_PAR @slots(2) route "MRS.par" = mrs<arm_mrs_par>();
+
+opaque intrinsic arm_msr_par {
+    identity: "arm.msr";
+    revision: 0;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: (register(PAR_EL1) : bits<64> conservative_clobber);
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+program MSR_PAR @slots(2) route "MSR.par" = msr<arm_msr_par>();
+
+opaque intrinsic arm_mrs_nzcv {
+    identity: "arm.mrs";
+    revision: 0;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector);
+    outputs: ();
+    registers: (all_flags read);
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+program MRS_NZCV @slots(2) route "MRS.nzcv" = mrs<arm_mrs_nzcv>();
+
+opaque intrinsic arm_msr_nzcv {
+    identity: "arm.msr";
+    revision: 0;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: (all_flags conservative_clobber);
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, flags);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+program MSR_NZCV @slots(2) route "MSR.nzcv" = msr<arm_msr_nzcv>();
+
+// Preserve the regular NZCV binding for N/Z/C/V. The Apple capability adds
+// the two live bits when the guest has enabled the feature through ACTLR.
+template mrs_nzcv_apple_apflg() {
+    let selector = const system_register_selector(1) : bits<operand_width(1)>;
+    let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    let flags = read reg APPLE_APFLG_FLAGS : bits<2>;
+    opaque (standard) = arm_mrs_nzcv(selector) : bits<64>;
+    let mask = const 0xfffffffff3ffffff : bits<64>;
+    let standard = binop and(standard, mask) : bits<64>;
+    let flags = zext(flags) : bits<64>;
+    let position = const 26 : bits<64>;
+    let flags = binop shl(flags, position) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let flags = select(enabled, flags, zero);
+    let value = binop or(standard, flags) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+program MRS_NZCV_APFLG route "MRS.nzcv.apple_apflg" = mrs_nzcv_apple_apflg();
+
+template msr_nzcv_apple_apflg() {
+    let selector = const system_register_selector(0) : bits<operand_width(0)>;
+    let value = read operand 1 : bits<64>;
+    let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    opaque () = arm_msr_nzcv(selector, value) : bits<64>;
+    let position = const 26 : bits<64>;
+    let flags = binop lshr(value, position) : bits<64>;
+    let flags = trunc(flags) : bits<2>;
+    when enabled { write reg APPLE_APFLG_FLAGS <- flags : bits<2>; }
+    finish fallthrough;
+}
+
+program MSR_NZCV_APFLG route "MSR.nzcv.apple_apflg" = msr_nzcv_apple_apflg();
+
+register ASPSR_EL1 = system 1746 arch 1;
+register ASPSR_EL2 = system 1747 arch 1;
+
+opaque intrinsic arm_mrs_apple_aspsr {
+    identity: "arm.mrs";
+    revision: 3;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: (register(PSTATE) : bits<64> read, register(ASPSR_EL1) : bits<64> read,
+        register(ASPSR_EL2) : bits<64> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic arm_msr_apple_aspsr {
+    identity: "arm.msr";
+    revision: 3;
+    reason: external_environment;
+    default_input: architecture_state;
+    inputs: (state_selector, value, value);
+    outputs: ();
+    registers: (register(PSTATE) : bits<64> read,
+        register(ASPSR_EL1) : bits<64> read, register(ASPSR_EL1) : bits<64> conservative_clobber,
+        register(ASPSR_EL2) : bits<64> read, register(ASPSR_EL2) : bits<64> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+template mrs_apple_aspsr() {
+    let selector = const system_register_selector(1) : bits<16>;
+    let word = const insn_word : bits<32>;
+    opaque (value) = arm_mrs_apple_aspsr(selector, word) : bits<64>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+template msr_apple_aspsr() {
+    let selector = const system_register_selector(0) : bits<16>;
+    let value = read operand 1 : bits<64>;
+    let word = const insn_word : bits<32>;
+    opaque () = arm_msr_apple_aspsr(selector, value, word) : bits<64>;
+    finish fallthrough;
+}
+
+program MRS_APPLE_ASPSR @slots(3) route "MRS.apple_aspsr" = mrs_apple_aspsr();
+program MSR_APPLE_ASPSR @slots(3) route "MSR.apple_aspsr" = msr_apple_aspsr();
 
 // Prefetch requests carry the implementation-selected cache footprint and
 // cannot raise a synchronous memory fault. Literal PRFM uses the resolved PC

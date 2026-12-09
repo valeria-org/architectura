@@ -1,0 +1,41 @@
+language asem 1.0;
+module arm64.apple_apflg;
+
+// AIDR_EL1.APFLG is retained by the decoder. The guest supplies the effective
+// ACTLR.EnAPFLG bit separately. The live two-bit cell is {A, P}, corresponding
+// to NZCV[27:26] with the mode enabled.
+register APPLE_APFLG_ENABLED = system 1744 arch 1;
+register APPLE_APFLG_FLAGS = system 1745 arch 1;
+
+fragment apple_apflg_parity(result: bits<dst_width>) -> (parity) {
+    let byte = trunc(result) : bits<8>;
+    let population = unop popcnt(byte) : bits<8>;
+    let odd = trunc(population) : bits<1>;
+    let parity = unop not(odd) : bits<1>;
+}
+
+// Bit 4 of a XOR b XOR result is carry/borrow out of the low nibble.
+// The result already includes input carry or borrow on ADC/SBC.
+fragment apple_apflg_arithmetic(a: bits<dst_width>, b: bits<dst_width>, result: bits<dst_width>) -> (flags) {
+    expand apple_apflg_parity(result) -> (parity);
+    let mixed = binop xor(a, b) : bits<dst_width>;
+    let mixed = binop xor(mixed, result) : bits<dst_width>;
+    let four = const 4 : bits<dst_width>;
+    let upper = binop lshr(mixed, four) : bits<dst_width>;
+    let adjust = trunc(upper) : bits<1>;
+    let adjust = zext(adjust) : bits<2>;
+    let one = const 1 : bits<2>;
+    let adjust = binop shl(adjust, one) : bits<2>;
+    let parity = zext(parity) : bits<2>;
+    let flags = binop or(adjust, parity) : bits<2>;
+}
+
+fragment apple_apflg_write(flags: bits<2>, enabled: bits<1>) {
+    when enabled { write reg APPLE_APFLG_FLAGS <- flags : bits<2>; }
+}
+
+fragment apple_apflg_logic(result: bits<dst_width>, enabled: bits<1>) {
+    expand apple_apflg_parity(result) -> (parity);
+    let flags = zext(parity) : bits<2>;
+    expand apple_apflg_write(flags, enabled);
+}

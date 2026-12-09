@@ -8,13 +8,18 @@ use std::sync::{
 use architectura::arm64::{
     self,
     decode::{sem_index, Farm64Decoder},
-    guest::Bindings,
+    guest::{Bindings, ChkfeatState},
     regmap::gpr,
+    unprivileged::ExceptionLevel::{El0, El1, El2, El3},
     A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
     aarch64_guest::State,
     aarch64_hints::{
+        traps::{
+            DelayResolution, DelayedTrapRequest, Hypervisor, Monitor, SecureDebug, TrapControls,
+            TrapEnables, TrapPolicy, TrapSettings, TwedDelay,
+        },
         EventOnResume, HintNotification, HintState, TimedWait, TimedWaitRequest, VirtualCounter,
         WaitKind, WaitPolicy, WaitResolution, WaitTrapTarget,
     },
@@ -31,6 +36,7 @@ const WFI: u32 = 0xd503_207f;
 const SEV: u32 = 0xd503_209f;
 const SEVL: u32 = 0xd503_20bf;
 const YIELD: u32 = 0xd503_203f;
+const CHKFEAT: u32 = 0xd503_251f;
 const WFET: u32 = 0xd503_1000;
 const WFIT: u32 = 0xd503_1020;
 const WFE_TRAP: u64 = 0x07e0_0001;
@@ -42,6 +48,8 @@ static YIELDS: AtomicUsize = AtomicUsize::new(0);
 static COUNTER: AtomicU64 = AtomicU64::new(128);
 static SAMPLES: AtomicUsize = AtomicUsize::new(0);
 static TIMED_REQUESTS: Mutex<Vec<TimedWaitRequest>> = Mutex::new(Vec::new());
+static DELAY_REQUESTS: Mutex<Vec<DelayedTrapRequest>> = Mutex::new(Vec::new());
+static DELAY_OUTCOME: AtomicUsize = AtomicUsize::new(0);
 
 fn notify(notification: HintNotification) {
     let count = match notification {
@@ -76,6 +84,16 @@ fn timed_trap(request: TimedWaitRequest) -> Result<WaitResolution, EnvironmentEr
 
 fn timed_wake(_request: TimedWaitRequest) -> Result<WaitResolution, EnvironmentError> {
     Ok(WaitResolution::EventWakeup)
+}
+
+fn resolve_delay(request: DelayedTrapRequest) -> Result<DelayResolution, EnvironmentError> {
+    DELAY_REQUESTS.lock().unwrap().push(request);
+    Ok(match DELAY_OUTCOME.load(Ordering::Relaxed) {
+        0 => DelayResolution::Expired,
+        1 => DelayResolution::Resumed,
+        2 => DelayResolution::EventWakeup,
+        _ => unreachable!(),
+    })
 }
 
 fn execute(
@@ -254,6 +272,322 @@ fn timed_waits(decode: &DecodeContext<NoDecodeState>, env: &mut ConcreteEnvironm
     assert_eq!(TIMED_REQUESTS.lock().unwrap().len(), 6);
 }
 
+fn chkfeat(decode: &DecodeContext<NoDecodeState>) {
+    let selector = gpr(16, 64);
+    for (implemented, gcs_enabled) in [(false, false), (false, true), (true, false), (true, true)] {
+        let bindings = Bindings::configured(128, 128, 0, 0, None)
+            .unwrap()
+            .with_chkfeat(ChkfeatState {
+                implemented,
+                gcs_enabled,
+            });
+        let mut env = ConcreteEnvironment::new().with_arm64_bindings(bindings);
+        for value in [0, 1, 0x8000_0000_0000_0003, u64::MAX] {
+            env.set_register(selector, BitVector::from_u64(value, 64).unwrap())
+                .unwrap();
+            let execution = execute(decode, &mut env, CHKFEAT);
+            assert!(matches!(
+                execution.completion,
+                Ok(ReferenceCompletion::Control(_))
+            ));
+            assert!(execution.outcome.state_delta.memory.is_empty());
+            let clear = implemented && gcs_enabled;
+            if !clear {
+                assert!(execution.outcome.state_delta.registers.is_empty());
+            }
+            let observed = env.register(selector).unwrap().low_u64();
+            assert_eq!(observed, value & !u64::from(clear));
+            println!("{observed:016x}");
+        }
+    }
+}
+
+fn expect_route(
+    decode: &DecodeContext<NoDecodeState>,
+    env: &mut ConcreteEnvironment,
+    word: u32,
+    expected: Option<(&str, Option<u64>)>,
+) {
+    let execution = execute(decode, env, word);
+    assert_eq!(execution.outcome.state_delta, StateDelta::default());
+    match (expected, execution.completion) {
+        (None, Ok(ReferenceCompletion::Control(_))) => {}
+        (Some((name, syndrome)), Ok(ReferenceCompletion::ArchitecturalExit(exit))) => {
+            assert_eq!(exit.kind.name, name, "{word:08x}");
+            assert_eq!(exit.kind.class, FaultClass::Fault);
+            let actual = execution.trace.iter().find_map(|event| match event {
+                ReferenceTraceEvent::FaultWithValue { kind, value } if *kind == exit.kind => {
+                    Some(value.low_u64())
+                }
+                _ => None,
+            });
+            assert_eq!(actual, syndrome, "{word:08x}");
+        }
+        (expected, completion) => panic!("{word:08x}: {expected:?}, {completion:?}"),
+    }
+}
+
+fn routing(decode: &DecodeContext<NoDecodeState>, env: &mut ConcreteEnvironment) {
+    const EL1: &str = "aarch64.hint.wfx.el1";
+    const EL2: &str = "aarch64.hint.wfx.el2";
+    const EL3: &str = "aarch64.hint.wfx.el3";
+    const UNDEFINED: &str = "aarch64.hint.wfx.undefined";
+    let both = TrapSettings {
+        enables: TrapEnables {
+            event: true,
+            interrupt: true,
+        },
+        event_delay: None,
+    };
+    let el2 = Hypervisor {
+        settings: both,
+        tge: false,
+    };
+    let el3 = Monitor {
+        settings: both,
+        debug: SecureDebug::Trap,
+    };
+    let controls = TrapControls {
+        current_el: El0,
+        os: both,
+        el2: Some(el2),
+        el3: Some(el3),
+        ..TrapControls::default()
+    };
+    env.arm64_hint_state_mut().unwrap().wait = WaitPolicy::Complete;
+    for (controls, result) in [
+        (controls, Some((EL1, Some(WFI_TRAP)))),
+        (
+            TrapControls {
+                el2: Some(Hypervisor { tge: true, ..el2 }),
+                ..controls
+            },
+            Some((EL2, Some(WFI_TRAP))),
+        ),
+        (
+            TrapControls {
+                el3: Some(Monitor {
+                    debug: SecureDebug::PriorityUndefined,
+                    ..el3
+                }),
+                ..controls
+            },
+            Some((UNDEFINED, None)),
+        ),
+        (
+            TrapControls {
+                el3: Some(Monitor {
+                    debug: SecureDebug::Undefined,
+                    ..el3
+                }),
+                ..controls
+            },
+            Some((EL1, Some(WFI_TRAP))),
+        ),
+        (
+            TrapControls {
+                current_el: El1,
+                ..controls
+            },
+            Some((EL2, Some(WFI_TRAP))),
+        ),
+        (
+            TrapControls {
+                in_host: true,
+                os: TrapSettings::default(),
+                el2: Some(Hypervisor { tge: true, ..el2 }),
+                ..controls
+            },
+            Some((EL3, Some(WFI_TRAP))),
+        ),
+        (
+            TrapControls {
+                current_el: El2,
+                ..controls
+            },
+            Some((EL3, Some(WFI_TRAP))),
+        ),
+        (
+            TrapControls {
+                current_el: El1,
+                el2: None,
+                el3: Some(Monitor {
+                    debug: SecureDebug::Undefined,
+                    ..el3
+                }),
+                ..controls
+            },
+            Some((UNDEFINED, None)),
+        ),
+        (
+            TrapControls {
+                current_el: El3,
+                ..controls
+            },
+            None,
+        ),
+        (
+            TrapControls {
+                os: TrapSettings::default(),
+                el2: None,
+                el3: None,
+                ..controls
+            },
+            None,
+        ),
+    ] {
+        env.arm64_hint_state_mut().unwrap().wait_traps = Some(TrapPolicy {
+            controls,
+            resolve_delay: None,
+        });
+        expect_route(decode, env, WFI, result);
+        expect_route(
+            decode,
+            env,
+            WFE,
+            result.map(|(name, syndrome)| (name, syndrome.map(|s| s | 1))),
+        );
+    }
+
+    let enables = TrapEnables {
+        event: true,
+        interrupt: false,
+    };
+    env.arm64_hint_state_mut().unwrap().wait_traps = Some(TrapPolicy {
+        controls: TrapControls {
+            os: TrapSettings {
+                enables,
+                event_delay: None,
+            },
+            el2: None,
+            el3: None,
+            ..controls
+        },
+        resolve_delay: None,
+    });
+    expect_route(decode, env, WFI, None);
+    expect_route(decode, env, WFE, Some((EL1, Some(WFE_TRAP))));
+    env.arm64_hint_state_mut().unwrap().wait = WaitPolicy::Resolve(trap);
+    assert!(execute(decode, env, WFI).completion.is_err());
+    env.arm64_hint_state_mut().unwrap().wait = WaitPolicy::Complete;
+
+    let os_delay = TwedDelay::from_field(1).unwrap();
+    assert_eq!(TwedDelay::from_field(15).unwrap().minimum_cycles(), 1 << 23);
+    assert!(TwedDelay::from_field(16).is_none());
+    let delayed = TrapControls {
+        os: TrapSettings {
+            event_delay: Some(os_delay),
+            ..both
+        },
+        el2: Some(Hypervisor {
+            settings: TrapSettings {
+                event_delay: TwedDelay::from_field(3),
+                ..both
+            },
+            tge: true,
+        }),
+        ..controls
+    };
+    env.arm64_hint_state_mut().unwrap().wait_traps = Some(TrapPolicy {
+        controls: delayed,
+        resolve_delay: None,
+    });
+    assert!(
+        execute(decode, env, WFE).completion.is_err(),
+        "enabled delay needs an owner"
+    );
+    let hints = env.arm64_hint_state_mut().unwrap();
+    hints.wait_traps.as_mut().unwrap().resolve_delay = Some(resolve_delay);
+    hints.timed_wait = Some(TimedWait {
+        counter: VirtualCounter::Snapshot(128),
+        resolve: None,
+        halted_as_nop: false,
+    });
+    hints.signal_event();
+    hints.set_interrupt_pending(true);
+    env.set_register(gpr(7, 64), BitVector::from_u64(u64::MAX, 64).unwrap())
+        .unwrap();
+
+    expect_route(decode, env, WFET | 7, None);
+    expect_route(decode, env, WFIT | 7, None);
+    env.arm64_hint_state_mut()
+        .unwrap()
+        .set_interrupt_pending(false);
+    expect_route(decode, env, WFET | 31, None);
+    expect_route(decode, env, WFIT | 7, Some((EL2, Some(0x07e0_00e6))));
+    assert!(DELAY_REQUESTS.lock().unwrap().is_empty());
+    expect_route(decode, env, WFE, Some((EL2, Some(WFE_TRAP))));
+    expect_route(decode, env, WFET | 7, Some((EL2, Some(0x07e0_00e7))));
+    {
+        let requests = DELAY_REQUESTS.lock().unwrap();
+        assert_eq!(
+            requests.as_slice(),
+            &[
+                DelayedTrapRequest {
+                    selected: WaitTrapTarget::El1,
+                    minimum_cycles: 512,
+                    timed: None
+                },
+                DelayedTrapRequest {
+                    selected: WaitTrapTarget::El1,
+                    minimum_cycles: 512,
+                    timed: Some(TimedWaitRequest {
+                        kind: WaitKind::Event,
+                        deadline: u64::MAX,
+                        counter: 128,
+                        register: 7,
+                        interrupt_pending: false,
+                    })
+                },
+            ]
+        );
+    }
+    DELAY_OUTCOME.store(1, Ordering::Relaxed);
+    expect_route(decode, env, WFE, None);
+    assert!(!env.arm64_hint_state_mut().unwrap().event_register());
+    DELAY_OUTCOME.store(2, Ordering::Relaxed);
+    env.arm64_hint_state_mut().unwrap().event_on_resume = EventOnResume::Retain;
+    expect_route(decode, env, WFE, None);
+    assert!(env.arm64_hint_state_mut().unwrap().event_register());
+    expect_route(decode, env, WFE, None);
+    assert!(!env.arm64_hint_state_mut().unwrap().event_register());
+    assert_eq!(DELAY_REQUESTS.lock().unwrap().len(), 4);
+
+    DELAY_OUTCOME.store(0, Ordering::Relaxed);
+    env.arm64_hint_state_mut()
+        .unwrap()
+        .wait_traps
+        .as_mut()
+        .unwrap()
+        .controls = TrapControls {
+        el3: Some(Monitor {
+            settings: TrapSettings {
+                event_delay: TwedDelay::from_field(2),
+                ..both
+            },
+            debug: SecureDebug::PriorityUndefined,
+        }),
+        ..delayed
+    };
+    expect_route(decode, env, WFE, Some((UNDEFINED, None)));
+    assert_eq!(
+        DELAY_REQUESTS.lock().unwrap().last().unwrap().selected,
+        WaitTrapTarget::El3
+    );
+    assert_eq!(
+        DELAY_REQUESTS
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .minimum_cycles,
+        1024
+    );
+    println!(
+        "WFx native: trap priority, direct and redirected syndromes, delay and fast paths passed"
+    );
+}
+
 fn main() {
     let limits = ResourceLimits::STANDARD;
     let features = EnabledFeatures::try_from_iter(
@@ -264,6 +598,11 @@ fn main() {
     let decode =
         DecodeContext::for_manifest(&ARM64_MANIFEST, A64, features, NoDecodeState, &limits)
             .unwrap();
+    let mode = std::env::args().nth(1);
+    if mode.as_deref() == Some("--chkfeat") {
+        chkfeat(&decode);
+        return;
+    }
     let mut guest = State::default();
     let mut hints = HintState::default();
     hints.wait = WaitPolicy::Resolve(trap);
@@ -273,8 +612,12 @@ fn main() {
         .with_arm64_bindings(Bindings::configured(128, 128, 0, 0, None).unwrap())
         .with_arm64_services(guest);
 
-    if std::env::args().nth(1).as_deref() == Some("--timed") {
+    if mode.as_deref() == Some("--timed") {
         timed_waits(&decode, &mut env);
+        return;
+    }
+    if mode.as_deref() == Some("--routing") {
+        routing(&decode, &mut env);
         return;
     }
 

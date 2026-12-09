@@ -11,8 +11,10 @@ mod atomic_extra;
 mod base_integer_extra;
 pub(crate) mod base_system;
 pub mod bfloat;
+pub mod bti;
 mod conditional_fault;
 pub mod coverage;
+pub(crate) mod daif;
 #[cfg(feature = "arm64")]
 pub mod decode;
 #[cfg(feature = "arm64")]
@@ -37,9 +39,11 @@ pub mod fp_round;
 pub mod fp_scale;
 pub mod fp_sign;
 pub mod fp_values;
+pub mod gcs;
 pub mod guest;
+pub mod instruction_exception;
 pub mod limited_order;
-mod ls64;
+pub(crate) mod ls64;
 mod lse_pair;
 pub mod manifest;
 mod memory_pair_extra;
@@ -49,11 +53,13 @@ pub mod native_fp;
 pub mod ordering;
 pub(crate) mod ordinary_memory;
 pub mod pair_memory;
-mod pauth;
+pub mod pauth;
 mod pointer;
 pub mod programs;
 pub mod rcpc;
 pub mod rcw;
+pub mod stack_control;
+pub(crate) mod rcw_masks;
 pub mod regmap;
 pub mod release_acquire;
 pub mod release_scope;
@@ -97,6 +103,7 @@ mod system_extra;
 pub mod table;
 pub mod tindex;
 pub mod tlbi;
+pub mod tme;
 #[cfg(all(test, feature = "arm64"))]
 mod undefined_tests;
 pub mod unprivileged;
@@ -107,9 +114,10 @@ pub mod vector_state;
 
 pub use manifest::{
     profile_of, A64, ARM64_ARCHITECTURE_PROFILES, ARM64_FEATURE_CFLT, ARM64_FEATURE_CPA,
-    ARM64_FEATURE_FLAGM, ARM64_FEATURE_FLAGM2, ARM64_FEATURE_HINTE, ARM64_FEATURE_LRCPC,
+    ARM64_FEATURE_FLAGM, ARM64_FEATURE_FLAGM2, ARM64_FEATURE_GCS, ARM64_FEATURE_HINTE, ARM64_FEATURE_LRCPC,
     ARM64_FEATURE_LRCPC2, ARM64_FEATURE_LRCPC3, ARM64_FEATURE_LSC64B, ARM64_FEATURE_LSCP,
-    ARM64_FEATURE_PAUTH_LR, ARM64_FEATURE_PCDPHINT, ARM64_FEATURE_SVE_LRCPC, ARM64_FEATURE_XS,
+    ARM64_FEATURE_PAUTH_LR, ARM64_FEATURE_PCDPHINT, ARM64_FEATURE_RPRFM, ARM64_FEATURE_SVE_LRCPC,
+    ARM64_FEATURE_XS,
     ARM64_MANIFEST, ARM64_PROFILE_BASE, ARM64_PROFILE_BF16, ARM64_PROFILE_COMPLEX,
     ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT, ARM64_PROFILE_FIXED_WIDTH_SIMD,
     ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE, ARM64_PROFILE_OTHER_EXTENSION,
@@ -154,8 +162,45 @@ pub fn lift_with_limits<E: IrEmitter>(
     let entry = &audited_entry;
     let mut insn = ValidatedInsn::new(ctx.arch, ctx.mode, &ctx.profile, insn, limits)?;
     insn.validate_lift_addresses(ctx.insn_va, ctx.next_va)?;
+    if entry.mnemonic == "RPRFM" && !insn.aarch64_rprfm_implemented() {
+        let program = programs::program_for("NOP").expect("A64 NOP program");
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = gcs::branch_program(&mut insn, entry.mnemonic, ctx.arch, &ctx.profile, limits)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+
+    #[cfg(feature = "arm64")]
+    if let Some(program) = pauth::gcs_program(&insn, entry.mnemonic)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+
     if ordinary_memory::unallocated_prefetch(entry.mnemonic, &insn) {
         let program = programs::program_for("NOP").expect("A64 NOP program");
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = gcs::exception_registers::program(&insn, entry.mnemonic)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = gcs::pointer_registers::program(&insn, entry.mnemonic)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = daif::program(entry.mnemonic, &insn)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = stack_control::program(entry.mnemonic, &insn)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = apple::apflg::program(entry.mnemonic, &insn)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = apple::afpcr::program(entry.mnemonic, &insn)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = rcw_masks::program(entry.mnemonic, &insn)? {
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
+    if let Some(program) = programs::state_register_program(entry.mnemonic, &insn) {
         return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
     }
     if let Some((access, word)) = limited_order::instruction_for(entry.mnemonic, &insn) {
@@ -185,10 +230,30 @@ pub fn lift_with_limits<E: IrEmitter>(
         .register_file
         .bank_of(regmap::scalable_vector(0).id)
         .is_some_and(|bank| bank.widths.contains(&sve::MAX_VL_BITS));
+    let apple_fp = apple::afp_fmul::program(entry.mnemonic, &insn)?;
+    let apple_fp = match apple_fp {
+        Some(program) => Some(program),
+        None => apple::afp_minmax::program(entry.mnemonic, &insn)?,
+    };
+    let apple_fp = match apple_fp {
+        Some(program) => Some(program),
+        None => apple::prsv::program(entry.mnemonic, &insn)?,
+    };
+    if let Some(program) = apple_fp {
+        let program = if vector_overlap {
+            programs::neon_vector_state::vector_overlap(program, &insn, entry.mnemonic)
+                .unwrap_or(program)
+        } else {
+            program
+        };
+        return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+    }
     #[cfg(feature = "arm64")]
     if let Some(program) = scalable::program_for_view(&insn, vector_overlap) {
         let mut scalable_entry = *entry;
-        scalable_entry.fidelity = sve_integer::program_fidelity(program);
+        if !apple::system::is_mnemonic(entry.mnemonic) {
+            scalable_entry.fidelity = sve_integer::program_fidelity(program);
+        }
         return architectura_core::run_program_with_limits(
             program,
             ctx,
@@ -240,16 +305,28 @@ pub fn lift_with_limits<E: IrEmitter>(
     // operation; their scalar forms take the generated `<MNEMONIC>.extended` /
     // `<MNEMONIC>.shifted` routes, never the immediate/vector body of the row.
     if insn.vector_shape().is_none() {
+        let apflg = insn
+            .aarch64_apple_apflg_implemented()
+            .then(|| programs::apple_apflg_program(entry.mnemonic))
+            .flatten();
         if let Some(extension) = insn.operand_register_extension(2)
             && let Some(program) = programs::extended_register_program_for(entry.mnemonic)
         {
             validate_extended_register_form(ctx, &insn, entry.mnemonic, extension)?;
             return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
         }
-        if insn.operand_register_shift(2).is_some()
+        if let Some(shift) = insn.operand_register_shift(2)
             && let Some(program) = programs::shifted_register_program_for(entry.mnemonic)
         {
             validate_modified_register_operands(&insn)?;
+            let program = if shift.amount == 0 {
+                apflg.unwrap_or(program)
+            } else {
+                program
+            };
+            return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
+        }
+        if let Some(program) = apflg {
             return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
         }
     }

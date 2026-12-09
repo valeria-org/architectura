@@ -2,9 +2,9 @@ language asem 1.0;
 module arm64.sve_mem_prefetch;
 import "sve_common.asem";
 // SVE PRFB/PRFH/PRFW/PRFD (scalar+imm MUL VL, scalar+scalar, scalar+vector
-// gather, vector+imm). Arm 2026-03 pseudocode: Hint_Prefetch per active
+// gather, vector+imm). Arm 2026-09 pseudocode: Hint_Prefetch per active
 // element; no architectural data load or alignment check is performed.
-// https://www.scs.stanford.edu/~zyedidia/arm64/sveindex.html
+// https://support.arm.com/documentation/ddi0487/md/-Part-C-The-AArch64-Instruction-Set/-Chapter-C3-A64-Instruction-Set-Overview/-C3-3-Loads-and-stores---SVE--SVE2
 // Each active lane passes (active, address, prfop<3:0>) to an explicit
 // cache-visible prefetch hint; an inactive lane performs no hint.
 // Inputs active:u1, address:u64, exact hint:u4. True active implements
@@ -15,7 +15,7 @@ opaque intrinsic prefetch_hint {
     identity: "aarch64.sve.prefetch.hint";
     revision: 0;
     reason: architecture_intrinsic;
-    inputs: ();
+    inputs: (predicate, address, value);
     outputs: ();
     default_output: value defined;
     registers: ();
@@ -51,14 +51,16 @@ opaque intrinsic prefetch_hint {
 }
 
 // One template for every SVE prefetch form. Parameters: gather (vector
-// offsets or bases; also the vector-length query selector), scaled_vl
+// offsets or bases), scaled_vl
 // (scalar + imm MUL VL), scaled_index (scalar + LSL-scaled scalar),
 // vector_base (vector + imm), offset_bits (element / offset lane width),
 // bytes (the prefetched element size), stride (offset_bits / 8, the
 // predicate bit stride), lanes (2048 / offset_bits), narrow and signed (a
 // UXTW/SXTW 32-bit offset).
 template prefetch(gather: width, scaled_vl: width, scaled_index: width, vector_base: width, offset_bits: width, bytes: width, stride: width, lanes: width, narrow: width, signed: width) @no_hoist @identity("aarch64.sve.prefetch") {
-    let access = const gather : bits<8>;
+    // Contiguous forms use CheckSVEEnabled (SVE or SME). Gather forms
+    // require FEAT_SVE before CheckNonStreamingSVEEnabled.
+    let access = const mul(gather, 14) : bits<8>;
     expand sve_vl_query(access) -> (vl);
     let elements = const offset_bits : bits<16>;
     let elements = binop udiv(vl, elements) : bits<16>;

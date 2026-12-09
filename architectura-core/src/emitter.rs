@@ -1099,6 +1099,12 @@ pub trait IrEmitter {
         ))
     }
 
+    /// Admit a resolved fence. Backends with only the common fence
+    /// capability retain their existing contract.
+    fn preflight_fence_request(&self, _request: &FenceRequest) -> Result<(), crate::BackendCapabilityError> {
+        self.preflight_fence_contract()
+    }
+
     /// Admit clearing one local reservation monitor in the current execution
     /// context. This changes monitor state without a byte access or a barrier.
     /// A successful backend must retain the named monitor effect exactly.

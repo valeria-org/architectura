@@ -17,8 +17,8 @@ module arm64.memext_rcw;
 // lease, arbitrary NZCV, arbitrary read result; every output is N bits (64 or
 // 128). Control bits: 0 commit registers; 1 numeric/finish active;
 // 2 ProtectionEnabled; 3 WRITEFAILEDRCWCAS choice; 4 overlap UNKNOWN return;
-// 6 BigEndian. Checks THE and D128 iff N = 128, pair overlap alternatives,
-// then SP alignment/translation in published order. Equal-destination NOP:
+// 6 BigEndian. Checks THE and effective descriptor width, pair overlap
+// alternatives, then SP alignment and data alignment before translation. Equal-destination NOP:
 // bits 0/1 = 0; UNDEF faults before access. Non-WB-shareable Atomic_NOP:
 // bit 0 = 1, bit 1 = 0 and arbitrary NZCV/data. Otherwise bits 0/1 = 1. The
 // normal old value is the endian-decoded atomic read; the lease holds the
@@ -257,15 +257,16 @@ template rcw(w: width, pair: width, cas: width, clr: width, set: width, soft: wi
     let nzcv = vec_insert(nzcv, fail, 2);
     let nzcv = vec_insert(nzcv, soft_pass, 1);
 
-    // A failed compare reports NZCV = 0b1010; Rt is written when the check
-    // passes (NZCV = 0b0010) or WRITEFAILEDRCWCAS chooses to write anyway.
+    // A failed compare reports NZCV = 0b1010. On any failure the optional
+    // writeback restores the observed value (Arm erratum R24849).
     let k4 = const 10 : bits<4>;
     let nzcv = select(compare_fail, k4, nzcv);
     let k4 = const 2 : bits<4>;
-    let require_write = cmp eq(nzcv, k4);
-    let require_write = binop or(require_write, write_fail_choice) : bits<1>;
+    let accepted = cmp eq(nzcv, k4);
+    let write_value = select(accepted, candidate, old);
+    let require_write = binop or(accepted, write_fail_choice) : bits<1>;
     let require_write = binop and(require_write, active) : bits<1>;
-    opaque () = rcw_finish(word, lease, candidate, require_write, active, nzcv) : bits<w>;
+    opaque () = rcw_finish(word, lease, write_value, require_write, active, nzcv) : bits<w>;
 
     // An inactive (Atomic_NOP) access returns arbitrary NZCV and data; an
     // overlap UNKNOWN return replaces the old value.

@@ -61,6 +61,8 @@ pub enum AccessKind {
     Expand = 12,
     /// BDEP, BEXT and BGRP require FEAT_SVE_BitPerm.
     BitPermute = 13,
+    /// Gather PRFB/PRFH/PRFW/PRFD require FEAT_SVE before checking access.
+    PrefetchGather = 14,
 }
 impl TryFrom<u8> for AccessKind {
     type Error = ScalableStateError;
@@ -80,6 +82,7 @@ impl TryFrom<u8> for AccessKind {
             11 => Ok(Self::CompactNarrow),
             12 => Ok(Self::Expand),
             13 => Ok(Self::BitPermute),
+            14 => Ok(Self::PrefetchGather),
             _ => Err(ScalableStateError::InvalidAccessKind),
         }
     }
@@ -147,6 +150,8 @@ impl ScalableState {
     ) -> Result<VectorLength, ScalableStateError> {
         let kind = match kind {
             AccessKind::BitPermute => return Err(ScalableStateError::FeatureUnavailable),
+            AccessKind::PrefetchGather if self.sve_implemented => AccessKind::NonStreaming,
+            AccessKind::PrefetchGather => return Err(ScalableStateError::FeatureUnavailable),
             AccessKind::Compact | AccessKind::CompactNarrow | AccessKind::Expand => {
                 if self.sme2p2_implemented {
                     AccessKind::Current

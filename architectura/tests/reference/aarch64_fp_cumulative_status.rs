@@ -4,6 +4,8 @@
 //! FP-state boundary, exactly as the C API machine resolves it.
 #![cfg(feature = "arm64-guest")]
 
+#[path = "fixtures/arm64_fp_state.rs"]
+mod arm64_fp_state;
 use architectura::arm64::guest::Bindings;
 use architectura::arm64::{profile_of, programs, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS};
 use architectura::reference::{
@@ -106,6 +108,7 @@ fn run(
             )
             .unwrap();
     }
+    arm64_fp_state::initialize(&mut environment);
     let program = programs::program_for(mnemonic).expect("live AArch64 program");
     let entry = ARM64_SEMANTICS
         .iter()
@@ -150,7 +153,7 @@ fn value(environment: &ConcreteEnvironment, register: RegisterDesc) -> u128 {
 fn fsqrt_of_two_is_inexact() {
     let insn = scalar(vec![vreg(0, 32), vreg(1, 32)]);
     let environment = run("FSQRT", &insn, 0, &[(vreg(1, 32), 0x4000_0000)]);
-    assert_eq!(value(&environment, vreg(0, 32)), 0x3fb5_04f3);
+    assert_eq!(value(&environment, vreg(0, 128)), 0x3fb5_04f3);
     assert_eq!(fpsr(&environment), QC | IXC);
 }
 
@@ -207,7 +210,7 @@ fn fmadd_flushes_a_denormal_input_under_fz_with_idc() {
         ],
     );
     // 0 * 1 + 1 after flushing is exact: IDC is the only exception.
-    assert_eq!(value(&environment, vreg(0, 32)), 0x3f80_0000);
+    assert_eq!(value(&environment, vreg(0, 128)), 0x3f80_0000);
     assert_eq!(fpsr(&environment), QC | IDC);
 }
 
@@ -221,13 +224,13 @@ fn fabd_scvtf_and_fcvt_accumulate_their_rounding_exceptions() {
         0,
         &[(vreg(1, 32), 0x3f80_0000), (vreg(2, 32), 0x3080_0000)],
     );
-    assert_eq!(value(&environment, vreg(0, 32)), 0x3f80_0000);
+    assert_eq!(value(&environment, vreg(0, 128)), 0x3f80_0000);
     assert_eq!(fpsr(&environment), QC | IXC);
 
     // 2^24 + 1 is not representable in binary32.
     let insn = scalar(vec![vreg(0, 32), gpr(1, 32)]);
     let environment = run("SCVTF", &insn, 0, &[(gpr(1, 32), 0x0100_0001)]);
-    assert_eq!(value(&environment, vreg(0, 32)), 0x4b80_0000);
+    assert_eq!(value(&environment, vreg(0, 128)), 0x4b80_0000);
     assert_eq!(fpsr(&environment), QC | IXC);
 
     // Narrowing 1e300 to binary32 overflows to +infinity.
@@ -238,7 +241,7 @@ fn fabd_scvtf_and_fcvt_accumulate_their_rounding_exceptions() {
         0,
         &[(vreg(1, 64), 1e300_f64.to_bits().into())],
     );
-    assert_eq!(value(&environment, vreg(0, 32)), 0x7f80_0000);
+    assert_eq!(value(&environment, vreg(0, 128)), 0x7f80_0000);
     assert_eq!(fpsr(&environment), QC | OFC | IXC);
 }
 
