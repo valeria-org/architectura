@@ -73,11 +73,12 @@ fn masked_shift(op: BinOp) -> String {
 
 #[test]
 fn bmi2_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/bmi2_shift.asem"))
-        .expect("read bmi2_shift.asem");
-    let generated = architectura_lang::compile_to_rust("bmi2_shift.asem", &source)
-        .unwrap_or_else(|d| panic!("bmi2_shift.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/bmi2_shift.asem");
+    let source = std::fs::read_to_string(&path).expect("read bmi2_shift.asem");
+    let loader = architectura_lang::FileLoader::new("bmi2_shift.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("bmi2_shift.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("bmi2_shift.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -86,13 +87,18 @@ fn bmi2_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_program_is_the_masked_shift_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/bmi2_shift.asem")).unwrap();
+fn vex_programs_have_the_masked_shift_structure() {
+    let path = repo_root().join("architectura/semantics/x86/bmi2_shift.asem");
+    let source = std::fs::read_to_string(&path).expect("read bmi2_shift.asem");
+    let loader = architectura_lang::FileLoader::new("bmi2_shift.asem", &path);
     // Compiling already ran the canonical verifier (SemProgramBuilder::finish).
-    let unit = architectura_lang::compile("bmi2_shift.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let unit = architectura_lang::compile_with_loader(
+        "bmi2_shift.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
 
     for (route, op) in [
         ("RORX", BinOp::Ror),
@@ -112,5 +118,14 @@ fn each_program_is_the_masked_shift_structure() {
             "{route} is not the expected masked-shift structure"
         );
     }
-    assert_eq!(unit.programs.len(), 4);
+    let mut routes: Vec<_> = unit
+        .programs
+        .iter()
+        .map(|program| program.route.as_str())
+        .collect();
+    routes.sort_unstable();
+    assert_eq!(
+        routes,
+        ["APX_RORX", "APX_SARX", "APX_SHLX", "APX_SHRX", "RORX", "SARX", "SHLX", "SHRX"]
+    );
 }

@@ -15,19 +15,21 @@
 
 use std::path::PathBuf;
 
-fn repo_root() -> PathBuf {
+use architectura_lang::{FileLoader, RegisterEnv};
+
+fn source_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("archsem-lang is a direct workspace member")
-        .to_path_buf()
+        .expect("architectura-lang is a direct workspace member")
+        .join("architectura/semantics/x86/tbm.asem")
 }
 
 #[test]
 fn tbm_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/tbm.asem"))
-        .expect("read tbm.asem");
-    let generated = architectura_lang::compile_to_rust("tbm.asem", &source)
+    let path = source_path();
+    let source = std::fs::read_to_string(&path).expect("read tbm.asem");
+    let loader = FileLoader::new("tbm.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("tbm.asem", &source, &loader)
         .unwrap_or_else(|diagnostics| panic!("tbm.asem must compile:\n{}", diagnostics.render()));
     assert!(
         !generated.trim().is_empty(),
@@ -37,11 +39,14 @@ fn tbm_asem_reproduces_checked_in_module() {
 
 #[test]
 fn tbm_still_defines_exactly_nine_programs() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/tbm.asem"))
-        .expect("read tbm.asem");
-    let unit = architectura_lang::compile("tbm.asem", &source)
-        .unwrap_or_else(|diagnostics| panic!("tbm.asem must compile:\n{}", diagnostics.render()));
+    let path = source_path();
+    let source = std::fs::read_to_string(&path).expect("read tbm.asem");
+    let loader = FileLoader::new("tbm.asem", &path);
+    let unit =
+        architectura_lang::compile_with_loader("tbm.asem", &source, &RegisterEnv::new(), &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!("tbm.asem must compile:\n{}", diagnostics.render())
+            });
 
     let mut routes: Vec<&str> = unit
         .programs

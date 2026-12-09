@@ -140,52 +140,55 @@ fn matrix_routes_keep_tile_dataflow_and_hidden_configuration_contract() {
 #[test]
 fn tile_memory_routes_preserve_address_data_events_and_alias() {
     let unit = compiled();
-    // Includes the AMX-COMPLEX TCMMIMFP16PS/TCMMRLFP16PS routes.
-    assert_eq!(unit.programs.len(), 15);
+    assert_eq!(unit.programs.len(), 24);
 
-    let tile_load = route(&unit, "TILELOADD");
-    let tile_load_alias = route(&unit, "TILELOADDT1");
-    assert_eq!(
-        format!("{:?}", tile_load.program.ops()),
-        format!("{:?}", tile_load_alias.program.ops())
-    );
+    for prefix in ["", "APX_"] {
+        let transfer_ops = |name| route(&unit, &format!("{prefix}{name}")).program.ops();
+        let load_ops = transfer_ops("TILELOADD");
+        for alias in ["TILELOADDT1", "TILELOADDRS", "TILELOADDRST1"] {
+            assert_eq!(
+                format!("{load_ops:?}"),
+                format!("{:?}", transfer_ops(alias)),
+                "{prefix}{alias} shares the same tile-load stream"
+            );
+        }
 
-    let load_ops = tile_load.program.ops();
-    assert_region_start_and_stride(load_ops, 1);
-    assert!(contains_op(load_ops, &|op| matches!(
-        op,
-        MicroOpRef::LoadLinear { cond: Some(_), .. }
-    )));
-    assert!(load_ops
-        .iter()
-        .any(|op| matches!(op, MicroOpRef::WriteOp { op: 0, .. })));
+        assert_region_start_and_stride(load_ops, 1);
+        assert!(contains_op(load_ops, &|op| matches!(
+            op,
+            MicroOpRef::LoadLinear { cond: Some(_), .. }
+        )));
+        assert!(load_ops
+            .iter()
+            .any(|op| matches!(op, MicroOpRef::WriteOp { op: 0, .. })));
 
-    let store_ops = route(&unit, "TILESTORED").program.ops();
-    assert_region_start_and_stride(store_ops, 0);
-    assert!(store_ops
-        .iter()
-        .any(|op| matches!(op, MicroOpRef::ReadOp { op: 1, .. })));
-    assert!(contains_op(store_ops, &|op| matches!(
-        op,
-        MicroOpRef::StoreLinear { cond: Some(_), .. }
-    )));
+        let store_ops = transfer_ops("TILESTORED");
+        assert_region_start_and_stride(store_ops, 0);
+        assert!(store_ops
+            .iter()
+            .any(|op| matches!(op, MicroOpRef::ReadOp { op: 1, .. })));
+        assert!(contains_op(store_ops, &|op| matches!(
+            op,
+            MicroOpRef::StoreLinear { cond: Some(_), .. }
+        )));
 
-    for ops in [load_ops, store_ops] {
-        assert!(matches!(
-            ops[0],
-            MicroOpRef::Transaction {
-                model: TransactionModel::Progressive
-            }
-        ));
-        assert!(matches!(
-            ops[1],
-            MicroOpRef::Progress {
-                model: ProgressModel::CanonicalPrefix
-            }
-        ));
-        assert!(contains_op(ops, &|op| matches!(op, MicroOpRef::Commit)));
-        assert!(writes_register(ops, TILECFG, 512));
-        assert_fallthrough(ops.last().expect("tile transfer has operations"));
+        for ops in [load_ops, store_ops] {
+            assert!(matches!(
+                ops[0],
+                MicroOpRef::Transaction {
+                    model: TransactionModel::Progressive
+                }
+            ));
+            assert!(matches!(
+                ops[1],
+                MicroOpRef::Progress {
+                    model: ProgressModel::CanonicalPrefix
+                }
+            ));
+            assert!(contains_op(ops, &|op| matches!(op, MicroOpRef::Commit)));
+            assert!(writes_register(ops, TILECFG, 512));
+            assert_fallthrough(ops.last().expect("tile transfer has operations"));
+        }
     }
 }
 
@@ -227,31 +230,40 @@ fn config_and_release_routes_keep_state_and_fault_contracts_explicit() {
     assert!(writes_register(ops, TILECFG, 512));
     assert_fallthrough(ops.last().expect("TILEZERO has operations"));
 
-    let load_ops = route(&unit, "LDTILECFG").program.ops();
-    assert!(load_ops.iter().any(|op| matches!(
-        op,
-        MicroOpRef::ReadOp {
-            op: 0,
-            w: ImmExprRef::Lit(512),
-            ..
-        }
-    )));
-    assert!(load_ops
-        .iter()
-        .any(|op| matches!(op, MicroOpRef::TrapIfCode { kind, .. } if kind.name == "#GP")));
+    for name in ["LDTILECFG", "APX_LDTILECFG"] {
+        let load_ops = route(&unit, name).program.ops();
+        let image_read = load_ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    MicroOpRef::LoadLinear {
+                        cond: None,
+                        w: ImmExprRef::Lit(512),
+                        ..
+                    }
+                )
+            })
+            .expect("a 512-bit configuration image load");
+        assert!(load_ops[image_read + 1..]
+            .iter()
+            .any(|op| matches!(op, MicroOpRef::TrapIfCode { kind, .. } if kind.name == "#GP")));
+    }
 
-    let store_ops = route(&unit, "STTILECFG").program.ops();
-    assert!(store_ops.iter().any(|op| matches!(
-        op, MicroOpRef::ReadReg { reg: RegRef::Named(reg), w: ImmExprRef::Lit(512), .. }
-            if reg.cid == TILECFG
-    )));
-    assert!(store_ops
-        .iter()
-        .any(|op| matches!(op, MicroOpRef::WriteOp { op: 0, .. })));
-    assert_fallthrough(store_ops.last().expect("STTILECFG has operations"));
+    for name in ["STTILECFG", "APX_STTILECFG"] {
+        let store_ops = route(&unit, name).program.ops();
+        assert!(store_ops.iter().any(|op| matches!(
+            op, MicroOpRef::ReadReg { reg: RegRef::Named(reg), w: ImmExprRef::Lit(512), .. }
+                if reg.cid == TILECFG
+        )));
+        assert!(store_ops
+            .iter()
+            .any(|op| matches!(op, MicroOpRef::StoreLinear { cond: None, .. })));
+        assert_fallthrough(store_ops.last().expect("STTILECFG has operations"));
+    }
 
-    let release_ops = route(&unit, "TILERELEASE").program.ops();
-    for ops in [load_ops, release_ops] {
+    for name in ["LDTILECFG", "APX_LDTILECFG", "TILERELEASE"] {
+        let ops = route(&unit, name).program.ops();
         assert!(writes_register(ops, TILECFG, 512));
         for tile in TMM_BASE..TMM_BASE + 8 {
             assert!(writes_register(ops, tile, 8192));

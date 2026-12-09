@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use architectura_core::vm::{BuildPred, ImmExprRef, MicroOpRef};
+use architectura_core::vm::{BuildPred, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{
     ChoiceKinds, DeterminismClass, FidelityReasons, OpaqueControlBehavior, OpaqueFaultBehavior,
     OpaqueInputRole, OpaqueMemoryBehavior, OpaqueReasonCode, OpaqueRegisterEffectKind,
@@ -122,6 +122,34 @@ fn contains(ops: &[MicroOpRef<'_>], predicate: &dyn Fn(&MicroOpRef<'_>) -> bool)
                 _ => false,
             }
     })
+}
+
+fn assert_legacy_estimate_special_cases(ops: &[MicroOpRef<'_>], name: &str) {
+    // The provider supplies the estimate for ordinary inputs. The DSL uses
+    // binary32 thresholds to select the zero/subnormal and NaN responses.
+    for (value, purpose) in [(0x0080_0000, "minimum normal"), (0x7f80_0000, "infinity")] {
+        assert!(
+            contains(ops, &|op| matches!(
+                op,
+                MicroOpRef::Const { val: ImmExprRef::Lit(actual), w: ImmExprRef::Lit(32), .. }
+                    if *actual == value
+            )),
+            "{name}: {purpose} threshold"
+        );
+    }
+    assert!(
+        contains(ops, &|op| matches!(op, MicroOpRef::Select { .. })),
+        "{name}: select special-case result"
+    );
+    assert!(
+        !contains(ops, &|op| matches!(
+            op,
+            MicroOpRef::ReadReg { reg: RegRef::Named(reg), .. }
+                | MicroOpRef::WriteReg { reg: RegRef::Named(reg), .. }
+                | MicroOpRef::WriteRegCond { reg: RegRef::Named(reg), .. } if reg.cid == 512
+        )),
+        "{name}: special cases are independent of MXCSR"
+    );
 }
 
 /// The intrinsics whose SDM page lists a non-empty "SIMD Floating-Point
@@ -456,11 +484,18 @@ fn all_special_routes_preserve_native_shape_and_exact_contracts() {
         ("VRCPPS", "x86.rcpps"),
         ("VRSQRTPS", "x86.rsqrtps"),
     ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 2, "{name} slots");
-        assert_eq!(program.program.ops().len(), 4, "{name} op count");
-        assert!(has_masked_write(program.program.ops()), "{name} mask write");
-        assert_opaque(opaque(program.program.ops()), identity, true);
+        let ops = route(&unit, name).program.ops();
+        assert!(has_masked_write(ops), "{name} packed write");
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                MicroOpRef::Unroll { body, .. }
+                    if body.iter().any(|op| matches!(op, MicroOpRef::VInsert { .. }))
+            )),
+            "{name} applies the special cases per lane"
+        );
+        assert_legacy_estimate_special_cases(ops, name);
+        assert_opaque(opaque(ops), identity, true);
     }
 
     for (name, identity) in [
@@ -469,14 +504,21 @@ fn all_special_routes_preserve_native_shape_and_exact_contracts() {
         ("VRCPSS", "x86.rcpss"),
         ("VRSQRTSS", "x86.rsqrtss"),
     ] {
-        let program = route(&unit, name);
-        assert_eq!(program.program.slot_count(), 5, "{name} slots");
-        assert_eq!(program.program.ops().len(), 7, "{name} op count");
+        let ops = route(&unit, name).program.ops();
+        assert!(!has_mask_read(ops), "{name} has no EVEX mask");
+        assert!(has_write(ops), "{name} scalar write");
         assert!(
-            !has_mask_read(program.program.ops()),
-            "{name} has no EVEX mask"
+            ops.iter().any(|op| matches!(
+                op,
+                MicroOpRef::VInsert {
+                    lane: ImmExprRef::Lit(0),
+                    ..
+                }
+            )),
+            "{name} inserts only lane zero"
         );
-        assert_opaque(opaque(program.program.ops()), identity, true);
+        assert_legacy_estimate_special_cases(ops, name);
+        assert_opaque(opaque(ops), identity, true);
     }
 
     // VRCP14/VRSQRT14: exact programs. No opaque boundary anywhere (lane

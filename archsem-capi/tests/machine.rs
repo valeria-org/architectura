@@ -2231,14 +2231,23 @@ fn opaque_operations_run_through_the_callers_handler() {
         )
     };
     let outcome = machine.step();
-    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    println!(
-        "cpuid intrinsic: {}; rax={:#x}",
-        seen[0],
-        machine.get("rax")
+    assert_eq!(outcome.exit, abi::EXIT_BOUNDARY, "{outcome:?}");
+    assert!(
+        outcome
+            .detail
+            .contains("ordering requires a memory-model adapter"),
+        "{outcome:?}"
     );
-    assert_ne!(machine.get("rax") & 0xffff_0000, 0);
+    assert_eq!(seen, ["x86.cpuid"]);
+    assert_eq!(machine.pc(), 0x1000);
+    assert_eq!(machine.get("rbx"), 0);
+
+    machine.load(0x2000, &[0x0f, 0x33]); // rdpmc
+    let outcome = machine.step();
+    assert_eq!(outcome.exit, abi::EXIT_NEXT, "{outcome:?}");
+    assert_eq!(seen, ["x86.cpuid", "x86.rdpmc"]);
+    assert_eq!(machine.get("rax"), 0x4141_0000);
+    assert_eq!(machine.get("rdx"), 0);
 }
 
 #[test]

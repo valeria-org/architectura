@@ -205,7 +205,9 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             diagnostics.render()
         )
     });
-    assert_eq!(unit.programs.len(), 44);
+    assert_eq!(unit.programs.len(), 46);
+    route(&unit, "APX_INVEPT");
+    route(&unit, "APX_INVVPID");
     route(&unit, "VMXON.arch");
     route(&unit, "VMXOFF.arch");
     route(&unit, "VMCALL.arch");
@@ -329,7 +331,7 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
         (
             "VMWRITE",
             "x86.vmwrite",
-            11,
+            10,
             &[0, 1][..],
             &[2][..],
             OpaqueControlBehavior::FallThrough,

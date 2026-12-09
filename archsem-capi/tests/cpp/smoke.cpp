@@ -329,27 +329,53 @@ void machine() {
     cpu.set_opaque([&](const archsem::OpaqueCall &call,
                        std::vector<std::vector<std::uint64_t>> &outputs) {
         seen = std::string(call.name);
-        for (auto &output : outputs) output[0] = 0x47656e75; // "Genu"
+        if (call.name == "x86.cpuid") {
+            CHECK(outputs.size() == 4);
+            for (auto &output : outputs) output[0] = 0x47656e75; // "Genu"
+        } else {
+            CHECK(call.name == "x86.rdpmc" && outputs.size() == 1);
+            outputs[0][0] = 0x0123456789abcdefull;
+        }
         return true;
     });
     const std::uint8_t cpuid[] = {0x0f, 0xa2};
     cpu.load(0x1000, cpuid);
-    CHECK(cpu.step(lifter).ok());
+    archsem::ExecutionResult serialized = cpu.step(lifter);
+    CHECK(serialized.exit == archsem::Exit::Boundary);
+    CHECK(serialized.detail.find("ordering requires a memory-model adapter") != std::string::npos);
     CHECK(seen == "x86.cpuid");
+    CHECK(cpu.pc() == 0x1000 && cpu.get("ebx") == 0);
+
+    const std::uint8_t rdpmc[] = {0x0f, 0x33};
+    cpu.load(0x2000, rdpmc);
+    CHECK(cpu.step(lifter).ok());
+    CHECK(seen == "x86.rdpmc");
+    CHECK(cpu.get("rax") == 0x89abcdefu && cpu.get("rdx") == 0x01234567u);
 
     // Architecturally unspecified values through a handler: AF after XOR.
     archsem::Machine xor_machine(archsem::Arch::X86_64);
     xor_machine.set("rax", 7);
-    xor_machine.set_choice([](const archsem_choice_request &request)
+    unsigned unspecified_af = 0;
+    unsigned af_policy = 0;
+    xor_machine.set_choice([&](const archsem_choice_request &request)
                                -> std::optional<std::vector<std::uint64_t>> {
-        if (request.domain != ARCHSEM_CHOICE_DOMAIN_ANY) return std::nullopt;
-        return std::vector<std::uint64_t>{1};
+        if (request.kind == ARCHSEM_CHOICE_KIND_UNSPECIFIED) {
+            CHECK(request.domain == ARCHSEM_CHOICE_DOMAIN_ANY && request.bits == 1);
+            ++unspecified_af;
+            return std::vector<std::uint64_t>{1};
+        }
+        if (request.kind == ARCHSEM_CHOICE_KIND_IMPLEMENTATION_DEFINED) {
+            CHECK(request.bits == 1);
+            ++af_policy;
+            return std::vector<std::uint64_t>{0};
+        }
+        return std::nullopt;
     });
     const std::uint8_t xor_eax[] = {0x31, 0xc0};
     xor_machine.load(0x1000, xor_eax);
     CHECK(xor_machine.step(lifter).ok());
     CHECK(xor_machine.get("af") == 1);
-    CHECK(cpu.get("ebx") == 0x47656e75);
+    CHECK(unspecified_af == 1 && af_policy == 1);
 }
 
 void frontends() {
@@ -732,14 +758,21 @@ void typed_details() {
     // cpuid
     archsem::Fragment cpuid = x86.lift({0x0f, 0xa2}, 0x1000);
     bool found = false;
-    for (std::size_t i = 0; i < cpuid.nodes().size(); ++i)
+    bool serializing = false;
+    for (std::size_t i = 0; i < cpuid.nodes().size(); ++i) {
         if (std::optional<archsem::IntrinsicInfo> info = cpuid.intrinsic(i)) {
             found = true;
             CHECK(info->name() == "x86.cpuid" && info->is_volatile());
             CHECK(info->reason() == archsem::OpaqueReason::ExternalEnvironment);
             CHECK(info->may_fault() == archsem::MayFault::Never);
         }
-    CHECK(found);
+        if (auto fence = cpuid.fence(i)) {
+            CHECK(fence->kind() == archsem::FenceKind::Combined);
+            CHECK(fence->completion() == archsem::FenceCompletion::SynchronizeInstructionStream);
+            serializing = true;
+        }
+    }
+    CHECK(found && serializing);
     // lock xadd [rdi], eax
     archsem::Fragment xadd = x86.lift({0xf0, 0x0f, 0xc1, 0x07}, 0x1000);
     found = false;

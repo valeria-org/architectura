@@ -13,8 +13,7 @@ use architectura_core::{
     AddrSpace, Atomicity, FidelityReasons, MayFaultPolicy, MemoryAccessClass, MemoryEndian,
     MemoryEventKind, MemoryOrdering, MemoryVolatility, ObservableFacets, OpaqueAddressSpace,
     OpaqueBitWidth, OpaqueFaultBehavior, OpaqueInputRole, OpaqueIntrinsic, OpaqueMemoryBehavior,
-    OpaqueReasonCode, OpaqueRegisterEffectKind, OpaqueRegisterTarget, OpaqueValueRef,
-    ResourceLimits, SemanticCoverage, ValidationEvidence,
+    OpaqueReasonCode, OpaqueValueRef, ResourceLimits, SemanticCoverage, ValidationEvidence,
 };
 
 fn repo_root() -> PathBuf {
@@ -132,28 +131,6 @@ fn assert_system_descriptor(
 ) {
     assert_descriptor_shape(descriptor, identity, input_roles);
     assert!(descriptor.outputs.is_empty());
-    assert_system_fidelity(descriptor);
-}
-
-fn assert_system_descriptor_with_output(
-    descriptor: &OpaqueIntrinsic,
-    identity: &str,
-    input_roles: &[OpaqueInputRole],
-    output_bits: u16,
-) {
-    assert_descriptor_shape(descriptor, identity, input_roles);
-    assert_eq!(
-        descriptor
-            .outputs
-            .iter()
-            .map(|output| (output.bits, output.role, output.state))
-            .collect::<Vec<_>>(),
-        vec![(
-            output_bits,
-            architectura_core::OpaqueOutputRole::Value,
-            architectura_core::OpaqueOutputState::Unknown,
-        ),]
-    );
     assert_system_fidelity(descriptor);
 }
 
@@ -423,7 +400,8 @@ fn privileged_misc_preserves_native_edges_and_opaque_contracts() {
         );
     }
 
-    let pkru_edges: &[(&str, &[(u32, i64)], &[(u32, i64)])] = &[
+    type RegisterEdges<'a> = &'a [(u32, i64)];
+    let pkru_edges: &[(&str, RegisterEdges<'_>, RegisterEdges<'_>)] = &[
         (
             "RDPKRU",
             &[(532, 64), (1, 32), (732, 32)],
@@ -499,14 +477,7 @@ fn privileged_misc_preserves_native_edges_and_opaque_contracts() {
         let descriptor = opaque(&ops[3], &[], &args, &[32, 32, 32], &[]);
         assert_eq!(descriptor.identity.name, "x86.wrmsrns");
         assert_eq!(descriptor.identity.revision, revision);
-        assert_eq!(descriptor.registers.len(), 3);
-        for (effect, cid) in descriptor.registers.iter().zip([576, 577, 578]) {
-            assert_eq!(effect.effect, OpaqueRegisterEffectKind::ConservativeClobber);
-            assert!(
-                matches!(effect.target, OpaqueRegisterTarget::Slice(register)
-                if register.id.cid == cid && register.bits == 64)
-            );
-        }
+        super::system_state_parity::assert_msr_registers(&descriptor, true);
         assert_eq!(
             descriptor
                 .inputs

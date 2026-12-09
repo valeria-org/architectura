@@ -220,9 +220,11 @@ fn system_misc_remaining_matches_generated_module_and_native_shapes() {
             diagnostics.render()
         )
     });
-    assert_eq!(unit.programs.len(), 6);
+    assert_eq!(unit.programs.len(), 8);
     assert_eq!(route(&unit, "CPUID.arch").symbol, "CPUID_ARCH");
     route(&unit, "RDPMC.arch");
+    route(&unit, "APX_PEXT");
+    route(&unit, "APX_PDEP");
 
     let cpuid = route(&unit, "CPUID");
     assert_eq!(cpuid.program.slot_count(), 6);

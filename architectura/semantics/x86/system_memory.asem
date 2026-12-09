@@ -1071,7 +1071,7 @@ form XRSTOR_MEM for XRSTOR {
     implicit "RDX" reg read gpr : bits<32>;
     implicit "XCR0" reg read system : bits<64>;
     implicit "IA32_XFD" reg read system : bits<64>;
-    implicit "IA32_XFD_ERR" reg write system : bits<64>;
+    implicit "IA32_XFD_ERR" reg read_write system : bits<64>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
     implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
@@ -1191,7 +1191,7 @@ form XRSTOR64_MEM for XRSTOR64 {
     implicit "RDX" reg read gpr : bits<32>;
     implicit "XCR0" reg read system : bits<64>;
     implicit "IA32_XFD" reg read system : bits<64>;
-    implicit "IA32_XFD_ERR" reg write system : bits<64>;
+    implicit "IA32_XFD_ERR" reg read_write system : bits<64>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
     implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;

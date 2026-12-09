@@ -31,6 +31,7 @@ const ROUTES: &[&str] = &[
     "VAESIMC",
     "VAESKEYGENASSIST",
     "CRC32",
+    "APX_CRC32",
     "SHA1NEXTE",
     "SHA1MSG1",
     "SHA1MSG2",
@@ -103,8 +104,8 @@ fn every_requested_route_matches_the_checked_in_generated_program() {
             "VAESENC" | "VAESENCLAST" | "VAESDEC" | "VAESDECLAST" => &[1, 2],
             "VAESKEYGENASSIST" => &[1],
             "AESIMC" | "VAESIMC" => &[1],
-            "CRC32" | "SHA1NEXTE" | "SHA1MSG1" | "SHA1MSG2" | "SHA1RNDS4" | "SHA256MSG1"
-            | "SHA256MSG2" | "SHA256RNDS2" => &[0, 1],
+            "CRC32" | "APX_CRC32" | "SHA1NEXTE" | "SHA1MSG1" | "SHA1MSG2" | "SHA1RNDS4"
+            | "SHA256MSG1" | "SHA256MSG2" | "SHA256RNDS2" => &[0, 1],
             _ => unreachable!(),
         };
         assert_eq!(

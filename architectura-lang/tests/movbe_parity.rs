@@ -36,10 +36,10 @@ fn movbe() -> String {
 
 #[test]
 fn movbe_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/movbe.asem"))
-        .expect("read movbe.asem");
-    let generated = architectura_lang::compile_to_rust("movbe.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/movbe.asem");
+    let source = std::fs::read_to_string(&path).expect("read movbe.asem");
+    let loader = architectura_lang::FileLoader::new("movbe.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("movbe.asem", &source, &loader)
         .unwrap_or_else(|d| panic!("movbe.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
@@ -49,11 +49,16 @@ fn movbe_asem_reproduces_checked_in_module() {
 
 #[test]
 fn movbe_is_the_exact_two_slot_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/movbe.asem"))
-        .expect("read movbe.asem");
-    let unit = architectura_lang::compile("movbe.asem", &source)
-        .unwrap_or_else(|d| panic!("movbe.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/movbe.asem");
+    let source = std::fs::read_to_string(&path).expect("read movbe.asem");
+    let loader = architectura_lang::FileLoader::new("movbe.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "movbe.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|d| panic!("movbe.asem must compile:\n{}", d.render()));
     let program = unit
         .programs
         .iter()
@@ -66,5 +71,9 @@ fn movbe_is_the_exact_two_slot_structure() {
         movbe(),
         "MOVBE is not the exact hand-written structure"
     );
-    assert_eq!(unit.programs.len(), 1);
+    assert_eq!(unit.programs.len(), 2);
+    assert!(unit
+        .programs
+        .iter()
+        .any(|program| program.route == "APX_MOVBE"));
 }

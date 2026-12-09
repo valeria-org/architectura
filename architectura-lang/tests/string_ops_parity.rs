@@ -7,8 +7,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use architectura_core::vm::BuildPred;
-use architectura_core::vm::{EffectSpecRef, MicroOpRef, SemProgramRef};
+use architectura_core::vm::{
+    BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, RegRef, SemProgramRef,
+};
+use architectura_core::{BinOp, ChoiceKey, CmpOp, RegisterId};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -111,7 +113,7 @@ fn rep_parts<'p>(
         _ => panic!("string root must be a REP static-if"),
     };
 
-    assert_eq!(then.len(), 4);
+    assert_eq!(then.len(), 5);
     assert!(matches!(&then[0], MicroOpRef::ReadReg { dst: 0, .. }));
     assert!(matches!(&then[1], MicroOpRef::Const { dst: 1, .. }));
     assert!(matches!(
@@ -120,11 +122,64 @@ fn rep_parts<'p>(
             dst: 2,
             a: 0,
             b: 1,
-            ..
+            op: CmpOp::Ne,
         }
     ));
 
-    let (body, latch) = match &then[3] {
+    let MicroOpRef::StaticIf {
+        pred: BuildPred::LongMode,
+        then: zero_count,
+        els: [],
+    } = then[3]
+    else {
+        panic!("{symbol}: zero-count register policy applies only in long mode");
+    };
+    assert!(matches!(
+        zero_count,
+        [MicroOpRef::Const { val: ImmExprRef::AddrWidth, .. },
+         MicroOpRef::Const { val: ImmExprRef::Lit(32), .. },
+         MicroOpRef::Cmp { op: CmpOp::Eq, dst: addr32, .. },
+         MicroOpRef::BinOp { op: BinOp::AndNot, a, b: 2, .. }, ..] if addr32 == a
+    ));
+    let keys: Vec<_> = zero_count
+        .iter()
+        .filter_map(|op| match op {
+            MicroOpRef::Choice { request, .. } => request.correlation,
+            _ => None,
+        })
+        .collect();
+    let writes: Vec<_> = zero_count
+        .iter()
+        .filter_map(|op| match op {
+            MicroOpRef::WriteRegCond {
+                reg: RegRef::Named(reg),
+                w: ImmExprRef::Lit(32),
+                ..
+            } => Some(*reg),
+            _ => None,
+        })
+        .collect();
+    let rcx = RegisterId::physical(1, 0);
+    let rsi = RegisterId::physical(6, 0);
+    let rdi = RegisterId::physical(7, 0);
+    let (expected_ops, expected_keys, expected_writes): (_, &[_], &[_]) = match symbol {
+        "MOVS" => (16, &[ChoiceKey(8854), ChoiceKey(8855)], &[rcx, rdi, rsi]),
+        "STOS" => (14, &[ChoiceKey(8854), ChoiceKey(8855)], &[rcx, rdi]),
+        _ => (10, &[ChoiceKey(8854)], &[rcx]),
+    };
+    assert_eq!(zero_count.len(), expected_ops, "{symbol}: zero-count ops");
+    assert_eq!(
+        keys.as_slice(),
+        expected_keys,
+        "{symbol}: zero-count choices"
+    );
+    assert_eq!(
+        writes.as_slice(),
+        expected_writes,
+        "{symbol}: zero-count writes"
+    );
+
+    let (body, latch) = match &then[4] {
         MicroOpRef::Return(EffectSpecRef::Rep {
             cond: 2,
             body,

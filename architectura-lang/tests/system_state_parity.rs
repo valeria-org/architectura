@@ -2,12 +2,12 @@
 
 use std::path::PathBuf;
 
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
+use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{
     ApproximationDirection, ChoiceKinds, DeterminismClass, FidelityReasons, ObservableFacets,
     OpaqueControlBehavior, OpaqueFaultBehavior, OpaqueInputRole, OpaqueMemoryBehavior,
     OpaqueOutputRole, OpaqueOutputState, OpaqueReasonCode, OpaqueRegisterEffectKind,
-    OpaqueRegisterTarget, ResourceLimits, SemanticCoverage, ValidationEvidence,
+    OpaqueRegisterTarget, RegisterId, ResourceLimits, SemanticCoverage, ValidationEvidence,
 };
 
 fn repo_root() -> PathBuf {
@@ -83,14 +83,21 @@ fn after_checks<'o, 'a>(
     let traps: Vec<&str> = ops
         .iter()
         .filter_map(|op| match op {
-            MicroOpRef::TrapIf { kind, .. } => Some(kind.name),
+            MicroOpRef::TrapIf { kind, .. } | MicroOpRef::TrapIfCode { kind, .. } => {
+                Some(kind.name)
+            }
             _ => None,
         })
         .collect();
     assert_eq!(traps, faults, "{name} checks");
     let start = ops
         .iter()
-        .rposition(|op| matches!(op, MicroOpRef::TrapIf { .. }))
+        .rposition(|op| {
+            matches!(
+                op,
+                MicroOpRef::TrapIf { .. } | MicroOpRef::TrapIfCode { .. }
+            )
+        })
         .map_or(0, |last| last + 1);
     assert!(
         !ops[..start].iter().any(|op| matches!(
@@ -136,6 +143,32 @@ struct DescriptorShape<'a> {
     output_bits: &'a [u16],
     identity: (&'a str, u32),
     input_roles: &'a [OpaqueInputRole],
+}
+
+pub(super) fn assert_msr_registers(descriptor: &architectura_core::OpaqueIntrinsic, writes: bool) {
+    use OpaqueRegisterEffectKind::{ConservativeClobber, Read};
+
+    let access = if writes { ConservativeClobber } else { Read };
+    let mut expected: Vec<_> = [
+        576, 577, 578, // FS, GS, and kernel GS bases
+        733, 734, 735, 736, 737, 738, // CET controls and saved shadow-stack pointers
+        742, 754, 755, 743, 744, 745, 746, 747, 748, 749, 750, // FRED and XFD state
+        740, // interrupt shadow-stack table
+    ]
+    .into_iter()
+    .map(|cid| (cid, 64, access))
+    .collect();
+    if writes {
+        expected.extend([(739, 8, Read), (580, 1, ConservativeClobber)]);
+    }
+    assert_eq!(descriptor.registers.len(), expected.len());
+    for (effect, (cid, bits, access)) in descriptor.registers.iter().zip(expected) {
+        assert_eq!(effect.effect, access);
+        assert!(
+            matches!(effect.target, OpaqueRegisterTarget::Slice(register)
+            if register.id == RegisterId::system(cid, 0) && register.bits == bits)
+        );
+    }
 }
 
 fn assert_descriptor(
@@ -194,20 +227,8 @@ fn assert_descriptor(
     let mut facets = ObservableFacets::EXTERNAL
         .union(ObservableFacets::ORDERING)
         .union(ObservableFacets::FAULTS);
-    let base_effect = match identity.0 {
-        "x86.rdmsr" => Some(OpaqueRegisterEffectKind::Read),
-        "x86.wrmsr" => Some(OpaqueRegisterEffectKind::ConservativeClobber),
-        _ => None,
-    };
-    if let Some(base_effect) = base_effect {
-        assert_eq!(materialized.registers.len(), 3);
-        for (effect, cid) in materialized.registers.iter().zip([576, 577, 578]) {
-            assert_eq!(effect.effect, base_effect);
-            assert!(
-                matches!(effect.target, OpaqueRegisterTarget::Slice(register)
-                if register.id.cid == cid && register.bits == 64)
-            );
-        }
+    if matches!(identity.0, "x86.rdmsr" | "x86.wrmsr") {
+        assert_msr_registers(&materialized, identity.0 == "x86.wrmsr");
         facets = facets.union(ObservableFacets::REGISTERS);
     } else {
         assert!(materialized.registers.is_empty());
@@ -267,7 +288,7 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
     .unwrap_or_else(|diagnostics| {
         panic!("system_state.asem must compile:\n{}", diagnostics.render())
     });
-    assert_eq!(unit.programs.len(), 28);
+    assert_eq!(unit.programs.len(), 37);
     for (name, symbol) in [
         ("XSETBV.arch", "XSETBV_ARCH"),
         ("XSETBV.arch.mpx", "XSETBV_ARCH_MPX"),
@@ -593,15 +614,10 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
         assert_fallthrough(tail.last().expect("terminal operation"));
     }
 
-    // MOV to/from CR and DR: #GP(0) unless CPL = 0, and for DR then #DB under
-    // DR7.GD; a load crosses its opaque boundary before the register write.
-    for (name, faults, boundary) in [
-        ("MOV_FROM_CR", &["#GP"][..], None),
-        ("MOV_TO_CR", &["#GP"][..], Some("x86.mov_to_cr")),
-        ("MOV_FROM_DR", &["#GP", "#DB"][..], None),
-        ("MOV_TO_DR", &["#GP", "#DB"][..], Some("x86.mov_to_dr")),
-    ] {
-        let ops = after_checks(route(&unit, name).program.ops(), name, faults);
+    // Both control-register transfers check CPL. The write crosses the
+    // control-register boundary before committing the operand value.
+    for (name, to_control) in [("MOV_FROM_CR", false), ("MOV_TO_CR", true)] {
+        let ops = after_checks(route(&unit, name).program.ops(), name, &["#GP"]);
         let MicroOpRef::ReadOp {
             dst: value,
             op: 1,
@@ -611,7 +627,7 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
             panic!("{name}: expected the source read, got {:?}", ops[0])
         };
         assert_width(w, ImmExprRef::OperandWidth(0));
-        let write = if let Some(identity) = boundary {
+        let write = if to_control {
             let MicroOpRef::OpaqueIntrinsic {
                 descriptor, args, ..
             } = &ops[1]
@@ -622,7 +638,7 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
             let materialized = descriptor
                 .materialize_with_limits(&[64], &[], &ResourceLimits::STANDARD)
                 .expect("load boundary validates");
-            assert_eq!(materialized.identity.name, identity);
+            assert_eq!(materialized.identity.name, "x86.mov_to_cr");
             assert!(matches!(materialized.faults, OpaqueFaultBehavior::Unknown));
             assert!(materialized.volatile);
             &ops[2]
@@ -635,4 +651,81 @@ fn system_state_asem_reproduces_checked_in_module_and_exact_shapes() {
         );
         assert_fallthrough(ops.last().expect("terminal operation"));
     }
+
+    let ops = after_checks(
+        route(&unit, "MOV_FROM_DR").program.ops(),
+        "MOV_FROM_DR",
+        &["#GP"],
+    );
+    let [MicroOpRef::StaticIf {
+        pred:
+            BuildPred::OperandRegisterInRange {
+                op: 1,
+                first,
+                count: 2,
+            },
+        then: alias,
+        els: direct,
+    }, MicroOpRef::WriteOp { op: 0, src }, finish] = ops
+    else {
+        panic!("expected MOV_FROM_DR to select a debug register before the write: {ops:?}");
+    };
+    assert_eq!(*first, RegisterId::system(548, 0));
+    let alias = after_checks(alias, "MOV_FROM_DR alias", &["#UD", "#DB"]);
+    let direct = after_checks(direct, "MOV_FROM_DR direct", &["#DB"]);
+    assert!(matches!(alias, [MicroOpRef::ReadReg {
+        dst, reg: RegRef::RebasedOperand { operand: 1, base, from_cid: 548, count: 2, xor: 0 },
+        w: ImmExprRef::OperandWidth(0),
+    }] if dst == src && *base == RegisterId::system(550, 0)));
+    assert!(matches!(direct, [MicroOpRef::ReadOp {
+        dst, op: 1, w: ImmExprRef::OperandWidth(0),
+    }] if dst == src));
+    assert_fallthrough(finish);
+
+    let ops = after_checks(
+        route(&unit, "MOV_TO_DR").program.ops(),
+        "MOV_TO_DR",
+        &["#GP", "#DB"],
+    );
+    let [MicroOpRef::ReadOp {
+        dst: value,
+        op: 1,
+        w: ImmExprRef::OperandWidth(0),
+    }, MicroOpRef::StaticIf {
+        pred:
+            BuildPred::OperandRegisterInRange {
+                op: 0,
+                first,
+                count: 2,
+            },
+        then: alias,
+        els: direct,
+    }, finish] = ops
+    else {
+        panic!("expected MOV_TO_DR to select an alias or direct write: {ops:?}");
+    };
+    assert_eq!(*first, RegisterId::system(548, 0));
+    for path in [alias, direct] {
+        let [.., boundary, _] = *path else {
+            panic!("expected MOV_TO_DR boundary before the write: {path:?}");
+        };
+        assert_descriptor(
+            boundary,
+            DescriptorShape {
+                dsts: &[],
+                args: &[*value],
+                width: ImmExprRef::Lit(1),
+                input_bits: &[64],
+                output_bits: &[],
+                identity: ("x86.mov_to_dr", 0),
+                input_roles: &[OpaqueInputRole::Value],
+            },
+        );
+    }
+    assert!(matches!(alias.last(), Some(MicroOpRef::WriteReg {
+        reg: RegRef::RebasedOperand { operand: 0, base, from_cid: 548, count: 2, xor: 0 }, src,
+        w: ImmExprRef::OperandWidth(0),
+    }) if src == value && *base == RegisterId::system(550, 0)));
+    assert!(matches!(direct.last(), Some(MicroOpRef::WriteOp { op: 0, src }) if src == value));
+    assert_fallthrough(finish);
 }

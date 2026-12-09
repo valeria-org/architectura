@@ -419,8 +419,8 @@ form SYSENTER for SYSENTER {
     modes(16, 32, 64);
     lowering system_transition;
     implicit "RSP" reg write gpr : bits<64>;
-    implicit "CS" reg write segment : bits<16>;
-    implicit "SS" reg write segment : bits<16>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SS" reg read_write segment : bits<16>;
 }
 form SYSEXITD for SYSEXIT {
     decoder "Sysexitd";
@@ -432,8 +432,8 @@ form SYSEXITD for SYSEXIT {
     implicit "RCX" reg read gpr : bits<32>;
     implicit "RDX" reg read gpr : bits<32>;
     implicit "RSP" reg write gpr : bits<32>;
-    implicit "CS" reg write segment : bits<16>;
-    implicit "SS" reg write segment : bits<16>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SS" reg read_write segment : bits<16>;
 }
 form SYSEXITQ for SYSEXITQ {
     decoder "Sysexitq";
@@ -443,8 +443,8 @@ form SYSEXITQ for SYSEXITQ {
     implicit "RCX" reg read gpr : bits<64>;
     implicit "RDX" reg read gpr : bits<64>;
     implicit "RSP" reg write gpr : bits<64>;
-    implicit "CS" reg write segment : bits<16>;
-    implicit "SS" reg write segment : bits<16>;
+    implicit "CS" reg read_write segment : bits<16>;
+    implicit "SS" reg read_write segment : bits<16>;
 }
 form IRETW for IRET {
     decoder "Iretw";

@@ -21,6 +21,8 @@
 //! width selects an arm with no named-register dataflow (`CVTSI2SD xmm, r/m32`
 //! converts exactly and never reaches the MXCSR-rounding arm of the program it
 //! shares with `r/m64`) is not asked to declare state it never touches.
+//! This non-empty check counts dataflow, excluding flag effects covered by
+//! the flag tests and reads used solely by the SSE/AVX activation guards.
 //!
 //! The direction check also falls back to the whole unit before failing. A
 //! routed program may delegate part of its work to an internal subprogram it
@@ -35,8 +37,8 @@ use std::path::PathBuf;
 
 use architectura_core::vm::{BuildPred, MicroOpRef, RegRef, SemProgramRef};
 use architectura_core::{
-    FormImplicitOperandKind, FormOperand, FormOperandAccess, FormRegisterClass, RegisterId,
-    RegisterRole,
+    FaultTrigger, FormImplicitOperandKind, FormOperand, FormOperandAccess, FormRegisterClass,
+    RegisterId, RegisterRole, Segment,
 };
 
 fn semantics_dir() -> PathBuf {
@@ -135,6 +137,44 @@ fn collect_registers(
 struct RegisterUse {
     read: BTreeSet<(RegisterRole, u32)>,
     written: BTreeSet<(RegisterRole, u32)>,
+    read_count: BTreeMap<(RegisterRole, u32), usize>,
+    checks_simd_state: bool,
+    checks_alignment: bool,
+}
+
+impl RegisterUse {
+    fn record_read(&mut self, id: RegisterId) {
+        let id = key(id);
+        self.read.insert(id);
+        *self.read_count.entry(id).or_default() += 1;
+    }
+
+    fn has_named_dataflow(&self, declared: &BTreeMap<String, (RegisterRole, u32)>) -> bool {
+        let reads_once = |name| {
+            declared
+                .get(name)
+                .is_some_and(|id| self.read_count.get(id) == Some(&1))
+        };
+        let simd_guard = self.checks_simd_state && reads_once("CR0") && reads_once("CR4");
+        let guard_input = |id| {
+            simd_guard
+                && self.read_count.get(&id) == Some(&1)
+                && (["CR0", "CR4"]
+                    .iter()
+                    .any(|name| declared.get(*name) == Some(&id))
+                    || reads_once("XCR0")
+                        && ["XCR0", "RFLAGS_CONTROL"]
+                            .iter()
+                            .any(|name| declared.get(*name) == Some(&id))
+                    || self.checks_alignment && declared.get("MXCSR") == Some(&id))
+        };
+        // The shared guards read each control once. Another read of the
+        // same register (e.g. MXCSR for DAZ or rounding) remains dataflow.
+        self.read
+            .iter()
+            .any(|&id| id.0 != RegisterRole::Flag && !guard_input(id))
+            || self.written.iter().any(|id| id.0 != RegisterRole::Flag)
+    }
 }
 
 fn key(id: RegisterId) -> (RegisterRole, u32) {
@@ -151,9 +191,9 @@ fn register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
 ///
 /// A `static if operand_width(i) >= n` over a general-purpose operand is
 /// decided by the form: a GPR has the same width as a register or as memory.
-/// A vector `r/m` operand is not — the form records its memory width while its
-/// register realization is the whole vector register — so every other
-/// predicate keeps both arms. An empty `operands` keeps every arm.
+/// A vector `r/m` operand is not: the form records its memory width while its
+/// register realization is the whole vector register. The form also decides
+/// operand-kind predicates on register-only or memory-only operands.
 fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &mut RegisterUse) {
     for op in ops {
         match op {
@@ -161,7 +201,7 @@ fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &m
                 reg: RegRef::Named(id),
                 ..
             } => {
-                uses.read.insert(key(*id));
+                uses.record_read(*id);
             }
             MicroOpRef::WriteReg {
                 reg: RegRef::Named(id),
@@ -183,6 +223,12 @@ fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &m
                             operand.register_class == FormRegisterClass::GeneralPurpose
                         })
                         .map(|operand| operand.bits >= *n),
+                    BuildPred::OperandIsMemory(op) => operands
+                        .get(usize::from(*op))
+                        .filter(|operand| {
+                            !operand.kind.admits_memory() || !operand.kind.admits_register()
+                        })
+                        .map(|operand| operand.kind.admits_memory()),
                     _ => None,
                 };
                 if decided != Some(false) {
@@ -193,6 +239,12 @@ fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &m
                 }
             }
             MicroOpRef::Unroll { body, .. } => form_register_uses(body, operands, uses),
+            MicroOpRef::TrapIf { kind, .. } | MicroOpRef::TrapIfCode { kind, .. } => {
+                uses.checks_simd_state |=
+                    kind.name == "#NM" && kind.trigger == FaultTrigger::FloatingPoint;
+                uses.checks_alignment |=
+                    kind.name == "#GP" && kind.trigger == FaultTrigger::Alignment;
+            }
             // A rounding-bearing FP op names its control register in a
             // `RoundSrc::ControlReg` rather than in a `ReadReg`, and
             // `RoundSrc::ControlReg`'s own contract is that "the program's
@@ -219,7 +271,7 @@ fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &m
                 if let architectura_core::RoundSrc::ControlReg(id)
                 | architectura_core::RoundSrc::EmbeddedWithControlReg(id) = round
                 {
-                    uses.read.insert(key(*id));
+                    uses.record_read(*id);
                 }
             }
             _ => {}
@@ -258,11 +310,11 @@ fn opaque_register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
                     };
                     match effect.effect {
                         architectura_core::OpaqueRegisterEffectKind::Read => {
-                            uses.read.insert(key(register.id));
+                            uses.record_read(register.id);
                         }
                         architectura_core::OpaqueRegisterEffectKind::ConservativeClobber
                         | architectura_core::OpaqueRegisterEffectKind::Undefined => {
-                            uses.read.insert(key(register.id));
+                            uses.record_read(register.id);
                             uses.written.insert(key(register.id));
                         }
                         _ => {}
@@ -326,6 +378,22 @@ fn symbolic_register_uses(
                 reg: RegRef::StackPointer,
                 ..
             } => uses.written.extend(stack_pointer),
+            MicroOpRef::SegmentAddress { segment, .. } => {
+                let prefix = match segment {
+                    Segment::Es => "ES",
+                    Segment::Cs => "CS",
+                    Segment::Ss => "SS",
+                    Segment::Ds => "DS",
+                    Segment::Fs => "FS",
+                    Segment::Gs => "GS",
+                };
+                // Architectural segmentation uses the hidden segment cache
+                // even though the op only names its selector symbolically.
+                for field in ["BASE", "LIMIT", "ATTR"] {
+                    uses.read
+                        .extend(declared.get(&format!("{prefix}_{field}")).copied());
+                }
+            }
             MicroOpRef::StaticIf { then, els, .. } => {
                 symbolic_register_uses(then, declared, uses);
                 symbolic_register_uses(els, declared, uses);
@@ -540,7 +608,7 @@ fn a_form_whose_program_touches_named_registers_declares_implicit_state() {
                 &mut uses,
             );
             opaque_register_uses(program.program.as_program().ops, &mut uses);
-            if uses.read.is_empty() && uses.written.is_empty() {
+            if !uses.has_named_dataflow(&declared) {
                 continue;
             }
             // A `state` implicit accounts for an architectural object that has

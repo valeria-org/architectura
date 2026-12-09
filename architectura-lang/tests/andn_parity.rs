@@ -37,7 +37,7 @@ fn andn_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn andn_still_defines_exactly_one_program() {
+fn andn_defines_bmi1_and_apx_routes() {
     let path = repo_root().join("architectura/semantics/x86/andn.asem");
     let source = std::fs::read_to_string(&path).expect("read andn.asem");
     let loader = architectura_lang::FileLoader::new("andn.asem", &path);
@@ -54,5 +54,5 @@ fn andn_still_defines_exactly_one_program() {
         .iter()
         .map(|program| program.route.as_str())
         .collect();
-    assert_eq!(routes, ["ANDN"]);
+    assert_eq!(routes, ["ANDN", "APX_ANDN", "APX_ANDN_NF"]);
 }

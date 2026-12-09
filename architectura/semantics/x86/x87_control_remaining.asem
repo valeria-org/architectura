@@ -570,7 +570,7 @@ form FPATAN_ST0_ST1 for FPATAN {
     implicit "CR0" reg read system : bits<64>;
     implicit "CS" reg read segment : bits<16>;
     implicit "FPU_POINTERS" state read_write;
-    implicit "ST0" reg read x87 : bits<80>;
+    implicit "ST0" reg read_write x87 : bits<80>;
     implicit "ST1" reg read_write x87 : bits<80>;
     implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -585,7 +585,7 @@ form FYL2X_ST0_ST1 for FYL2X {
     implicit "CR0" reg read system : bits<64>;
     implicit "CS" reg read segment : bits<16>;
     implicit "FPU_POINTERS" state read_write;
-    implicit "ST0" reg read x87 : bits<80>;
+    implicit "ST0" reg read_write x87 : bits<80>;
     implicit "ST1" reg read_write x87 : bits<80>;
     implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -600,7 +600,7 @@ form FYL2XP1_ST0_ST1 for FYL2XP1 {
     implicit "CR0" reg read system : bits<64>;
     implicit "CS" reg read segment : bits<16>;
     implicit "FPU_POINTERS" state read_write;
-    implicit "ST0" reg read x87 : bits<80>;
+    implicit "ST0" reg read_write x87 : bits<80>;
     implicit "ST1" reg read_write x87 : bits<80>;
     implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
@@ -616,7 +616,7 @@ form FSINCOS_ST0 for FSINCOS {
     implicit "CS" reg read segment : bits<16>;
     implicit "FPU_POINTERS" state read_write;
     implicit "ST0" reg read_write x87 : bits<80>;
-    implicit "ST1" reg write x87 : bits<80>;
+    implicit "ST1" reg read_write x87 : bits<80>;
     implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -632,7 +632,7 @@ form FPTAN_ST0 for FPTAN {
     implicit "CS" reg read segment : bits<16>;
     implicit "FPU_POINTERS" state read_write;
     implicit "ST0" reg read_write x87 : bits<80>;
-    implicit "ST1" reg write x87 : bits<80>;
+    implicit "ST1" reg read_write x87 : bits<80>;
     implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;

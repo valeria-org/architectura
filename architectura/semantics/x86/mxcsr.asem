@@ -89,6 +89,7 @@ form VLDMXCSR_M32 for VLDMXCSR {
     implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
     implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "MXCSR" reg write system : bits<32>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
 }
@@ -114,6 +115,7 @@ form VSTMXCSR_M32 for VSTMXCSR {
     implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
     implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "MXCSR" reg read system : bits<32>;
     implicit "MXCSR_MASK" reg read system : bits<32>;
 }

@@ -623,6 +623,10 @@ form MOVDIRI_M32 for MOVDIRI {
     operand 0 write mem any : bits<32>;
     operand 1 read reg gpr : bits<32>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVDIRI_M64 for MOVDIRI {
     decoder "Movdiri_m64_r64";
@@ -633,6 +637,10 @@ form MOVDIRI_M64 for MOVDIRI {
     operand 0 write mem any : bits<64>;
     operand 1 read reg gpr : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVNTPS_M128 for MOVNTPS {
     decoder "Movntps_m128_xmm";
@@ -983,6 +991,9 @@ form MOVDIR64B_R16 for MOVDIR64B {
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "DEST" memory write : bits<512>;
     memory implicit "DEST" write may_fault may_alias atomic;
+    implicit "ES_BASE" reg read system : bits<64>;
+    implicit "ES_LIMIT" reg read system : bits<32>;
+    implicit "ES_ATTR" reg read system : bits<32>;
 }
 form MOVDIR64B_R32 for MOVDIR64B {
     decoder "Movdir64b_r32_m512";
@@ -995,6 +1006,12 @@ form MOVDIR64B_R32 for MOVDIR64B {
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "DEST" memory write : bits<512>;
     memory implicit "DEST" write may_fault may_alias atomic;
+    implicit "ES_BASE" reg read system : bits<64>;
+    implicit "ES_LIMIT" reg read system : bits<32>;
+    implicit "ES_ATTR" reg read system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
 }
 form MOVDIR64B_R64 for MOVDIR64B {
     decoder "Movdir64b_r64_m512";
@@ -1007,4 +1024,7 @@ form MOVDIR64B_R64 for MOVDIR64B {
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "DEST" memory write : bits<512>;
     memory implicit "DEST" write may_fault may_alias atomic;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
 }

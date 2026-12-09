@@ -40,7 +40,7 @@ fn bit_extract_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn bit_extract_still_defines_exactly_two_programs() {
+fn bit_extract_defines_legacy_and_apx_routes() {
     let path = repo_root().join("architectura/semantics/x86/bit_extract.asem");
     let source = std::fs::read_to_string(&path).expect("read bit_extract.asem");
     let loader = architectura_lang::FileLoader::new("bit_extract.asem", &path);
@@ -60,5 +60,15 @@ fn bit_extract_still_defines_exactly_two_programs() {
         .map(|program| program.route.as_str())
         .collect();
     routes.sort_unstable();
-    assert_eq!(routes, ["BEXTR", "BZHI"]);
+    assert_eq!(
+        routes,
+        [
+            "APX_BEXTR",
+            "APX_BEXTR_NF",
+            "APX_BZHI",
+            "APX_BZHI_NF",
+            "BEXTR",
+            "BZHI"
+        ]
+    );
 }

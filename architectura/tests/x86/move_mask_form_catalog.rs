@@ -288,7 +288,6 @@ fn every_expected_form_matches_its_declared_contract() {
             // exception checking and switching into MMX mode.
             (Unit::Mmx, "legacy") => &[
                 ("CR0", System, Read, 64),
-                ("FPCW", X87, Read, 16),
                 ("FPSW", X87, ReadWrite, 16),
                 ("FPTW", X87, Write, 16),
                 ("X87_TOP", X87, Write, 3),

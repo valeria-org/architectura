@@ -1782,7 +1782,6 @@ form PSWAPD_MM_MMM64 for PSWAPD {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1797,7 +1796,6 @@ form PMULHRW_MM_MMM64 for PMULHRW {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1812,7 +1810,6 @@ form PAVGUSB_MM_MMM64 for PAVGUSB {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1827,7 +1824,6 @@ form PI2FD_MM_MMM64 for PI2FD {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1843,7 +1839,6 @@ form PI2FW_MM_MMM64 for PI2FW {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1858,7 +1853,6 @@ form PFRCP_MM_MMM64 for PFRCP {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1873,7 +1867,6 @@ form PFRSQRT_MM_MMM64 for PFRSQRT {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1889,7 +1882,6 @@ form PFRCPV_MM_MMM64 for PFRCPV {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1904,7 +1896,6 @@ form PFRSQRTV_MM_MMM64 for PFRSQRTV {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1919,7 +1910,6 @@ form PFRCPIT1_MM_MMM64 for PFRCPIT1 {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1934,7 +1924,6 @@ form PFRSQIT1_MM_MMM64 for PFRSQIT1 {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1949,7 +1938,6 @@ form PFRCPIT2_MM_MMM64 for PFRCPIT2 {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1969,7 +1957,6 @@ form CVTPI2PS_XMM_MMM64 for CVTPI2PS {
     // accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
     // The MMX-register source form enters the MMX state (tags valid, TOP 0).
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -1987,7 +1974,6 @@ form CVTPI2PD_XMM_MMM64 for CVTPI2PD {
     memory operand 1 read may_fault may_alias nonatomic;
     // The widening is exact, so MXCSR is neither read nor written; the
     // MMX-register source form enters the MMX state (tags valid, TOP 0).
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2006,7 +1992,6 @@ form CVTPS2PI_MM_XMMM64 for CVTPS2PI {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2025,7 +2010,6 @@ form CVTPD2PI_MM_XMMM128 for CVTPD2PI {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2044,7 +2028,6 @@ form CVTTPS2PI_MM_XMMM64 for CVTTPS2PI {
     // MXCSR: the rounding direction is fixed at truncation, but the sticky
     // exception flags still accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2063,7 +2046,6 @@ form CVTTPD2PI_MM_XMMM128 for CVTTPD2PI {
     // MXCSR: the rounding direction is fixed at truncation, but the sticky
     // exception flags still accumulate this conversion's IEEE status.
     implicit "MXCSR" reg read_write system : bits<32>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2078,7 +2060,6 @@ form MOVQ2DQ_XMM_MM for MOVQ2DQ {
     lowering move;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2093,7 +2074,6 @@ form MOVDQ2Q_MM_XMM for MOVDQ2Q {
     lowering register_move;
     operand 0 write reg mmx : bits<64>;
     operand 1 read reg vector : bits<128>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2108,7 +2088,6 @@ form MOVNTQ_M64 for MOVNTQ {
     operand 0 write mem any : bits<64>;
     operand 1 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2124,7 +2103,6 @@ form MASKMOVQ_RDI_MM_MM for MASKMOVQ {
     operand 1 read reg mmx : bits<64>;
     operand 2 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2138,7 +2116,6 @@ form PMOVMSKB_R32_MM for PMOVMSKB_MMX {
     lowering move_mask;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2152,7 +2129,6 @@ form PMOVMSKB_R64_MM for PMOVMSKB_MMX {
     lowering move_mask;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2166,7 +2142,6 @@ form PF2ID_MM_MMM64 for PF2ID {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2180,7 +2155,6 @@ form PF2IW_MM_MMM64 for PF2IW {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2194,7 +2168,6 @@ form PFACC_MM_MMM64 for PFACC {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2208,7 +2181,6 @@ form PFADD_MM_MMM64 for PFADD {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2222,7 +2194,6 @@ form PFCMPEQ_MM_MMM64 for PFCMPEQ {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2236,7 +2207,6 @@ form PFCMPGE_MM_MMM64 for PFCMPGE {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2250,7 +2220,6 @@ form PFCMPGT_MM_MMM64 for PFCMPGT {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2264,7 +2233,6 @@ form PFMAX_MM_MMM64 for PFMAX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2278,7 +2246,6 @@ form PFMIN_MM_MMM64 for PFMIN {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2292,7 +2259,6 @@ form PFMUL_MM_MMM64 for PFMUL {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2306,7 +2272,6 @@ form PFNACC_MM_MMM64 for PFNACC {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2320,7 +2285,6 @@ form PFPNACC_MM_MMM64 for PFPNACC {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2334,7 +2298,6 @@ form PFSUB_MM_MMM64 for PFSUB {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2348,7 +2311,6 @@ form PFSUBR_MM_MMM64 for PFSUBR {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2359,7 +2321,6 @@ form EMMS for EMMS {
     modes(16, 32, 64);
     features(mmx);
     implicit "CR0" reg read system : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg read_write x87 : bits<3>;
@@ -2370,7 +2331,6 @@ form FEMMS for FEMMS {
     modes(16, 32, 64);
     features(d3now);
     implicit "CR0" reg read system : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg read_write x87 : bits<3>;
@@ -2384,7 +2344,6 @@ form MOVD_MM_RM32 for MOVD_MMX {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm gpr : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2398,7 +2357,6 @@ form MOVD_RM32_MM for MOVD_MMX {
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2412,7 +2370,6 @@ form MOVQ_MM_MMM64 for MOVQ_MMX {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2426,7 +2383,6 @@ form MOVQ_MM_RM64 for MOVQ_MMX {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm gpr : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2440,7 +2396,6 @@ form MOVQ_MMM64_MM for MOVQ_MMX {
     operand 0 write rm mmx : bits<64>;
     operand 1 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2454,7 +2409,6 @@ form MOVQ_RM64_MM for MOVQ_MMX {
     operand 0 write rm gpr : bits<64>;
     operand 1 read reg mmx : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2468,7 +2422,6 @@ form PABSB_MM_MMM64 for PABSB_MMX {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2482,7 +2435,6 @@ form PABSD_MM_MMM64 for PABSD_MMX {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2496,7 +2448,6 @@ form PABSW_MM_MMM64 for PABSW_MMX {
     operand 0 write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2510,7 +2461,6 @@ form PACKSSDW_MM_MMM64 for PACKSSDW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2524,7 +2474,6 @@ form PACKSSWB_MM_MMM64 for PACKSSWB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2538,7 +2487,6 @@ form PACKUSWB_MM_MMM64 for PACKUSWB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2552,7 +2500,6 @@ form PADDB_MM_MMM64 for PADDB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2566,7 +2513,6 @@ form PADDD_MM_MMM64 for PADDD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2580,7 +2526,6 @@ form PADDQ_MM_MMM64 for PADDQ_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2594,7 +2539,6 @@ form PADDSB_MM_MMM64 for PADDSB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2609,7 +2553,6 @@ form PADDSIW_MM_MMM64 for PADDSIW {
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg write mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2623,7 +2566,6 @@ form PADDSW_MM_MMM64 for PADDSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2637,7 +2579,6 @@ form PADDUSB_MM_MMM64 for PADDUSB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2651,7 +2592,6 @@ form PADDUSW_MM_MMM64 for PADDUSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2665,7 +2605,6 @@ form PADDW_MM_MMM64 for PADDW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2680,7 +2619,6 @@ form PALIGNR_MM_MMM64_IMM8 for PALIGNR_MMX {
     operand 1 read rm mmx : bits<64>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2694,7 +2632,6 @@ form PAND_MM_MMM64 for PAND_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2708,7 +2645,6 @@ form PANDN_MM_MMM64 for PANDN_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2722,7 +2658,6 @@ form PAVEB_MM_MMM64 for PAVEB {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2736,7 +2671,6 @@ form PAVGB_MM_MMM64 for PAVGB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2750,7 +2684,6 @@ form PAVGW_MM_MMM64 for PAVGW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2764,7 +2697,6 @@ form PCMPEQB_MM_MMM64 for PCMPEQB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2778,7 +2710,6 @@ form PCMPEQD_MM_MMM64 for PCMPEQD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2792,7 +2723,6 @@ form PCMPEQW_MM_MMM64 for PCMPEQW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2806,7 +2736,6 @@ form PCMPGTB_MM_MMM64 for PCMPGTB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2820,7 +2749,6 @@ form PCMPGTD_MM_MMM64 for PCMPGTD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2834,7 +2762,6 @@ form PCMPGTW_MM_MMM64 for PCMPGTW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2849,7 +2776,6 @@ form PDISTIB_MM_M64 for PDISTIB {
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg read_write mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2863,7 +2789,6 @@ form PEXTRW_R32_MM_IMM8 for PEXTRW_MMX {
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg mmx : bits<64>;
     operand 2 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2877,7 +2802,6 @@ form PEXTRW_R64_MM_IMM8 for PEXTRW_MMX {
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg mmx : bits<64>;
     operand 2 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2891,7 +2815,6 @@ form PHADDD_MM_MMM64 for PHADDD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2905,7 +2828,6 @@ form PHADDSW_MM_MMM64 for PHADDSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2919,7 +2841,6 @@ form PHADDW_MM_MMM64 for PHADDW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2933,7 +2854,6 @@ form PHSUBD_MM_MMM64 for PHSUBD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2947,7 +2867,6 @@ form PHSUBSW_MM_MMM64 for PHSUBSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2961,7 +2880,6 @@ form PHSUBW_MM_MMM64 for PHSUBW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2977,7 +2895,6 @@ form PINSRW_MM_R32M16_IMM8 for PINSRW_MMX {
     alternative operand 1 mem any : bits<16>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -2993,7 +2910,6 @@ form PINSRW_MM_R64M16_IMM8 for PINSRW_MMX {
     alternative operand 1 mem any : bits<16>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3008,7 +2924,6 @@ form PMACHRIW_MM_M64 for PMACHRIW {
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg read_write mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3022,7 +2937,6 @@ form PMADDUBSW_MM_MMM64 for PMADDUBSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3036,7 +2950,6 @@ form PMADDWD_MM_MMM64 for PMADDWD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3050,7 +2963,6 @@ form PMAGW_MM_MMM64 for PMAGW {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3064,7 +2976,6 @@ form PMAXSW_MM_MMM64 for PMAXSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3078,7 +2989,6 @@ form PMAXUB_MM_MMM64 for PMAXUB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3092,7 +3002,6 @@ form PMINSW_MM_MMM64 for PMINSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3106,7 +3015,6 @@ form PMINUB_MM_MMM64 for PMINUB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3121,7 +3029,6 @@ form PMULHRIW_MM_MMM64 for PMULHRIW {
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg write mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3135,7 +3042,6 @@ form PMULHRSW_MM_MMM64 for PMULHRSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3149,7 +3055,6 @@ form PMULHRW_CYRIX_MM_MMM64 for PMULHRW_CYRIX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3163,7 +3068,6 @@ form PMULHUW_MM_MMM64 for PMULHUW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3177,7 +3081,6 @@ form PMULHW_MM_MMM64 for PMULHW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3191,7 +3094,6 @@ form PMULLW_MM_MMM64 for PMULLW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3205,7 +3107,6 @@ form PMULUDQ_MM_MMM64 for PMULUDQ_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3220,7 +3121,6 @@ form PMVGEZB_MM_M64 for PMVGEZB {
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg read mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3235,7 +3135,6 @@ form PMVLZB_MM_M64 for PMVLZB {
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg read mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3250,7 +3149,6 @@ form PMVNZB_MM_M64 for PMVNZB {
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg read mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3265,7 +3163,6 @@ form PMVZB_MM_M64 for PMVZB {
     operand 1 read mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg read mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3279,7 +3176,6 @@ form POR_MM_MMM64 for POR_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3293,7 +3189,6 @@ form PSADBW_MM_MMM64 for PSADBW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3307,7 +3202,6 @@ form PSHUFB_MM_MMM64 for PSHUFB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3322,7 +3216,6 @@ form PSHUFW_MM_MMM64_IMM8 for PSHUFW {
     operand 1 read rm mmx : bits<64>;
     operand 2 read imm any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3336,7 +3229,6 @@ form PSIGNB_MM_MMM64 for PSIGNB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3350,7 +3242,6 @@ form PSIGND_MM_MMM64 for PSIGND_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3364,7 +3255,6 @@ form PSIGNW_MM_MMM64 for PSIGNW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3377,7 +3267,6 @@ form PSLLD_MM_IMM8 for PSLLD_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3391,7 +3280,6 @@ form PSLLD_MM_MMM64 for PSLLD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3404,7 +3292,6 @@ form PSLLQ_MM_IMM8 for PSLLQ_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3418,7 +3305,6 @@ form PSLLQ_MM_MMM64 for PSLLQ_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3431,7 +3317,6 @@ form PSLLW_MM_IMM8 for PSLLW_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3445,7 +3330,6 @@ form PSLLW_MM_MMM64 for PSLLW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3458,7 +3342,6 @@ form PSRAD_MM_IMM8 for PSRAD_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3472,7 +3355,6 @@ form PSRAD_MM_MMM64 for PSRAD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3485,7 +3367,6 @@ form PSRAW_MM_IMM8 for PSRAW_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3499,7 +3380,6 @@ form PSRAW_MM_MMM64 for PSRAW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3512,7 +3392,6 @@ form PSRLD_MM_IMM8 for PSRLD_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3526,7 +3405,6 @@ form PSRLD_MM_MMM64 for PSRLD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3539,7 +3417,6 @@ form PSRLQ_MM_IMM8 for PSRLQ_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3553,7 +3430,6 @@ form PSRLQ_MM_MMM64 for PSRLQ_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3566,7 +3442,6 @@ form PSRLW_MM_IMM8 for PSRLW_MMX {
     implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read imm any : bits<8>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3580,7 +3455,6 @@ form PSRLW_MM_MMM64 for PSRLW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3594,7 +3468,6 @@ form PSUBB_MM_MMM64 for PSUBB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3608,7 +3481,6 @@ form PSUBD_MM_MMM64 for PSUBD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3622,7 +3494,6 @@ form PSUBQ_MM_MMM64 for PSUBQ_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3636,7 +3507,6 @@ form PSUBSB_MM_MMM64 for PSUBSB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3651,7 +3521,6 @@ form PSUBSIW_MM_MMM64 for PSUBSIW {
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
     implicit "MM_IMPLIED" reg write mmx : bits<64>;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3665,7 +3534,6 @@ form PSUBSW_MM_MMM64 for PSUBSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3679,7 +3547,6 @@ form PSUBUSB_MM_MMM64 for PSUBUSB_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3693,7 +3560,6 @@ form PSUBUSW_MM_MMM64 for PSUBUSW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3707,7 +3573,6 @@ form PSUBW_MM_MMM64 for PSUBW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3721,7 +3586,6 @@ form PUNPCKHBW_MM_MMM64 for PUNPCKHBW_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3735,7 +3599,6 @@ form PUNPCKHDQ_MM_MMM64 for PUNPCKHDQ_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3749,7 +3612,6 @@ form PUNPCKHWD_MM_MMM64 for PUNPCKHWD_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3764,7 +3626,6 @@ form PUNPCKLBW_MM_MMM32 for PUNPCKLBW_MMX {
     operand 1 read rm mmx : bits<64>;
     alternative operand 1 mem any : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3779,7 +3640,6 @@ form PUNPCKLDQ_MM_MMM32 for PUNPCKLDQ_MMX {
     operand 1 read rm mmx : bits<64>;
     alternative operand 1 mem any : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3794,7 +3654,6 @@ form PUNPCKLWD_MM_MMM32 for PUNPCKLWD_MMX {
     operand 1 read rm mmx : bits<64>;
     alternative operand 1 mem any : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;
@@ -3808,7 +3667,6 @@ form PXOR_MM_MMM64 for PXOR_MMX {
     operand 0 read_write reg mmx : bits<64>;
     operand 1 read rm mmx : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
-    implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
     implicit "X87_TOP" reg write x87 : bits<3>;

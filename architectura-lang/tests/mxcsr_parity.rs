@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use architectura_core::vm::{
-    EffectSpecRef, ImmExprRef::Lit, MicroOpRef, MicroOpRef::*, RegRef::Named,
+    BuildPred, EffectSpecRef, ImmExprRef::Lit, MicroOpRef, MicroOpRef::*, RegRef::Named,
 };
 use architectura_core::{
     BinOp as IntegerBinOp, CmpOp, FaultClass, FaultKindRef, FaultTrigger, RegisterId,
@@ -12,6 +12,7 @@ use architectura_core::{
 const CR0: RegisterId = RegisterId::system(528, 0);
 const CR4: RegisterId = RegisterId::system(532, 0);
 const XCR0: RegisterId = RegisterId::system(753, 0);
+const RFLAGS_CONTROL: RegisterId = RegisterId::system(513, 0);
 const MXCSR: RegisterId = RegisterId::system(512, 0);
 const MXCSR_MASK: RegisterId = RegisterId::system(583, 0);
 
@@ -49,21 +50,40 @@ fn after_activation<'ops, 'program>(
             _ => None,
         })
         .collect();
-    let expected_controls: &[RegisterId] = if vex { &[CR0, CR4, XCR0] } else { &[CR0, CR4] };
+    let expected_controls: &[RegisterId] = if vex { &[CR4, XCR0, CR0] } else { &[CR0, CR4] };
     assert_eq!(controls.as_slice(), expected_controls);
-    assert!(
-        checks.iter().all(|op| matches!(
+    let activation_op = |op: &MicroOpRef<'_>| {
+        matches!(
             op,
-            ReadReg { .. }
-                | Const { .. }
-                | BinOp { .. }
-                | UnOp { .. }
-                | Trunc { .. }
-                | Cmp { .. }
-                | TrapIf { .. }
-        )),
-        "activation checks must precede the memory access"
-    );
+            ReadReg { .. } | Const { .. } | BinOp { .. } | UnOp { .. } | Trunc { .. } | Cmp { .. }
+        )
+    };
+    let mut vm86_checks = 0;
+    for op in checks {
+        match op {
+            StaticIf {
+                pred: BuildPred::LongMode,
+                then: [],
+                els,
+            } => {
+                assert!(matches!(
+                    els.first(),
+                    Some(ReadReg {
+                        reg: Named(RFLAGS_CONTROL),
+                        ..
+                    })
+                ));
+                assert!(els.iter().all(activation_op));
+                vm86_checks += 1;
+            }
+            TrapIf { .. } => {}
+            _ => assert!(
+                activation_op(op),
+                "unexpected effect before activation: {op:?}"
+            ),
+        }
+    }
+    assert_eq!(vm86_checks, usize::from(vex));
     &ops[task_switch + 1..]
 }
 

@@ -24,12 +24,14 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn bit_count_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/bit_count.asem"))
-        .expect("read bit_count.asem");
-    let generated = architectura_lang::compile_to_rust("bit_count.asem", &source).unwrap_or_else(
-        |diagnostics| panic!("bit_count.asem must compile:\n{}", diagnostics.render()),
-    );
+    let path = repo_root().join("architectura/semantics/x86/bit_count.asem");
+    let source = std::fs::read_to_string(&path).expect("read bit_count.asem");
+    let loader = architectura_lang::FileLoader::new("bit_count.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("bit_count.asem", &source, &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!("bit_count.asem must compile:\n{}", diagnostics.render())
+            });
 
     assert!(
         !generated.trim().is_empty(),
@@ -38,14 +40,17 @@ fn bit_count_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn bit_count_still_defines_exactly_three_programs() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/bit_count.asem"))
-        .expect("read bit_count.asem");
-    let unit =
-        architectura_lang::compile("bit_count.asem", &source).unwrap_or_else(|diagnostics| {
-            panic!("bit_count.asem must compile:\n{}", diagnostics.render())
-        });
+fn bit_count_defines_legacy_and_apx_routes() {
+    let path = repo_root().join("architectura/semantics/x86/bit_count.asem");
+    let source = std::fs::read_to_string(&path).expect("read bit_count.asem");
+    let loader = architectura_lang::FileLoader::new("bit_count.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "bit_count.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| panic!("bit_count.asem must compile:\n{}", diagnostics.render()));
 
     let mut routes: Vec<&str> = unit
         .programs
@@ -53,5 +58,18 @@ fn bit_count_still_defines_exactly_three_programs() {
         .map(|program| program.route.as_str())
         .collect();
     routes.sort_unstable();
-    assert_eq!(routes, ["LZCNT", "POPCNT", "TZCNT"]);
+    assert_eq!(
+        routes,
+        [
+            "APX_LZCNT",
+            "APX_LZCNT_NF",
+            "APX_POPCNT",
+            "APX_POPCNT_NF",
+            "APX_TZCNT",
+            "APX_TZCNT_NF",
+            "LZCNT",
+            "POPCNT",
+            "TZCNT"
+        ]
+    );
 }
