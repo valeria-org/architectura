@@ -5,12 +5,20 @@ All notable changes to Architectura will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-09
+
+### Added
+
+- **Expanded AArch64 guest semantics and Apple Silicon profiles (`architectura::arm64`, `architectura::reference`):** Opt-in reference policies for PAC, BTI, GCS (procedure calls, stack pointers, controls, exception entry and return), DAIF, NZCV, stack selection, AT/`PAR_EL1` translation, RCW/RCWS masks and translated RCW, LS64 traps, wait traps, `RPRFM`, ESB, and the Transactional Memory Extension (`aarch64_flat_tme`). Apple profiles add MUL53, APFLG, scalar AFP and parent preservation, GXF transitions, WKDM (including the QEMU-T8030 compatibility subset), `AT_AS1ELx`, `SDSB`, and `DC INCPA4K`. See the [AArch64 frontend guide](book/src/frontends/arm64.md).
 
 ### Changed
 
-- Audited x86 and x86-64 instruction semantics, added APX and other instruction forms, and exposed processor-specific behavior as selectable machine-profile choices. See the [x86 consumer upgrade guide](book/src/frontends/x86.md#updating-to-the-x86-semantics-audit) for source dependencies, native and WebAssembly builds, and artifact compatibility.
+- Audited x86 and x86-64 instruction semantics, added APX and other instruction forms, and exposed processor-specific behavior as selectable machine-profile choices. See the [x86 consumer upgrade guide](book/src/frontends/x86.md#updating-to-the-x86-semantics-audit) for dependencies, native and WebAssembly builds, and artifact compatibility.
 - Semantic artifact envelopes now use version `1.1` and `.asemc` packages use version `6`. Update readers before distributing new artifacts. Older artifacts retain their original semantics when accepted by the new readers.
+- **SemVer bump to `0.3.0` (upgrade notes from `0.2.x`):**
+  - `architectura-core`: Added `MemoryEventDescriptor::writeback_on_failure`; code that constructs `MemoryEventDescriptor` or `ProgramMemoryEffect` by literal must initialize it. `ARCHSEM_ARTIFACT_VERSION` is `1.1` and `ASEMC_VERSION` is `6`.
+  - `architectura`: Added fields to the AArch64 reference `Bindings`; `reference::aarch64_walk::Stage1Fault` is now `TranslationFault` (the old name remains an alias).
+  - `archsem-capi`: The ABI remains `4.12`.
 
 ## [0.2.0] - 2026-12-08
 
@@ -71,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native & bytecode frontends (`architectura`):** x86/x86-64 (`x86` / `x86-semantics`), AArch64 including SVE/SME scalable state (`arm64` / `arm64-semantics` / `arm64-guest`), WebAssembly (`wasm`), Ethereum Virtual Machine (`evm`), ECMA-335 CIL (`cil`), Lua 5.1–5.4 / LuaJIT 2.1 (`lua` / `lua-runtime`), and CPython 3.11.9 wordcode (`python`).
 - **Asem toolchain & native C/C++ API:** `.asem` source compiler and parallel `build.rs` generator (`architectura-lang`, `archsemc`), LSP server (`archsem-lsp`), Zed extension (`editors/zed/asem`), JSON table exporter (`archsem-export`), and C/C++17 native library (`archsem-capi`).
 
+[0.3.0]: https://github.com/valeria-org/architectura/releases/tag/v0.3.0
 [0.2.0]: https://github.com/valeria-org/architectura/releases/tag/v0.2.0
 [0.1.1]: https://github.com/valeria-org/architectura/releases/tag/v0.1.1
 [0.1.0]: https://github.com/valeria-org/architectura/releases/tag/v0.1.0

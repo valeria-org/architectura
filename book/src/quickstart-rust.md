@@ -20,7 +20,7 @@ Add `architectura` (with `x86`) to `Cargo.toml`:
 
 ```toml
 [dependencies]
-architectura = { version = "0.2", features = ["x86"] }
+architectura = { version = "0.3", features = ["x86"] }
 ```
 
 The bytes `[0x48, 0x01, 0xd8]` encode `add rax, rbx` in 64-bit mode:

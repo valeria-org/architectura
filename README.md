@@ -32,7 +32,7 @@ Add `architectura` to your `Cargo.toml` (its default features include `ir`, `sim
 
 ```toml
 [dependencies]
-architectura = { version = "0.2", features = ["x86"] }
+architectura = { version = "0.3", features = ["x86"] }
 ```
 
 Decode `[0x48, 0x01, 0xd8]` (`add rax, rbx`), lift it into typed neutral RTL, validate, and simplify with [`architectura::lifter::Lifter`](architectura/src/lifter.rs):
