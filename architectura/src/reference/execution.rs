@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use architectura_core::{
     ChoiceAlternativeRef, ChoiceContext, ChoiceDomainRef, ChoiceId, ChoiceKey, ChoiceRequest,
-    ChoiceScope, ChoiceSpec, FaultKind, MemoryAccessRequest, MemoryEventDescriptor,
+    ChoiceScope, ChoiceSpec, FaultKind, FenceRequest, MemoryAccessRequest, MemoryEventDescriptor,
     MemoryValidationError, OpaqueBitWidth, OpaqueExecutionId, OpaqueIntrinsic,
     OpaqueValidationError, RegisterDesc, RegisterWritePolicy,
 };
@@ -537,6 +537,8 @@ pub enum ExecutionEvent {
         value: BitVector,
     },
     RegisterWrite(RegisterDelta),
+    /// A completed local instruction-stream barrier.
+    InstructionFence(FenceRequest),
     MemoryLoad {
         address: BitVector,
         request: MemoryAccessRequest,
@@ -825,6 +827,20 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         self.state_delta.reservation_clears.push(reservation);
         self.commit_event(ExecutionEvent::ReservationClear { reservation });
         self.stats.reservation_clears += 1;
+        Ok(())
+    }
+
+    pub(crate) fn supports_instruction_fence(&self, request: &FenceRequest) -> bool {
+        self.environment.supports_instruction_fence(request)
+    }
+
+    pub(crate) fn instruction_fence(
+        &mut self,
+        request: FenceRequest,
+    ) -> Result<(), ReferenceError> {
+        self.preflight_action(false)?;
+        self.environment.instruction_fence(&request)?;
+        self.commit_event(ExecutionEvent::InstructionFence(request));
         Ok(())
     }
 
@@ -1479,6 +1495,7 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             memory_trace_bound,
             report.effects.as_ref(),
             &descriptor,
+            report.fault.is_some(),
         )?;
         let outputs = report.outputs;
         if outputs.len() > descriptor.outputs.len()
@@ -1826,7 +1843,7 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
             ..
         } = &event
         {
-            self.stats.opaque_memory_accesses += trace.accesses.len();
+            self.stats.opaque_memory_accesses += trace.effect_count();
         }
         self.events.push(event);
         self.stats.events += 1;
@@ -1862,6 +1879,7 @@ fn validate_opaque_memory_trace(
     bound: Option<usize>,
     effects: Option<&StateDelta>,
     descriptor: &OpaqueIntrinsic,
+    faulted: bool,
 ) -> Result<usize, ReferenceError> {
     let invalid = ReferenceError::InvalidOpaqueEffects;
     let (trace, bound) = match (trace, bound) {
@@ -1869,10 +1887,10 @@ fn validate_opaque_memory_trace(
         (Some(trace), Some(bound)) => (trace, bound),
         _ => return Err(invalid("memory trace does not match admission")),
     };
-    if trace.accesses.len() > bound {
+    if trace.effect_count() > bound {
         return Err(invalid("memory trace exceeds the admitted bound"));
     }
-    if !trace.accesses.is_empty()
+    if trace.effect_count() != 0
         && matches!(
             descriptor.memory,
             architectura_core::OpaqueMemoryBehavior::None
@@ -1880,6 +1898,47 @@ fn validate_opaque_memory_trace(
     {
         return Err(invalid("non-memory descriptor reported memory accesses"));
     }
+    #[cfg(feature = "arm64-semantics")]
+    if let super::OpaqueMemoryOrder::Aarch64GcsCompareExchange(event) = trace.order {
+        if !trace.accesses.is_empty()
+            || descriptor.identity.name != "aarch64.system.gcsss1.binding"
+            || descriptor.identity.revision != 0
+            || !descriptor.may_read_memory()
+            || !descriptor.may_write_memory()
+        {
+            return Err(invalid("invalid GCSSS1 compare-exchange trace"));
+        }
+        return validate_gcs_compare_exchange(event, effects, faulted);
+    }
+    let switch_backing = if let super::OpaqueMemoryOrder::Aarch64GcsStackSwitch {
+        backing_write_address,
+        synchronized,
+    } = trace.order
+    {
+        if descriptor.identity.name != "aarch64.system.gcsss2.binding"
+            || descriptor.identity.revision != 1
+            || trace.accesses.len() > 2
+            || trace
+                .accesses
+                .first()
+                .is_some_and(|access| access.kind != MemoryAccessKind::Load)
+            || trace.accesses.get(1).is_some_and(|access| {
+                access.kind != MemoryAccessKind::Store
+                    || access.outcome.is_ok() != backing_write_address.is_some()
+            })
+            || (trace.accesses.len() == 2 && trace.accesses[0].outcome.is_err())
+            || (backing_write_address.is_some() && trace.accesses.len() != 2)
+            || (synchronized
+                && (faulted
+                    || backing_write_address.is_none()
+                    || !effects.is_some_and(|delta| delta.registers.len() == 1)))
+        {
+            return Err(invalid("invalid GCSSS2 attempt trace"));
+        }
+        backing_write_address
+    } else {
+        None
+    };
     let mut writes = effects.into_iter().flat_map(|delta| &delta.memory);
     let mut reads = 0;
     for access in &trace.accesses {
@@ -1907,8 +1966,11 @@ fn validate_opaque_memory_trace(
             (MemoryAccessKind::Load, Ok(_)) => reads += 1,
             (MemoryAccessKind::Store, Ok(value)) => {
                 if !writes.next().is_some_and(|write| {
-                    write.address == access.virtual_address
-                        && write.request == access.request
+                    observed_write_address_matches(
+                        &write.address,
+                        &access.virtual_address,
+                        switch_backing,
+                    ) && write.request == access.request
                         && &write.value == value
                 }) {
                     return Err(invalid(
@@ -1932,6 +1994,71 @@ fn validate_opaque_memory_trace(
         return Err(invalid("memory trace omitted a committed write"));
     }
     Ok(reads)
+}
+
+#[cfg(feature = "arm64-semantics")]
+fn validate_gcs_compare_exchange(
+    event: Option<super::OpaqueGcsCompareExchange>,
+    effects: Option<&StateDelta>,
+    faulted: bool,
+) -> Result<usize, ReferenceError> {
+    let invalid = ReferenceError::InvalidOpaqueEffects;
+    let effects = effects.ok_or_else(|| invalid("missing GCSSS1 mutation report"))?;
+    let data_writes = effects
+        .memory
+        .iter()
+        .filter(|write| write.request.class != architectura_core::MemoryAccessClass::PageTable);
+    let mut data_writes = data_writes.peekable();
+    let Some(event) = event else {
+        return if data_writes.peek().is_none() {
+            Ok(0)
+        } else {
+            Err(invalid("data write without a GCSSS1 transaction"))
+        };
+    };
+    let request = event.request();
+    request
+        .validate_event(event.descriptor())
+        .map_err(ReferenceError::InvalidMemoryContract)?;
+    if !event.valid_write(faulted)
+        || !event.logical_address.is_multiple_of(8)
+        || !event.location.virtual_address.is_multiple_of(8)
+        || !event.location.backing_address.is_multiple_of(8)
+    {
+        return Err(invalid("invalid GCSSS1 compare-exchange outcome"));
+    }
+    match (event.written, data_writes.next(), data_writes.next()) {
+        (None, None, None) => {}
+        (Some(value), Some(delta), None)
+            if observed_write_address_matches(
+                &delta.address,
+                &BitVector::from_u64(event.location.virtual_address, 64).unwrap(),
+                Some(event.location.backing_address),
+            ) && delta.request == request
+                && delta.value.bits() == 64
+                && delta.value.low_u64() == value
+                && delta.previous.as_ref().is_some_and(|previous| {
+                    previous.bits() == 64 && Some(previous.low_u64()) == event.observed
+                }) => {}
+        _ => {
+            return Err(invalid(
+                "GCSSS1 atomic write differs from the mutation report",
+            ))
+        }
+    }
+    Ok(usize::from(event.observed.is_some()))
+}
+
+fn observed_write_address_matches(
+    delta_address: &BitVector,
+    virtual_address: &BitVector,
+    backing_address: Option<u64>,
+) -> bool {
+    if let Some(backing) = backing_address {
+        delta_address.bits() == 64 && delta_address.low_u64() == backing
+    } else {
+        delta_address == virtual_address
+    }
 }
 
 pub(super) fn validate_store_progress(

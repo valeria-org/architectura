@@ -1,5 +1,7 @@
-// EL1 data loads through a 4 KiB TTBR0 walk with stage 2 disabled.
-#ifdef STAGE1_PAN
+// EL1 data loads or AT through a 4 KiB TTBR0 walk with stage 2 disabled.
+#ifdef STAGE1_AT
+.arch armv8.2-a
+#elif defined(STAGE1_PAN)
 .arch armv8.1-a
 #else
 .arch armv8-a
@@ -80,6 +82,57 @@ start_el1:
     msr sctlr_el1, x0
     isb
 
+#ifdef STAGE1_AT
+    // Both forms use only bits [31:28], irrespective of the other bits.
+    mov x5, #0
+check_nzcv:
+    lsl x6, x5, #28
+    mov x7, #-1
+    bic x7, x7, #0xf0000000
+    orr x7, x7, x6
+    msr nzcv, x7
+    mrs x7, nzcv
+    cmp x7, x6
+    b.ne nzcv_bad
+    add x5, x5, #1
+    cmp x5, #16
+    b.ne check_nzcv
+    msr nzcv, xzr
+    mrs x7, nzcv
+    cbz x7, nzcv_done
+nzcv_bad:
+    adr x1, failure_block
+    mov x0, #0x20
+    hlt #0xf000
+nzcv_done:
+    msr pan, #1
+    .macro check_at op, va
+        ldr x2, =\va
+        at \op, x2
+        isb
+        mrs x19, par_el1
+        bl print_hex
+    .endm
+    check_at s1e1r, 0x100128
+    check_at s1e1r, 0x101128
+    check_at s1e1r, 0x102128
+    check_at s1e0r, 0x100128
+    check_at s1e0r, 0x105128
+    check_at s1e0w, 0x105128
+    check_at s1e1w, 0x105128
+    check_at s1e1rp, 0x105128
+    check_at s1e1wp, 0x100128
+    // ATS1E1A is a newer extension than this fixture's assembly baseline.
+    .macro check_any va
+        ldr x2, =\va
+        .inst 0xd5087942
+        isb
+        mrs x19, par_el1
+        bl print_hex
+    .endm
+    check_any 0x105128
+    check_any 0x101128
+#else
     adr x25, cases
     adr x26, cases_end
 next_case:
@@ -108,6 +161,7 @@ next_case:
     ldr x2, =0x105128
     bl measure
     bl print_hex
+#endif
 #endif
     mrs x0, sctlr_el1
     bic x0, x0, #(1 << 25)      // The exit block uses the original byte order.

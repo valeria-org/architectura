@@ -1,5 +1,6 @@
 language asem 1.0;
 module arm64.crc_and_flags;
+import "apple_apflg.asem";
 
 // Reflected CRC polynomials. Only the low data-width bits participate.
 template crc(bits: width, polynomial: width) {
@@ -37,7 +38,10 @@ pattern CFINV {
     write flag carry <- inverted;
     finish fallthrough;
 }
-pattern AXFLAG {
+template axflag(apflg: width) {
+    static if apflg {
+        let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    }
     let z = read flag zero;
     let c = read flag carry;
     let v = read flag overflow;
@@ -49,9 +53,19 @@ pattern AXFLAG {
     write flag zero <- new_z;
     write flag carry <- new_c;
     write flag overflow <- zero;
+    static if apflg {
+        let flags = const 0 : bits<2>;
+        expand apple_apflg_write(flags, enabled);
+    }
     finish fallthrough;
 }
-pattern XAFLAG {
+program AXFLAG route "AXFLAG" = axflag(0);
+program AXFLAG_APFLG route "AXFLAG.apple_apflg" = axflag(1);
+
+template xaflag(apflg: width) {
+    static if apflg {
+        let enabled = read reg APPLE_APFLG_ENABLED : bits<1>;
+    }
     let z = read flag zero;
     let c = read flag carry;
     let not_c = unop not(c) : bits<1>;
@@ -64,8 +78,15 @@ pattern XAFLAG {
     write flag zero <- new_z;
     write flag carry <- new_c;
     write flag overflow <- new_v;
+    static if apflg {
+        let flags = const 0 : bits<2>;
+        expand apple_apflg_write(flags, enabled);
+    }
     finish fallthrough;
 }
+program XAFLAG route "XAFLAG" = xaflag(0);
+program XAFLAG_APFLG route "XAFLAG.apple_apflg" = xaflag(1);
+
 pattern RMIF {
     let source = read operand 0 : bits<64>;
     let shift = const imm_of_operand(1) : bits<64>;

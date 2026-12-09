@@ -11,10 +11,12 @@ use architectura_core::{
 
 pub mod dependencies;
 pub mod fetch;
+pub mod gcs;
 #[cfg(feature = "reference")]
 pub mod mops;
 
 pub mod observation;
+pub mod speculation;
 pub mod translation_scope;
 
 /// A memory effect that occurred, after the caller has resolved access guards

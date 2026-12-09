@@ -83,10 +83,7 @@ pub fn operands(insn: &farm64::Instruction) -> Option<Vec<architectura_core::Ope
                 let v =
                     architectura_core::OperandView::Register(crate::arm64::decode::map_reg(reg));
                 if matches!(f, Op::Read | Op::Start) {
-                    dest.push(v.clone());
-                    if insn.code() == farm64::Code::Gcsss2 {
-                        source.push(v);
-                    }
+                    dest.push(v);
                 } else {
                     source.push(v);
                 }
@@ -125,20 +122,12 @@ pub fn operands(insn: &farm64::Instruction) -> Option<Vec<architectura_core::Ope
         dest[1].clone(),
     ];
     if f == Op::Range {
-        let m = (0..insn.op_count()).find(|&i| {
-            matches!(
-                insn.op(i),
-                farm64::Operand::MemImm { .. } | farm64::Operand::MemExt { .. }
-            )
-        })?;
-        if let farm64::Operand::MemExt { index, .. } = insn.op(m) {
-            out[1] = architectura_core::OperandView::Register(crate::arm64::decode::map_reg(index));
-        }
-        if let farm64::Operand::MemImm { base, .. } | farm64::Operand::MemExt { base, .. } =
-            insn.op(m)
-        {
-            out[2] = architectura_core::OperandView::Register(crate::arm64::decode::map_reg(base));
-        }
+        use crate::arm64::regmap;
+        let rm = (insn.word() >> 16) & 31;
+        let rn = (insn.word() >> 5) & 31;
+        let metadata = if rm == 31 { regmap::XZR } else { rm };
+        out[1] = architectura_core::OperandView::Register(regmap::gpr(metadata, 64));
+        out[2] = architectura_core::OperandView::Register(regmap::gpr(rn, 64));
     }
     Some(out)
 }

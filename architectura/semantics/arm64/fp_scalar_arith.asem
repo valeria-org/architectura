@@ -1,6 +1,7 @@
 language asem 1.0;
 module arm64.fp_scalar_arith;
-import "registers.asem";
+import "fp_common.asem";
+import "apple_prsv.asem";
 
 // Scalar and AdvSIMD floating-point moves and arithmetic. Each `*_effects`
 // boundary is the deterministic FPCR read / FPSR cumulative-flag (and possible
@@ -341,8 +342,15 @@ fragment fp_arith_indexed(op: fp_binop, effects: opaque) {
     let broadcast = vec_broadcast(element) lanes(elem_bits, lane_count);
     let result = vec_fp_binop op(lhs, broadcast) lanes(elem_bits, lane_count);
     opaque () = effects(lhs, rhs) : bits<mul(elem_bits, lane_count)>;
-    let full = zext(result) : bits<operand_width(0)>;
-    write operand 0 <- full;
+    static if is_vector {
+        let full = zext(result) : bits<operand_width(0)>;
+        write operand 0 <- full;
+    } else {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 1 parent bits<128>;
+        let scalar = zext(result) : bits<dst_width>;
+        expand scalar_nep_write(scalar, nep_parent, nep_merging);
+    }
 }
 
 // Packed `Vd.<T>, Vn.<T>, Vm.<T>`. A farm64 `Vn.<T>` names the 128-bit V
@@ -360,7 +368,7 @@ fragment fp_arith_packed(op: fp_binop, effects: opaque) {
 // `FADD/FSUB/FMUL/FMULX/FDIV` -- indexed element, packed vector, or scalar
 // `Sd/Dd` arithmetic. The lane test comes first because scalar-indexed forms
 // are not `is_vector` even though their third operand is a V-register lane.
-template fp_arith<OP: fp_binop, EFFECTS: opaque>() {
+template fp_arith<OP: fp_binop, EFFECTS: opaque>(apple_prsv: width) {
     static if operand_has_lane(2) {
         expand fp_arith_indexed(OP, EFFECTS);
         finish fallthrough;
@@ -369,21 +377,30 @@ template fp_arith<OP: fp_binop, EFFECTS: opaque>() {
             expand fp_arith_packed(OP, EFFECTS);
             finish fallthrough;
         } else {
+            let nep_merging = scalar_nep_controls();
+            let nep_parent = read decoded operand 1 parent bits<128>;
+            static if apple_prsv {
+                let apple_enabled = read reg APPLE_PRSV_ENABLED : bits<1>;
+                let nep_merging = binop or(nep_merging, apple_enabled) : bits<1>;
+            }
             let lhs = read operand 1 : bits<dst_width>;
             let rhs = read operand 2 : bits<dst_width>;
             let result = fp_binop OP(lhs, rhs) : bits<dst_width>;
             opaque () = EFFECTS(lhs, rhs) : bits<dst_width>;
-            write operand 0 <- result;
+            expand scalar_nep_write(result, nep_parent, nep_merging);
             finish fallthrough;
         }
     }
 }
-program FADD route "FADD" = fp_arith<add, fadd_effects>();
-program FSUB route "FSUB" = fp_arith<sub, fsub_effects>();
-program FMUL route "FMUL" = fp_arith<mul, fmul_effects>();
+program FADD route "FADD" = fp_arith<add, fadd_effects>(0);
+program FSUB route "FSUB" = fp_arith<sub, fsub_effects>(0);
+program FMUL route "FMUL" = fp_arith<mul, fmul_effects>(0);
 // FMULX: 0 * inf and inf * 0 give 2.0 with the operands' sign product.
-program FMULX route "FMULX" = fp_arith<mulx, fmulx_effects>();
-program FDIV route "FDIV" = fp_arith<div, fdiv_effects>();
+program FMULX route "FMULX" = fp_arith<mulx, fmulx_effects>(0);
+program FDIV route "FDIV" = fp_arith<div, fdiv_effects>(0);
+program FADD_APPLE_PRSV route "FADD.apple_prsv" = fp_arith<add, fadd_effects>(1);
+program FMUL_APPLE_PRSV route "FMUL.apple_prsv" = fp_arith<mul, fmul_effects>(1);
+program FDIV_APPLE_PRSV route "FDIV.apple_prsv" = fp_arith<div, fdiv_effects>(1);
 
 // `FSQRT` -- scalar `Sd, Sn`, or packed `Vd.<T>, Vn.<T>` folded per lane.
 pattern FSQRT {
@@ -395,10 +412,12 @@ pattern FSQRT {
         write operand 0 <- full;
         finish fallthrough;
     } else {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 0 parent bits<128>;
         let source = read operand 1 : bits<dst_width>;
         let root = fp_unop sqrt(source) : bits<dst_width>;
         opaque () = fsqrt_effects(source) : bits<dst_width>;
-        write operand 0 <- root;
+        expand scalar_nep_write(root, nep_parent, nep_merging);
         finish fallthrough;
     }
 }
@@ -416,12 +435,14 @@ pattern FABD {
         write operand 0 <- full;
         finish fallthrough;
     } else {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 1 parent bits<128>;
         let lhs = read operand 1 : bits<dst_width>;
         let rhs = read operand 2 : bits<dst_width>;
         let difference = fp_binop sub(lhs, rhs) : bits<dst_width>;
         let magnitude = fp_unop abs(difference) : bits<dst_width>;
         opaque () = fabd_effects(lhs, rhs) : bits<dst_width>;
-        write operand 0 <- magnitude;
+        expand scalar_nep_write(magnitude, nep_parent, nep_merging);
         finish fallthrough;
     }
 }
@@ -430,57 +451,41 @@ pattern FABD {
 // rounding. `fp_fma(a, b, c) = a*b + c` has no sign flags, so the negated
 // variants pre-negate the product (via `Sn`) and/or the addend, exactly as Arm
 // applies `FPNeg` (which raises nothing) before `FPMulAdd`.
-pattern FMADD {
+template fmadd<EFFECTS: opaque>(negate_n: width, negate_a: width, apple_prsv: width) {
+    let nep_merging = scalar_nep_controls();
+    let nep_parent = read decoded operand 3 parent bits<128>;
+    static if apple_prsv {
+        let apple_enabled = read reg APPLE_PRSV_ENABLED : bits<1>;
+        let nep_merging = binop or(nep_merging, apple_enabled) : bits<1>;
+    }
     let n = read operand 1 : bits<dst_width>;
     let m = read operand 2 : bits<dst_width>;
     let a = read operand 3 : bits<dst_width>;
-    let result = fp_fma(n, m, a) : bits<dst_width>;
-    opaque () = fmadd_effects(n, m, a) : bits<dst_width>;
-    write operand 0 <- result;
+    static if negate_n {
+        let lhs = fp_unop neg(n) : bits<dst_width>;
+    } else {
+        let lhs = snapshot(n) : bits<dst_width>;
+    }
+    static if negate_a {
+        let addend = fp_unop neg(a) : bits<dst_width>;
+    } else {
+        let addend = snapshot(a) : bits<dst_width>;
+    }
+    let result = fp_fma(lhs, m, addend) : bits<dst_width>;
+    opaque () = EFFECTS(n, m, a) : bits<dst_width>;
+    expand scalar_nep_write(result, nep_parent, nep_merging);
     finish fallthrough;
 }
-
-// a - n*m
-pattern FMSUB {
-    let n = read operand 1 : bits<dst_width>;
-    let m = read operand 2 : bits<dst_width>;
-    let a = read operand 3 : bits<dst_width>;
-    let neg_n = fp_unop neg(n) : bits<dst_width>;
-    let result = fp_fma(neg_n, m, a) : bits<dst_width>;
-    opaque () = fmsub_effects(n, m, a) : bits<dst_width>;
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-// -(n*m) - a
-pattern FNMADD {
-    let n = read operand 1 : bits<dst_width>;
-    let m = read operand 2 : bits<dst_width>;
-    let a = read operand 3 : bits<dst_width>;
-    let neg_n = fp_unop neg(n) : bits<dst_width>;
-    let neg_a = fp_unop neg(a) : bits<dst_width>;
-    let result = fp_fma(neg_n, m, neg_a) : bits<dst_width>;
-    opaque () = fnmadd_effects(n, m, a) : bits<dst_width>;
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-// n*m - a
-pattern FNMSUB {
-    let n = read operand 1 : bits<dst_width>;
-    let m = read operand 2 : bits<dst_width>;
-    let a = read operand 3 : bits<dst_width>;
-    let neg_a = fp_unop neg(a) : bits<dst_width>;
-    let result = fp_fma(n, m, neg_a) : bits<dst_width>;
-    opaque () = fnmsub_effects(n, m, a) : bits<dst_width>;
-    write operand 0 <- result;
-    finish fallthrough;
-}
+program FMADD route "FMADD" = fmadd<fmadd_effects>(0, 0, 0);
+program FMSUB route "FMSUB" = fmadd<fmsub_effects>(1, 0, 0);
+program FNMADD route "FNMADD" = fmadd<fnmadd_effects>(1, 1, 0);
+program FNMSUB route "FNMSUB" = fmadd<fnmsub_effects>(0, 1, 0);
+program FMADD_APPLE_PRSV route "FMADD.apple_prsv" = fmadd<fmadd_effects>(0, 0, 1);
 
 // `FCSEL Sd, Sn, Sm, cond` = cond ? Sn : Sm, a bit-preserving select that
 // raises no FP exception (the shared conditional-select shape; the
 // two-operand arm keeps the destination).
-pattern FCSEL {
+template fcsel(apple_prsv: width) {
     let cond = eval_cond insn_predicate;
     let taken = read operand 1 : bits<dst_width>;
     static if operand_count >= 3 {
@@ -489,6 +494,14 @@ pattern FCSEL {
         let other = read operand 0 : bits<dst_width>;
     }
     let result = select(cond, taken, other);
-    write operand 0 <- result;
+    static if apple_prsv {
+        let apple_enabled = read reg APPLE_PRSV_ENABLED : bits<1>;
+        let parent = read decoded operand 1 parent bits<128>;
+        expand apple_prsv_write(result, parent, apple_enabled);
+    } else {
+        write operand 0 <- result;
+    }
     finish fallthrough;
 }
+program FCSEL route "FCSEL" = fcsel(0);
+program FCSEL_APPLE_PRSV route "FCSEL.apple_prsv" = fcsel(1);

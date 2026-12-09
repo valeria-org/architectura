@@ -1,6 +1,8 @@
 language asem 1.0;
 module arm64.fp_convert;
-import "registers.asem";
+import "fp_common.asem";
+
+register V0 = physical 256 arch 1;
 
 // Floating-point width conversions and integer <-> floating-point conversions,
 // scalar and AdvSIMD. Each `*_effects` boundary is the FPCR read / FPSR
@@ -519,10 +521,12 @@ opaque intrinsic fcvtzu_effects {
 // destination width from the register. Narrowing can raise OFC/UFC/IXC and S/D
 // inputs IDC under FZ.
 pattern FCVT {
+    let nep_merging = scalar_nep_controls();
+    let nep_parent = read decoded operand 0 parent bits<128>;
     let source = read operand 1 : bits<operand_width(1)>;
     let converted = fp_convert_ex(source) from bits<operand_width(1)> to bits<dst_width> round(control_reg FPCR);
     opaque () = fcvt_effects(source) : bits<operand_width(1)>;
-    write operand 0 <- converted;
+    expand scalar_nep_write(converted, nep_parent, nep_merging);
     finish fallthrough;
 }
 
@@ -595,8 +599,8 @@ program FCVTN2 route "FCVTN2" = fp_narrow<fcvtn2_effects>(0, 1);
 program FCVTXN2 route "FCVTXN2" = fp_narrow<fcvtxn2_effects>(1, 1);
 
 // `FCVTXN {Vd.<Tn>, Vn.<Tw> | Sd, Dn}` narrows binary64 to binary32 with
-// round-to-odd. The scalar form clears the full Q destination unless FPCR.NEP
-// merges into the old destination's upper 96 bits; that parent is snapshotted
+// round-to-odd. The scalar form clears the full Q destination unless
+// IsMerging(FPCR()) preserves the old destination's upper 96 bits; that parent is snapshotted
 // before the FP boundary and the complete result commits only after it
 // succeeds. The scalar slots are pinned to the vector arm's layout.
 pattern FCVTXN {
@@ -608,14 +612,14 @@ pattern FCVTXN {
         let control @slot(2) = read reg FPCR : bits<32>;
         let parent @slot(3) = read decoded operand 0 parent bits<128>;
         let converted @slot(1) = fp_convert_ex(source) from bits<operand_width(1)> to bits<dst_width> round(static odd);
+        let nep_mask = const 4 : bits<32>;
+        let relevant = binop and(control, nep_mask) : bits<32>;
+        opaque (effective) = round_controls(relevant) : bits<3>;
+        let shift = const 1 : bits<3>;
+        let merge_wide = binop lshr(effective, shift) : bits<3>;
+        let merging = trunc(merge_wide) : bits<1>;
         opaque () = fcvtxn_scalar_effects(source) : bits<operand_width(1)>;
-        let nep_shift = const 2 : bits<32>;
-        let nep_wide = binop lshr(control, nep_shift) : bits<32>;
-        let nep = trunc(nep_wide) : bits<1>;
-        let base = const 0 : bits<128>;
-        let base = select(nep, parent, base);
-        let full = vec_insert(base, converted, 0);
-        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        expand scalar_nep_write(converted, parent, merging);
         finish fallthrough;
     }
 }
@@ -649,7 +653,7 @@ fragment fixed_to_fp16_lane(elem: value, in_bits: const, is_signed: const, contr
     let fz16 = trunc(fz16_wide) : bits<1>;
     let ufe_shift = const 11 : bits<32>;
     let ufe_wide = binop lshr(control, ufe_shift) : bits<32>;
-    let ufe = trunc(ufe_wide) : bits<1>;
+    let raw_ufe = trunc(ufe_wide) : bits<1>;
     let rmode_shift = const 22 : bits<32>;
     let rmode_wide = binop lshr(control, rmode_shift) : bits<32>;
     let rmode_mask = const 3 : bits<32>;
@@ -805,6 +809,8 @@ fragment fixed_to_fp16_lane(elem: value, in_bits: const, is_signed: const, contr
     let st_ixc = const 16 : bits<32>;
     let st_ufc = const 8 : bits<32>;
     let tiny_for_ufc = select(ah, tiny_alternative, exp_lt_min);
+    let exact_underflow = binop and(tiny_for_ufc, raw_ufe) : bits<1>;
+    opaque (ufe) = underflow_enabled(exact_underflow) : bits<1>;
     let ufc_cond = binop or(inexact, ufe) : bits<1>;
     let raise_ufc = binop and(tiny_for_ufc, ufc_cond) : bits<1>;
     let norm_st = select(inexact, st_ixc, zero32);
@@ -852,22 +858,24 @@ fragment int_to_fp_fixed_packed(sign: signedness, is_signed: const, effects: opa
 }
 
 fragment int_to_fp_fixed_scalar(sign: signedness, is_signed: const, effects: opaque, fixed_effects: opaque) {
+    let nep_merging = scalar_nep_controls();
+    let nep_parent = read decoded operand 0 parent bits<128>;
     let source = read operand 1 : bits<operand_width(1)>;
     static if dst_width_eq(16) {
         let control = read reg FPCR : bits<32>;
         static if operand_width(1) >= 64 {
             expand fixed_to_fp16_lane(source, 64, is_signed, control) -> (converted, lane_status);
             opaque () = fixed_effects(source, lane_status) : bits<64>;
-            write operand 0 <- converted;
+            expand scalar_nep_write(converted, nep_parent, nep_merging);
         } else {
             static if operand_width(1) >= 32 {
                 expand fixed_to_fp16_lane(source, 32, is_signed, control) -> (converted, lane_status);
                 opaque () = fixed_effects(source, lane_status) : bits<32>;
-                write operand 0 <- converted;
+                expand scalar_nep_write(converted, nep_parent, nep_merging);
             } else {
                 expand fixed_to_fp16_lane(source, 16, is_signed, control) -> (converted, lane_status);
                 opaque () = fixed_effects(source, lane_status) : bits<16>;
-                write operand 0 <- converted;
+                expand scalar_nep_write(converted, nep_parent, nep_merging);
             }
         }
     } else {
@@ -876,12 +884,13 @@ fragment int_to_fp_fixed_scalar(sign: signedness, is_signed: const, effects: opa
             let scale = const shl(sub(127, imm_of_operand(2)), 23) : bits<32>;
             let scaled = fp_binop mul(unscaled, scale) : bits<32>;
             opaque () = effects(source) : bits<operand_width(1)>;
-            write operand 0 <- scaled;
+            expand scalar_nep_write(scaled, nep_parent, nep_merging);
         } else {
             let scale = const shl(sub(1023, imm_of_operand(2)), 52) : bits<64>;
             let scaled = fp_binop mul(unscaled, scale) : bits<64>;
             opaque () = effects(source) : bits<operand_width(1)>;
-            write operand 0 <- scaled;
+            let scalar = zext(scaled) : bits<dst_width>;
+            expand scalar_nep_write(scalar, nep_parent, nep_merging);
         }
     }
 }
@@ -898,10 +907,12 @@ fragment int_to_fp_packed(sign: signedness, effects: opaque) {
 }
 
 fragment int_to_fp_scalar(sign: signedness, effects: opaque) {
+    let nep_merging = scalar_nep_controls();
+    let nep_parent = read decoded operand 0 parent bits<128>;
     let source = read operand 1 : bits<operand_width(1)>;
     let converted = int_to_fp_ex sign(source) : bits<dst_width> round(control_reg FPCR);
     opaque () = effects(source) : bits<operand_width(1)>;
-    write operand 0 <- converted;
+    expand scalar_nep_write(converted, nep_parent, nep_merging);
 }
 
 template int_to_fp<SIGN: signedness, EFFECTS: opaque, FIXED_EFFECTS: opaque>(is_signed: width) {
@@ -1077,25 +1088,34 @@ fragment fp_to_int_fixed_packed(sign: signedness, effects: opaque) {
 }
 
 fragment fp_to_int_fixed_scalar(sign: signedness, effects: opaque) {
+    static if operand_register_in_range(0, V0, 32) {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 0 parent bits<128>;
+    } else {
+        let nep_parent = const 0 : bits<128>;
+        let nep_merging = const 0 : bits<1>;
+    }
     let source = read operand 1 : bits<operand_width(1)>;
     static if operand_width(1) >= 64 {
         expand fp32_64_scale_for_to_int(source, 64) -> (to_int_in);
         let converted = fp_to_int_ex sign(to_int_in) : bits<dst_width> round(static zero);
         opaque () = effects(source) : bits<64>;
-        write operand 0 <- converted;
     } else {
         static if operand_width(1) >= 32 {
             expand fp32_64_scale_for_to_int(source, 32) -> (to_int_in);
             let converted = fp_to_int_ex sign(to_int_in) : bits<dst_width> round(static zero);
             opaque () = effects(source) : bits<32>;
-            write operand 0 <- converted;
         } else {
             let control = read reg FPCR : bits<32>;
             expand fp16_scale_to_fp64(source, control) -> (scaled64);
             let converted = fp_to_int_ex sign(scaled64) : bits<dst_width> round(static zero);
             opaque () = effects(source) : bits<16>;
-            write operand 0 <- converted;
         }
+    }
+    static if operand_register_in_range(0, V0, 32) {
+        expand scalar_nep_write(converted, nep_parent, nep_merging);
+    } else {
+        write operand 0 <- converted;
     }
 }
 
@@ -1111,10 +1131,21 @@ fragment fp_to_int_packed(sign: signedness, mode: round, effects: opaque) {
 }
 
 fragment fp_to_int_scalar(sign: signedness, mode: round, effects: opaque) {
+    static if operand_register_in_range(0, V0, 32) {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 0 parent bits<128>;
+    } else {
+        let nep_parent = const 0 : bits<128>;
+        let nep_merging = const 0 : bits<1>;
+    }
     let source = read operand 1 : bits<operand_width(1)>;
     let converted = fp_to_int_ex sign(source) : bits<dst_width> round(static mode);
     opaque () = effects(source) : bits<operand_width(1)>;
-    write operand 0 <- converted;
+    static if operand_register_in_range(0, V0, 32) {
+        expand scalar_nep_write(converted, nep_parent, nep_merging);
+    } else {
+        write operand 0 <- converted;
+    }
 }
 
 template fp_to_int<SIGN: signedness, MODE: round, EFFECTS: opaque>() {
@@ -1126,14 +1157,14 @@ template fp_to_int<SIGN: signedness, MODE: round, EFFECTS: opaque>() {
         finish fallthrough;
     }
 }
-program FCVTAS @slots(4) route "FCVTAS" = fp_to_int<signed, nearest_away, fcvtas_effects>();
-program FCVTAU @slots(4) route "FCVTAU" = fp_to_int<unsigned, nearest_away, fcvtau_effects>();
-program FCVTNS @slots(4) route "FCVTNS" = fp_to_int<signed, nearest, fcvtns_effects>();
-program FCVTNU @slots(4) route "FCVTNU" = fp_to_int<unsigned, nearest, fcvtnu_effects>();
-program FCVTMS @slots(4) route "FCVTMS" = fp_to_int<signed, down, fcvtms_effects>();
-program FCVTMU @slots(4) route "FCVTMU" = fp_to_int<unsigned, down, fcvtmu_effects>();
-program FCVTPS @slots(4) route "FCVTPS" = fp_to_int<signed, up, fcvtps_effects>();
-program FCVTPU @slots(4) route "FCVTPU" = fp_to_int<unsigned, up, fcvtpu_effects>();
+program FCVTAS route "FCVTAS" = fp_to_int<signed, nearest_away, fcvtas_effects>();
+program FCVTAU route "FCVTAU" = fp_to_int<unsigned, nearest_away, fcvtau_effects>();
+program FCVTNS route "FCVTNS" = fp_to_int<signed, nearest, fcvtns_effects>();
+program FCVTNU route "FCVTNU" = fp_to_int<unsigned, nearest, fcvtnu_effects>();
+program FCVTMS route "FCVTMS" = fp_to_int<signed, down, fcvtms_effects>();
+program FCVTMU route "FCVTMU" = fp_to_int<unsigned, down, fcvtmu_effects>();
+program FCVTPS route "FCVTPS" = fp_to_int<signed, up, fcvtps_effects>();
+program FCVTPU route "FCVTPU" = fp_to_int<unsigned, up, fcvtpu_effects>();
 
 // `FCVTZ{S,U}` also have the fixed-point spelling; unscaled forms round to zero.
 template fp_to_int_fixed<SIGN: signedness, EFFECTS: opaque>() {
@@ -1157,3 +1188,54 @@ template fp_to_int_fixed<SIGN: signedness, EFFECTS: opaque>() {
 }
 program FCVTZS route "FCVTZS" = fp_to_int_fixed<signed, fcvtzs_effects>();
 program FCVTZU route "FCVTZU" = fp_to_int_fixed<unsigned, fcvtzu_effects>();
+
+// FEAT_FPRCVT, Arm A64 ISA 2026-09, {fcvt*,scvtf,ucvtf}_sisd.xml:
+// these scalar conversions target the low part of Vd. IsMerging(FPCR())
+// selects the old Vd above the destination element, with the usual AFP
+// and Streaming SVE controls. Snapshot the parent before the effects
+// boundary and commit the complete result only after it succeeds.
+fragment fp_register_conversion_base() -> (base) {
+    let control = read reg FPCR : bits<32>;
+    let nep_mask = const 4 : bits<32>;
+    let relevant = binop and(control, nep_mask) : bits<32>;
+    opaque (effective) = sign_controls(relevant) : bits<2>;
+    let shift = const 1 : bits<2>;
+    let shifted = binop lshr(effective, shift) : bits<2>;
+    let merge = trunc(shifted) : bits<1>;
+    let old_destination = read decoded operand 0 parent bits<128>;
+    let zero = const 0 : bits<128>;
+    let base = select(merge, old_destination, zero);
+}
+
+template fp_register_to_integer<SIGN: signedness, MODE: round, EFFECTS: opaque>() {
+    expand fp_register_conversion_base() -> (base);
+    let source = read operand 1 : bits<operand_width(1)>;
+    let converted = fp_to_int_ex SIGN(source) : bits<dst_width> round(static MODE);
+    opaque () = EFFECTS(source) : bits<operand_width(1)>;
+    let result = vec_insert(base, converted, 0);
+    write decoded operand 0 <- result : bits<128> parent bits<128> zero_extend;
+    finish fallthrough;
+}
+
+template integer_register_to_fp<SIGN: signedness, EFFECTS: opaque>() {
+    expand fp_register_conversion_base() -> (base);
+    let source = read operand 1 : bits<operand_width(1)>;
+    let converted = int_to_fp_ex SIGN(source) : bits<dst_width> round(control_reg FPCR);
+    opaque () = EFFECTS(source) : bits<operand_width(1)>;
+    let result = vec_insert(base, converted, 0);
+    write decoded operand 0 <- result : bits<128> parent bits<128> zero_extend;
+    finish fallthrough;
+}
+
+program FCVTAS_FPRCVT route "FCVTAS.fprcvt" = fp_register_to_integer<signed, nearest_away, fcvtas_effects>();
+program FCVTAU_FPRCVT route "FCVTAU.fprcvt" = fp_register_to_integer<unsigned, nearest_away, fcvtau_effects>();
+program FCVTNS_FPRCVT route "FCVTNS.fprcvt" = fp_register_to_integer<signed, nearest, fcvtns_effects>();
+program FCVTNU_FPRCVT route "FCVTNU.fprcvt" = fp_register_to_integer<unsigned, nearest, fcvtnu_effects>();
+program FCVTMS_FPRCVT route "FCVTMS.fprcvt" = fp_register_to_integer<signed, down, fcvtms_effects>();
+program FCVTMU_FPRCVT route "FCVTMU.fprcvt" = fp_register_to_integer<unsigned, down, fcvtmu_effects>();
+program FCVTPS_FPRCVT route "FCVTPS.fprcvt" = fp_register_to_integer<signed, up, fcvtps_effects>();
+program FCVTPU_FPRCVT route "FCVTPU.fprcvt" = fp_register_to_integer<unsigned, up, fcvtpu_effects>();
+program FCVTZS_FPRCVT route "FCVTZS.fprcvt" = fp_register_to_integer<signed, zero, fcvtzs_effects>();
+program FCVTZU_FPRCVT route "FCVTZU.fprcvt" = fp_register_to_integer<unsigned, zero, fcvtzu_effects>();
+program SCVTF_FPRCVT route "SCVTF.fprcvt" = integer_register_to_fp<signed, scvtf_effects>();
+program UCVTF_FPRCVT route "UCVTF.fprcvt" = integer_register_to_fp<unsigned, ucvtf_effects>();

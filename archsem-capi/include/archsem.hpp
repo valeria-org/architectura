@@ -2971,6 +2971,12 @@ public:
         const auto status = archsem_machine_bind_arm64_bit_permute(owned_.get(), sve, streaming, &error);
         check(status, error);
     }
+    void bind_arm64_chkfeat(bool implemented, bool gcs_enabled) {
+        archsem_error *error = nullptr;
+        const auto status = archsem_machine_bind_arm64_chkfeat(
+            owned_.get(), implemented, gcs_enabled, &error);
+        check(status, error);
+    }
     void set_guest_service_handler(archsem_guest_service_fn handler, void *context,
                                    uint32_t max_mutations) {
         archsem_machine_set_guest_service_handler(owned_.get(), handler, context, max_mutations);

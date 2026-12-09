@@ -6,6 +6,9 @@ module arm64.registers;
 register FPCR = system 512 arch 1;
 register FPSR = system 513 arch 1;
 register FPMR = system 514 arch 1;
+register PAR_EL1 = system 672 arch 1;
+register HCR_EL2 = system 688 arch 1;
+register PSTATE = system 1684 arch 1;
 // PSTATE.SM (streaming SVE mode).
 register SM = system 1281 arch 1;
 // PSTATE.ZA.

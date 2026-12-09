@@ -1,0 +1,13 @@
+language asem 1.0;
+module arm64.apple_prsv;
+
+// Resolved ACTLR_EL1.EnPRSV. Decode selects these routes only on CPUs
+// implementing AIDR_EL1.PSRV. Apple PRSV does not change FPCR.NEP.
+register APPLE_PRSV_ENABLED = system 1750 arch 1;
+
+fragment apple_prsv_write(result: bits<dst_width>, parent: bits<128>, enabled: bits<1>) {
+    let merged = vec_insert(parent, result, 0);
+    let cleared = zext(result) : bits<128>;
+    let full = select(enabled, merged, cleared);
+    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+}

@@ -336,6 +336,18 @@ name = "arm64_dczva_probe"
 required-features = ["arm64-guest"]
 
 [[example]]
+name = "arm64_gcs_store_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gcs_stack_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gcsb_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
 name = "arm64_pair_policy"
 required-features = ["arm64-semantics"]
 
@@ -420,6 +432,34 @@ name = "arm64_rcpc_probe"
 required-features = ["arm64-guest"]
 
 [[example]]
+name = "arm64_ls64_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_rcw_masks_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_rcw_translation_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_rcw_d128_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_bti_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_instruction_exception_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_pauth_context_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
 name = "arm64_sve_division_probe"
 required-features = ["arm64", "symex", "serde"]
 
@@ -430,3 +470,103 @@ required-features = ["arm64-guest", "symex", "serde"]
 [[example]]
 name = "arm64_sve_bit_permute_probe"
 required-features = ["arm64-guest", "symex", "serde"]
+
+[[example]]
+name = "arm64_tme_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_flat_tme_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_shared_flat_tme_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_apple_mul53_probe"
+required-features = ["arm64", "symex", "serde"]
+
+[[example]]
+name = "arm64_apple_tso_probe"
+required-features = ["arm64-semantics"]
+
+[[example]]
+name = "arm64_apple_system_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_apple_apflg_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_apple_prsv_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_scalar_nep_convert_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_streaming_fp_traps_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_stack_control_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_apple_afpcr_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_apple_afp_fmul_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_apple_afp_minmax_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_wkdm_t8030_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gxf_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_at_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_daif_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_esb_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_profile_sync_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gcs_pauth_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gcs_exlock_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gcs_exception_pe_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gcspr_probe"
+required-features = ["arm64-guest"]
+
+[[example]]
+name = "arm64_gcs_control_registers_probe"
+required-features = ["arm64-guest"]

@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum InstructionBoundary {
     Isb,
     SupervisorCallEntry,
+    /// An actual A64 service call or BRK entry. With ExS and EIS=0 the
+    /// instruction does not impose a fetch barrier.
+    CallOrBreakpointEntry,
     OtherExceptionEntry,
     ExceptionReturn,
 }
@@ -52,9 +55,9 @@ impl ContextSynchronization {
     pub const fn synchronizes_context(self, boundary: InstructionBoundary) -> bool {
         match boundary {
             InstructionBoundary::Isb => true,
-            InstructionBoundary::SupervisorCallEntry | InstructionBoundary::OtherExceptionEntry => {
-                !self.exs || self.eis
-            }
+            InstructionBoundary::SupervisorCallEntry
+            | InstructionBoundary::CallOrBreakpointEntry
+            | InstructionBoundary::OtherExceptionEntry => !self.exs || self.eis,
             InstructionBoundary::ExceptionReturn => !self.exs || self.eos,
         }
     }

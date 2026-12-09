@@ -33,6 +33,16 @@ mod scalable;
 mod scalar_integer;
 mod system;
 
+const APPLE_ENTRIES: &[SemEntry] = &[
+    SemEntry::native("MUL53LO"),
+    SemEntry::native("MUL53HI"),
+    SemEntry::native("WKDMC"),
+    SemEntry::native("WKDMD"),
+    SemEntry::native("AT_AS1ELX"),
+    SemEntry::native("SDSB"),
+    SemEntry::native("DC_INCPA4K"),
+];
+
 // Keep the category slices in their historical order: decoder-facing semantic
 // indices are stable identities and must not change when categories grow.
 const TABLE_PARTS: &[&[SemEntry]] = &[
@@ -75,6 +85,7 @@ const TABLE_PARTS: &[&[SemEntry]] = &[
     floating_point::RECIPROCAL_ENTRIES,
     scalable::ENTRIES,
     system::SUPPLEMENTAL_ENTRIES,
+    APPLE_ENTRIES,
 ];
 
 const fn table_len(parts: &[&[SemEntry]]) -> usize {
@@ -142,9 +153,21 @@ mod tests {
 
     #[test]
     fn table_order_and_published_indices_are_stable() {
-        assert_eq!(ARM64_SEMANTICS.len(), 1506);
+        assert_eq!(ARM64_SEMANTICS.len(), 1513);
         assert_eq!(
             mnemonic_order_fingerprint(ARM64_SEMANTICS),
+            0xbb57_651a_3240_bc42
+        );
+        assert_eq!(
+            mnemonic_order_fingerprint(&ARM64_SEMANTICS[..1512]),
+            0x70b1_6fa6_5115_80c8
+        );
+        assert_eq!(
+            mnemonic_order_fingerprint(&ARM64_SEMANTICS[..1508]),
+            0xb1cd_c68e_c8b7_9900
+        );
+        assert_eq!(
+            mnemonic_order_fingerprint(&ARM64_SEMANTICS[..1506]),
             0xe5c2_cfb9_f639_786a
         );
         assert_eq!(

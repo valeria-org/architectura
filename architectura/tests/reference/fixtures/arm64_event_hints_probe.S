@@ -13,6 +13,38 @@
 .endm
 
 _start:
+#ifdef CHKFEAT
+    mrs x23, ID_AA64PFR1_EL1
+    ubfx x23, x23, #44, #4
+    cbz x23, 1f
+    msr S3_6_C2_C5_0, xzr          // GCSCR_EL3.PCRSEL=0.
+    isb
+1:
+    mov x16, #-1
+    .inst 0xd503251f
+    mov x22, x16
+    cbz x23, 2f
+    mov x0, #1
+    msr S3_6_C2_C5_0, x0           // Enable procedure return records at EL3.
+    isb
+2:
+    mov x16, #-1
+    .inst 0xd503251f
+    mov x24, x16
+    cbz x23, 3f
+    msr S3_6_C2_C5_0, xzr          // Printing must not use a guarded stack.
+    isb
+3:
+    mov x19, x23
+    bl print_hex
+    mov x19, x22
+    bl print_hex
+    mov x19, x24
+    bl print_hex
+    adr x1, exit_block
+    mov x0, #0x20
+    hlt #0xf000
+#endif
     adr x0, vectors
     msr vbar_el3, x0
     mov x0, #0x80000000            // HCR_EL2.RW, no EL2 WFx traps.

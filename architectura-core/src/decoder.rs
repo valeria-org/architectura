@@ -837,6 +837,43 @@ pub trait InsnView {
         false
     }
 
+    /// Whether the decode context admits FEAT_GCS effects on ordinary A64
+    /// branches with link and procedure returns.
+    fn aarch64_gcs_implemented(&self) -> bool {
+        false
+    }
+
+    /// Whether this decoded instruction belongs to a CPU implementing Apple APFLG.
+    fn aarch64_apple_apflg_implemented(&self) -> bool {
+        false
+    }
+
+    /// Whether this decoded instruction belongs to a CPU implementing Apple PRSV.
+    fn aarch64_apple_prsv_implemented(&self) -> bool {
+        false
+    }
+
+    /// Whether this decoded instruction belongs to a CPU implementing Apple AFP.
+    fn aarch64_apple_afp_implemented(&self) -> bool {
+        false
+    }
+
+    /// Opt in to the bounded Apple AFP scalar FMUL variant.
+    fn aarch64_apple_afp_fmul_enabled(&self) -> bool {
+        false
+    }
+
+    /// Opt in to the bounded Apple AFP scalar min/max variants.
+    fn aarch64_apple_afp_minmax_enabled(&self) -> bool {
+        false
+    }
+
+    /// Capability for an AArch64 range prefetch. A decoded legacy no-op
+    /// must report false. Raw semantic views describe the enabled form.
+    fn aarch64_rprfm_implemented(&self) -> bool {
+        true
+    }
+
     /// Fully decoded architecture barrier metadata when it depends on instruction
     /// operands (for example AArch64 DMB/DSB option fields).
     fn fence_request(&self) -> Option<FenceRequest> {

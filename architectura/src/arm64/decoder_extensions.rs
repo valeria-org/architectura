@@ -1,6 +1,7 @@
 //! Exact published forms missing from the pinned decoder. Raw words are the
 //! encoding authority; no existing fARM64 Code is repurposed for these forms.
 //! This module maps each word to its published operands and authored program.
+use crate::arm64::apple::system::Instruction as AppleSystemInstruction;
 use crate::arm64::programs::sysptr_decoder_ext as generated;
 pub use crate::arm64::{conditional_fault::ConditionalFault, ls64::OrderedTransfer};
 use architectura_core::{OperandView, SemProgram};
@@ -15,6 +16,8 @@ pub enum Form {
     SveOrdered { load: bool },
     ScopedReleaseBoundary,
     ScopeRelease,
+    AppleMul53 { high: bool },
+    AppleSystem(AppleSystemInstruction),
 }
 /// Independently specified representatives, including both lane selectors.
 pub const REPRESENTATIVES: &[u32] = &[
@@ -22,7 +25,8 @@ pub const REPRESENTATIVES: &[u32] = &[
     0xdac18ffe, 0xdac1bbfe, 0xdac1bffe, 0xf8bfd000, 0xf87f9000, 0xf860b000, 0xf860a000, 0xf6000000,
     0xf6200000, 0xf6200200, 0xf6400000, 0xf6600000, 0xf6600200, 0xf6800000, 0xf6a00000, 0xd4200010,
     0x76000240, 0x76000260, 0x76000000, 0xf6000200, 0xf6400200, 0xf6c00200, 0xf6e00200, 0xf6000240,
-    0x85806000, 0xe5c00000, 0xd503271f, 0xd50326df, 0xd50326ff,
+    0x85806000, 0xe5c00000, 0xd503271f, 0xd50326df, 0xd50326ff, 0x00200001, 0x00200401, 0x00200801,
+    0x00200ffe, 0x0020145f, 0x00201460, 0x00201461, 0x00201462, 0x00201463, 0x00201308,
 ];
 
 /// One word per adapter-owned encoding identity, in catalog order.
@@ -32,6 +36,7 @@ pub(crate) const IDENTITY_WORDS: &[u32] = &[
     0xdac1bffe, 0xf8bfd000, 0xf87f9000, 0xf860b000, 0xf860a000, 0xf6000000, 0xf6200000, 0xf6200200,
     0xf6400000, 0xf6600000, 0xf6600200, 0xf6800000, 0xf6a00000, 0xd4200010, 0x76000240, 0x76000260,
     0x85806000, 0xe5c00000, 0xd503271f, 0xd50326df, 0xf6000200, 0xf6400200, 0xf6c00200, 0xf6e00200,
+    0x00200000, 0x00200400, 0x00200800, 0x00200c00, 0x00201440, 0x00201460, 0x00201308,
 ];
 impl Form {
     #[cfg(feature = "arm64")]
@@ -46,6 +51,8 @@ impl Form {
             Self::OrderedLs64(_) => Some(ARM64_FEATURE_LSC64B),
             Self::ConditionalFault(_) => Some(ARM64_FEATURE_CFLT),
             Self::SveOrdered { .. } => Some(ARM64_FEATURE_SVE_LRCPC),
+            Self::AppleMul53 { .. } => Some(crate::arm64::manifest::ARM64_FEATURE_APPLE_MUL53),
+            Self::AppleSystem(instruction) => Some(instruction.decode_feature()),
             // These encodings remain valid HINTs when FEAT_RLCS is absent.
             Self::Table { .. }
             | Self::Lane { .. }
@@ -69,6 +76,16 @@ impl Form {
     }
 
     pub fn decode(word: u32) -> Option<Self> {
+        // Apple H10 and M-series hardware encodings, corroborated by
+        // Asahi's Apple Proprietary Instructions documentation and InstrSem.
+        if word & 0xffff_f800 == 0x0020_0000 {
+            return Some(Self::AppleMul53 {
+                high: word & 0x400 != 0,
+            });
+        }
+        if let Some(instruction) = AppleSystemInstruction::decode(word) {
+            return Some(Self::AppleSystem(instruction));
+        }
         if let Some(fault) = ConditionalFault::decode(word) {
             return Some(Self::ConditionalFault(fault));
         }
@@ -129,6 +146,9 @@ impl Form {
             Self::SveOrdered { load: false } => "STLRO",
             Self::ScopedReleaseBoundary => "SLBND",
             Self::ScopeRelease => "SRLS",
+            Self::AppleMul53 { high: false } => "MUL53LO",
+            Self::AppleMul53 { high: true } => "MUL53HI",
+            Self::AppleSystem(instruction) => instruction.mnemonic(),
             Self::Auth171615 {
                 authenticate: false,
                 key_b: false,
@@ -160,6 +180,9 @@ impl Form {
             Self::SveOrdered { load: false } => "ArmStlroZ",
             Self::ScopedReleaseBoundary => "ArmSlbnd",
             Self::ScopeRelease => "ArmSrls",
+            Self::AppleMul53 { high: false } => "AppleMul53lo",
+            Self::AppleMul53 { high: true } => "AppleMul53hi",
+            Self::AppleSystem(instruction) => instruction.identity(),
             Self::Auth171615 {
                 authenticate: false,
                 key_b: false,
@@ -187,6 +210,16 @@ impl Form {
     }
 
     pub fn operands(self, word: u32) -> Vec<OperandView> {
+        if let Self::AppleSystem(instruction) = self {
+            return instruction.operands();
+        }
+        if matches!(self, Self::AppleMul53 { .. }) {
+            use crate::arm64::regmap::{ARCH, VEC_BASE};
+            use architectura_core::RegisterDesc;
+            return [word & 31, (word >> 5) & 31]
+                .map(|r| OperandView::Register(RegisterDesc::physical(VEC_BASE + r, ARCH, 128)))
+                .into();
+        }
         if let Self::ConditionalFault(fault) = self {
             return fault.operands(word);
         }
@@ -255,13 +288,26 @@ impl Form {
                 | Self::ConditionalFault(_)
                 | Self::SveOrdered { .. }
                 | Self::ScopedReleaseBoundary
-                | Self::ScopeRelease => {
+                | Self::ScopeRelease
+                | Self::AppleMul53 { .. }
+                | Self::AppleSystem(_) => {
                     unreachable!()
                 }
             }),
         ]
     }
     pub fn disassembly(self, word: u32) -> String {
+        if let Self::AppleSystem(instruction) = self {
+            return instruction.disassembly();
+        }
+        if matches!(self, Self::AppleMul53 { .. }) {
+            return format!(
+                "{}.2d v{}, v{}",
+                self.mnemonic().to_ascii_lowercase(),
+                word & 31,
+                (word >> 5) & 31
+            );
+        }
         if let Self::ConditionalFault(fault) = self {
             return fault.disassembly(word);
         }
@@ -313,7 +359,9 @@ impl Form {
             | Self::ConditionalFault(_)
             | Self::SveOrdered { .. }
             | Self::ScopedReleaseBoundary
-            | Self::ScopeRelease => unreachable!(),
+            | Self::ScopeRelease
+            | Self::AppleMul53 { .. }
+            | Self::AppleSystem(_) => unreachable!(),
         };
         format!(
             "{} {operand}, [{base}]",
@@ -343,6 +391,9 @@ pub fn program_for(word: u32) -> Option<&'static SemProgram> {
         }
         Form::Auth171615 { authenticate, .. } => {
             return crate::arm64::pauth::program_for_171615(authenticate);
+        }
+        Form::AppleMul53 { .. } | Form::AppleSystem(_) => {
+            return crate::arm64::apple::prototype_for(f.mnemonic());
         }
     })?;
     // Lane loads use the existing CurrentVL upper-storage finalization.

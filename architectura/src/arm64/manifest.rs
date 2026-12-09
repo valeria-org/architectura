@@ -134,6 +134,24 @@ const BANKS: &[RegisterBank] = &[
         banked_by: None,
     },
     RegisterBank {
+        name: "par_el1",
+        base_cid: regmap::PAR_EL1,
+        count: 1,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "virtual_serror",
+        base_cid: regmap::HCR_EL2,
+        count: 3,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
         name: "amx_x",
         base_cid: regmap::AMX_X_BASE,
         count: 8,
@@ -214,6 +232,105 @@ const BANKS: &[RegisterBank] = &[
         role: RegisterRole::System,
         banked_by: None,
     },
+    RegisterBank {
+        name: "gxf_current_g",
+        base_cid: regmap::GXF_CURRENT_G,
+        count: 1,
+        widths: &[1],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "gxf_pstate",
+        base_cid: regmap::GXF_PSTATE,
+        count: 1,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "gxf_banks",
+        base_cid: regmap::GXF_BANK_BASE,
+        count: (2 * regmap::GXF_BANK_SIZE) as u16,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "gxf_stack",
+        base_cid: regmap::GXF_STACK_BASE,
+        count: 5,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "apple_apflg_enabled",
+        base_cid: regmap::REG_APPLE_APFLG_ENABLED.id.cid,
+        count: 1,
+        widths: &[1],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "apple_apflg_flags",
+        base_cid: regmap::REG_APPLE_APFLG_FLAGS.id.cid,
+        count: 1,
+        widths: &[2],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "apple_aspsr",
+        base_cid: super::apple::apflg::REG_ASPSR_EL1.id.cid,
+        count: 2,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "apple_prsv_enabled",
+        base_cid: super::apple::prsv::REG_APPLE_PRSV_ENABLED.id.cid,
+        count: 1,
+        widths: &[1],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "apple_afp_enabled",
+        base_cid: super::apple::afpcr::REG_APPLE_AFP_ENABLED.id.cid,
+        count: 1,
+        widths: &[1],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "apple_afpcr_el0",
+        base_cid: super::apple::afpcr::REG_AFPCR_EL0.id.cid,
+        count: 1,
+        widths: &[2],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "rcw_masks",
+        base_cid: regmap::REG_RCWMASK_EL1.id.cid,
+        count: 2,
+        widths: &[128],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
 ];
 
 const FLAGS: &[FlagDesc] = &[
@@ -270,6 +387,30 @@ pub const ARM64_FEATURE_LSCP: DecodeFeature = DecodeFeature(20);
 pub const ARM64_FEATURE_CPA: DecodeFeature = DecodeFeature(21);
 /// Intent-to-read semantics for the specified immediate-form PRFM hint.
 pub const ARM64_FEATURE_PCDPHINT: DecodeFeature = DecodeFeature(22);
+/// Apple's destructive two-lane 53-bit integer multipliers.
+pub const ARM64_FEATURE_APPLE_MUL53: DecodeFeature = DecodeFeature(23);
+/// Apple's private page compression and decompression forms.
+pub const ARM64_FEATURE_APPLE_WKDM: DecodeFeature = DecodeFeature(24);
+/// Apple's private in-place address-translation form.
+pub const ARM64_FEATURE_APPLE_AT_AS1ELX: DecodeFeature = DecodeFeature(25);
+/// Apple's private SDSB selector forms.
+pub const ARM64_FEATURE_APPLE_SDSB: DecodeFeature = DecodeFeature(26);
+/// Guarded Control Stack effects of ordinary branches with link and returns.
+pub const ARM64_FEATURE_GCS: DecodeFeature = DecodeFeature(27);
+/// Apple's documented DC INCPA4K X8 cache-maintenance word.
+pub const ARM64_FEATURE_APPLE_DC_INCPA4K: DecodeFeature = DecodeFeature(28);
+/// Apple AIDR_EL1.APFLG capability. Effective ACTLR.EnAPFLG is guest state.
+pub const ARM64_FEATURE_APPLE_APFLG: DecodeFeature = DecodeFeature(29);
+/// FEAT_RPRFM activates range prefetch encodings that otherwise decode as no-ops.
+pub const ARM64_FEATURE_RPRFM: DecodeFeature = DecodeFeature(30);
+/// Apple AIDR_EL1.PSRV capability. Effective ACTLR_EL1.EnPRSV is guest state.
+pub const ARM64_FEATURE_APPLE_PRSV: DecodeFeature = DecodeFeature(31);
+/// Apple AIDR_EL1.AFP capability for AFPCR access. EnAFP is guest state.
+pub const ARM64_FEATURE_APPLE_AFP: DecodeFeature = DecodeFeature(32);
+/// Select the bounded Apple AFP FMUL.S model on an Apple AFP-capable profile.
+pub const ARM64_FEATURE_APPLE_AFP_FMUL: DecodeFeature = DecodeFeature(33);
+/// Select the bounded Apple AFP scalar min/max model.
+pub const ARM64_FEATURE_APPLE_AFP_MINMAX: DecodeFeature = DecodeFeature(34);
 
 const EXTENSIONS: &[Extension] = &[
     Extension::new("neon"),
@@ -295,6 +436,18 @@ const EXTENSIONS: &[Extension] = &[
     Extension::new("lscp"),
     Extension::new("cpa"),
     Extension::new("pcdphint"),
+    Extension::new("apple_mul53"),
+    Extension::new("apple_wkdm"),
+    Extension::new("apple_at_as1elx"),
+    Extension::new("apple_sdsb"),
+    Extension::new("gcs"),
+    Extension::new("apple_dc_incpa4k"),
+    Extension::new("apple_apflg"),
+    Extension::new("rprfm"),
+    Extension::new("apple_prsv"),
+    Extension::new("apple_afp"),
+    Extension::new("apple_afp_fmul"),
+    Extension::new("apple_afp_minmax"),
 ];
 
 pub const ARM64_PROFILE_BASE: ArchitectureProfileId = ArchitectureProfileId::new(0);

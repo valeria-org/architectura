@@ -1,6 +1,7 @@
 language asem 1.0;
 module arm64.fp_mask_compare;
 import "fp_common.asem";
+import "apple_prsv.asem";
 
 opaque intrinsic fcmeq_effects {
     identity: "aarch64.fcmeq.effects";
@@ -27,7 +28,10 @@ opaque intrinsic fcmeq_effects {
 
 
 
-pattern FCMEQ {
+template fcmeq(apple_prsv: width) {
+    static if apple_prsv {
+        let apple_enabled = read reg APPLE_PRSV_ENABLED : bits<1>;
+    }
     let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
     let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
     let control = read reg FPCR : bits<32>;
@@ -50,6 +54,9 @@ pattern FCMEQ {
     let two3 = const 2 : bits<3>;
     let merge_wide = binop lshr(effective,one3) : bits<3>;
     let merging = trunc(merge_wide) : bits<1>;
+    static if apple_prsv {
+        let merging = binop or(merging,apple_enabled) : bits<1>;
+    }
     let fiz_wide = binop lshr(effective,two3) : bits<3>;
     let fiz = trunc(fiz_wide) : bits<1>;
     let status_zero = const 0 : bits<32>;
@@ -191,6 +198,8 @@ pattern FCMEQ {
     finish fallthrough;
 
 }
+program FCMEQ route "FCMEQ" = fcmeq(0);
+program FCMEQ_APPLE_PRSV route "FCMEQ.apple_prsv" = fcmeq(1);
 opaque intrinsic fcmgt_effects {
     identity: "aarch64.fcmgt.effects";
     revision: 1;

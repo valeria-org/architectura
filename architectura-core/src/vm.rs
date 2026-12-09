@@ -922,6 +922,17 @@ pub enum FenceSpec {
     Instruction { fallback: FenceRequest },
 }
 
+impl FenceSpec {
+    pub(crate) fn resolve(self, insn: Option<&dyn InsnView>) -> FenceRequest {
+        match self {
+            Self::Explicit(request) => request,
+            Self::Instruction { fallback } => {
+                insn.and_then(InsnView::fence_request).unwrap_or(fallback)
+            }
+        }
+    }
+}
+
 /// One micro-op. Slots are named by index; widths/immediates are [`ImmExpr`]s.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
@@ -3402,8 +3413,8 @@ fn prepare_program<E: IrEmitter>(
         }
     }
     preflight_atomics(&report, ctx.emitter)?;
-    if report.requires_fence_contracts {
-        ctx.emitter.preflight_fence_contract()?;
+    for request in &report.fence_requests {
+        ctx.emitter.preflight_fence_request(request)?;
     }
     for &reservation in &report.reservation_clears {
         ctx.emitter.preflight_reservation_clear(reservation)?;
@@ -3607,8 +3618,8 @@ pub fn run_repeat_program_with_limits<E: IrEmitter>(
         }
     }
     preflight_atomics(&report, ctx.emitter)?;
-    if report.requires_fence_contracts {
-        ctx.emitter.preflight_fence_contract()?;
+    for request in &report.fence_requests {
+        ctx.emitter.preflight_fence_request(request)?;
     }
     for &reservation in &report.reservation_clears {
         ctx.emitter.preflight_reservation_clear(reservation)?;
@@ -5190,10 +5201,7 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                 env.set(ok, k, 1);
             }
             MicroOpRef::Fence { request } => {
-                let request = match request {
-                    FenceSpec::Explicit(request) => request,
-                    FenceSpec::Instruction { fallback } => insn.fence_request().unwrap_or(fallback),
-                };
+                let request = request.resolve(Some(insn));
                 ctx.emitter.fence(request);
             }
             MicroOpRef::ClearReservation { reservation } => {

@@ -1,6 +1,31 @@
 language asem 1.0;
 module arm64.fp_minmax;
 import "fp_common.asem";
+import "apple_prsv.asem";
+import "apple_afpcr.asem";
+
+opaque intrinsic apple_afp_minmax_s {
+    identity: "aarch64.apple.afp.minmax_s";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value, value, value, value);
+    outputs: (value defined, value defined);
+    registers: (register(PSTATE) : bits<64> read, register(SM) : bits<1> read, register(FPCR) : bits<32> read, register(FPSR) : bits<32> conservative_clobber, register(APPLE_AFP_ENABLED) : bits<1> read, register(AFPCR_EL0) : bits<2> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (registers, faults, external, ordering);
+        approximation: unknown;
+        evidence: (none);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
 
 // Arm FPMin/FPMax and FPMinNum/FPMaxNum. Values and ordinary status use
 // integer graphs; guest AFP/SME/access/trap policy stays explicit.
@@ -29,7 +54,7 @@ opaque intrinsic fmin_effects {
 
 
 
-pattern FMIN {
+template fmin(apple_afp: width) {
     let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
     let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
     let control = read reg FPCR : bits<32>;
@@ -221,11 +246,23 @@ pattern FMIN {
         let trace = vec_insert(trace,lane_trace,lane);
         let full = vec_insert(full,result,lane);
     }
-    opaque () = fmin_effects(source_a,source_b,trace) : bits<128>;
     let enables_shift = const 8 : bits<32>;
     let enables = binop lshr(control,enables_shift) : bits<32>;
     let enabled_raised = binop and(guest_enables,enables) : bits<32>;
     let untrapped = cmp eq(enabled_raised,status_zero);
+    static if apple_afp {
+        let word = const insn_word : bits<32>;
+        let lhs = trunc(source_a) : bits<32>;
+        let rhs = trunc(source_b) : bits<32>;
+        let standard = trunc(full) : bits<32>;
+        let standard_status = select(untrapped,raised,status_zero);
+        opaque (value, status) = apple_afp_minmax_s(word,lhs,rhs,standard,trace,standard_status) : bits<32>;
+        let full = zext(value) : bits<128>;
+        let raised = binop or(status,status_zero) : bits<32>;
+        let untrapped = const 1 : bits<1>;
+    } else {
+        opaque () = fmin_effects(source_a,source_b,trace) : bits<128>;
+    }
     let old_fpsr = read reg FPSR : bits<32>;
     let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
     let changed = cmp ne(old_fpsr,new_fpsr);
@@ -241,6 +278,8 @@ pattern FMIN {
     }
     finish fallthrough;
 }
+program FMIN route "FMIN" = fmin(0);
+program FMIN_APPLE_AFP route "FMIN.apple_afp" = fmin(1);
 opaque intrinsic fmax_effects {
     identity: "aarch64.fmax.effects";
     revision: 1;
@@ -266,7 +305,10 @@ opaque intrinsic fmax_effects {
 
 
 
-pattern FMAX {
+template fmax(apple_prsv: width, apple_afp: width) {
+    static if apple_prsv {
+        let apple_enabled = read reg APPLE_PRSV_ENABLED : bits<1>;
+    }
     let source_a = read operand 1 : bits<mul(elem_bits,lane_count)>;
     let source_b = read operand 2 : bits<mul(elem_bits,lane_count)>;
     let control = read reg FPCR : bits<32>;
@@ -285,6 +327,9 @@ pattern FMAX {
     let shift2 = const 2 : bits<3>;
     let merging_wide = binop lshr(effective,shift1) : bits<3>;
     let merging = trunc(merging_wide) : bits<1>;
+    static if apple_prsv {
+        let merging = binop or(merging,apple_enabled) : bits<1>;
+    }
     let fiz_wide = binop lshr(effective,shift2) : bits<3>;
     let fiz = trunc(fiz_wide) : bits<1>;
     let status_zero = const 0 : bits<32>;
@@ -458,11 +503,23 @@ pattern FMAX {
         let trace = vec_insert(trace,lane_trace,lane);
         let full = vec_insert(full,result,lane);
     }
-    opaque () = fmax_effects(source_a,source_b,trace) : bits<128>;
     let enables_shift = const 8 : bits<32>;
     let enables = binop lshr(control,enables_shift) : bits<32>;
     let enabled_raised = binop and(guest_enables,enables) : bits<32>;
     let untrapped = cmp eq(enabled_raised,status_zero);
+    static if apple_afp {
+        let word = const insn_word : bits<32>;
+        let lhs = trunc(source_a) : bits<32>;
+        let rhs = trunc(source_b) : bits<32>;
+        let standard = trunc(full) : bits<32>;
+        let standard_status = select(untrapped,raised,status_zero);
+        opaque (value, status) = apple_afp_minmax_s(word,lhs,rhs,standard,trace,standard_status) : bits<32>;
+        let full = zext(value) : bits<128>;
+        let raised = binop or(status,status_zero) : bits<32>;
+        let untrapped = const 1 : bits<1>;
+    } else {
+        opaque () = fmax_effects(source_a,source_b,trace) : bits<128>;
+    }
     let old_fpsr = read reg FPSR : bits<32>;
     let new_fpsr = binop or(old_fpsr,raised) : bits<32>;
     let changed = cmp ne(old_fpsr,new_fpsr);
@@ -478,6 +535,10 @@ pattern FMAX {
     }
     finish fallthrough;
 }
+program FMAX route "FMAX" = fmax(0, 0);
+program FMAX_APPLE_PRSV route "FMAX.apple_prsv" = fmax(1, 0);
+program FMAX_APPLE_AFP route "FMAX.apple_afp" = fmax(0, 1);
+program FMAX_APPLE_AFP_PRSV route "FMAX.apple_afp_prsv" = fmax(1, 1);
 opaque intrinsic fminnm_effects {
     identity: "aarch64.fminnm.effects";
     revision: 1;

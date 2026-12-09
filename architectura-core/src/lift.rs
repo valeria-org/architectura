@@ -653,6 +653,13 @@ pub struct ValidatedInsn {
     aarch64_non_temporal_pair_read: bool,
     structured_writeback_in_program: bool,
     aarch64_prefetch_ir_enabled: bool,
+    aarch64_gcs_implemented: bool,
+    aarch64_apple_apflg_implemented: bool,
+    aarch64_apple_prsv_implemented: bool,
+    aarch64_apple_afp_implemented: bool,
+    aarch64_apple_afp_fmul_enabled: bool,
+    aarch64_apple_afp_minmax_enabled: bool,
+    aarch64_rprfm_implemented: bool,
     fence_request: Option<FenceRequest>,
     broadcast: bool,
     embedded_rounding: Option<RoundMode>,
@@ -917,6 +924,13 @@ impl ValidatedInsn {
             aarch64_non_temporal_pair_read: insn.aarch64_non_temporal_pair_read(),
             structured_writeback_in_program: insn.structured_writeback_in_program(),
             aarch64_prefetch_ir_enabled: insn.aarch64_prefetch_ir_enabled(),
+            aarch64_gcs_implemented: insn.aarch64_gcs_implemented(),
+            aarch64_apple_apflg_implemented: insn.aarch64_apple_apflg_implemented(),
+            aarch64_apple_prsv_implemented: insn.aarch64_apple_prsv_implemented(),
+            aarch64_apple_afp_implemented: insn.aarch64_apple_afp_implemented(),
+            aarch64_apple_afp_fmul_enabled: insn.aarch64_apple_afp_fmul_enabled(),
+            aarch64_apple_afp_minmax_enabled: insn.aarch64_apple_afp_minmax_enabled(),
+            aarch64_rprfm_implemented: insn.aarch64_rprfm_implemented(),
             fence_request: insn.fence_request(),
             broadcast: insn.is_broadcast(),
             embedded_rounding: insn.embedded_rounding(),
@@ -1150,6 +1164,34 @@ impl InsnView for ValidatedInsn {
 
     fn aarch64_prefetch_ir_enabled(&self) -> bool {
         self.aarch64_prefetch_ir_enabled
+    }
+
+    fn aarch64_gcs_implemented(&self) -> bool {
+        self.aarch64_gcs_implemented
+    }
+
+    fn aarch64_apple_apflg_implemented(&self) -> bool {
+        self.aarch64_apple_apflg_implemented
+    }
+
+    fn aarch64_apple_prsv_implemented(&self) -> bool {
+        self.aarch64_apple_prsv_implemented
+    }
+
+    fn aarch64_apple_afp_implemented(&self) -> bool {
+        self.aarch64_apple_afp_implemented
+    }
+
+    fn aarch64_apple_afp_fmul_enabled(&self) -> bool {
+        self.aarch64_apple_afp_fmul_enabled
+    }
+
+    fn aarch64_apple_afp_minmax_enabled(&self) -> bool {
+        self.aarch64_apple_afp_minmax_enabled
+    }
+
+    fn aarch64_rprfm_implemented(&self) -> bool {
+        self.aarch64_rprfm_implemented
     }
 
     fn fence_request(&self) -> Option<FenceRequest> {

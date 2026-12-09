@@ -2251,9 +2251,6 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
     /// approximate. Without it `atomic_rmw` refuses at a typed
     /// [`ReferenceBoundary`] anyway; refusing here names the switch that would
     /// admit it.
-    ///
-    /// This says nothing about `fence`, which stays an explicit boundary — the
-    /// default `preflight_fence_contract` is deliberately left in place.
     fn preflight_atomic_contract(&self) -> Result<(), architectura_core::BackendCapabilityError> {
         if self.config.sequential_atomics {
             Ok(())
@@ -2266,6 +2263,17 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
                      observes memory, which makes the load-modify-store specialization exact",
                     ),
             )
+        }
+    }
+
+    fn preflight_fence_request(
+        &self,
+        request: &FenceRequest,
+    ) -> Result<(), architectura_core::BackendCapabilityError> {
+        if self.session.supports_instruction_fence(request) {
+            Ok(())
+        } else {
+            self.preflight_fence_contract()
         }
     }
 
@@ -2852,11 +2860,20 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         self.pure_value(bits, || lut(&index, table, bits))
     }
 
-    fn fence(&mut self, _request: FenceRequest) {
-        self.unsupported(
-            ReferenceBoundary::Fence,
-            "ordering requires a memory-model adapter",
-        );
+    fn fence(&mut self, request: FenceRequest) {
+        if !self.session.supports_instruction_fence(&request) {
+            self.unsupported(
+                ReferenceBoundary::Fence,
+                "ordering requires a memory-model adapter",
+            );
+            return;
+        }
+        if self.reserve_trace(1) {
+            match self.session.instruction_fence(request) {
+                Ok(()) => self.push_external(),
+                Err(error) => self.fail(error),
+            }
+        }
     }
 
     /// An atomic read-modify-write, refused by default.

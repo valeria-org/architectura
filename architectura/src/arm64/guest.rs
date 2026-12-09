@@ -20,6 +20,14 @@ impl core::fmt::Display for BindingError {
 }
 impl core::error::Error for BindingError {}
 
+/// Effective inputs to Arm's AArch64_ChkFeat helper at the current EL.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChkfeatState {
+    pub implemented: bool,
+    /// FEAT_GCS is implemented and GCSEnabled(PSTATE.EL) is true.
+    pub gcs_enabled: bool,
+}
+
 /// Effective policy after the guest has resolved EL/CPACR/CPTR/ZCR/SMCR trap
 /// priorities. `None` denotes an unresolved policy, never permission granted.
 #[derive(Clone, Debug)]
@@ -39,6 +47,7 @@ pub struct Bindings {
     /// Separate SVE2.2 capability for byte and halfword COMPACT.
     pub sve2p2: bool,
     pub bit_permute: crate::arm64::sve::BitPermuteFeatures,
+    pub chkfeat: ChkfeatState,
     pub sve2p3: bool,
     pub sme2p3: bool,
     /// Actual trap kind selected by the guest's EL/exception routing policy.
@@ -302,14 +311,29 @@ fn validate_values(d: &OpaqueIntrinsic, args: &[u64]) -> Result<(), BindingError
     Ok(())
 }
 impl Bindings {
-    pub fn effective_fpcr(&self, mut fpcr: u32) -> u32 {
+    /// Guest execution controls for the configured streaming state.
+    pub fn effective_fpcr(&self, fpcr: u32) -> u32 {
+        self.effective_fpcr_at(fpcr, self.scalable.streaming)
+    }
+
+    /// Guest execution controls with the live value of PSTATE.SM.
+    pub fn effective_fpcr_at(&self, mut fpcr: u32, streaming: bool) -> u32 {
         if !self.afp {
             fpcr &= !7;
         }
-        if self.scalable.streaming && self.scalable.full_a64_enabled == Some(false) {
-            fpcr &= !(1 << 11);
+        if self.fp_traps_suppressed(streaming) == Some(true) {
+            fpcr &= !super::fp_exception::TRAP_ENABLE_MASK;
         }
         fpcr
+    }
+
+    /// Arm FPProcessException checks FEAT_SME, PSTATE.SM and IsFullA64Enabled.
+    pub fn fp_traps_suppressed(&self, streaming: bool) -> Option<bool> {
+        if self.scalable.sme_implemented && streaming {
+            self.scalable.full_a64_enabled.map(|enabled| !enabled)
+        } else {
+            Some(false)
+        }
     }
     /// Permissions bits: SVE, SME, SIMD, FA64, ZT0, halted, IsSVEEnabled.
     /// Both lengths and every permission/feature are explicit; no feature is
@@ -386,6 +410,7 @@ impl Bindings {
             ebf16: f(23),
             sve2p2: false,
             bit_permute: crate::arm64::sve::BitPermuteFeatures::default(),
+            chkfeat: ChkfeatState::default(),
             sve2p3: f(24),
             sme2p3: f(25),
             access_fault,
@@ -399,6 +424,11 @@ impl Bindings {
 
     pub fn with_bit_permute(mut self, features: crate::arm64::sve::BitPermuteFeatures) -> Self {
         self.bit_permute = features;
+        self
+    }
+
+    pub fn with_chkfeat(mut self, state: ChkfeatState) -> Self {
+        self.chkfeat = state;
         self
     }
 
@@ -469,6 +499,7 @@ impl Bindings {
                 | "aarch64.sve.lrcpc.access"
                 | "aarch64.release_scope.enabled"
                 | "aarch64.release_scope.marker"
+                | "aarch64.system.chkfeat.gcs_enabled"
         ) {
             return Ok(None);
         }
@@ -477,6 +508,10 @@ impl Bindings {
         }
         validate_values(d, args)?;
         let result = match id {
+            "aarch64.system.chkfeat.gcs_enabled" => {
+                shape(d, &[], &[1])?;
+                u64::from(self.chkfeat.implemented && self.chkfeat.gcs_enabled)
+            }
             "aarch64.sve.lrcpc.access" => {
                 shape(d, &[], &[16])?;
                 if !self.has_feature("SVE_LRCPC") {
@@ -517,11 +552,7 @@ impl Bindings {
                 crate::arm64::fp_round::controls(
                     args[0] as u32,
                     Some(self.afp),
-                    Some(
-                        self.scalable.sme_implemented
-                            && self.scalable.streaming
-                            && self.scalable.full_a64_enabled == Some(false),
-                    ),
+                    self.fp_traps_suppressed(self.scalable.streaming),
                 )
                 .map_err(|_| BindingError::MissingPolicy)? as u64
             }
@@ -529,11 +560,7 @@ impl Bindings {
                 shape(d, &[1], &[1])?;
                 crate::arm64::fp_minmax::underflow_enabled(
                     args[0] != 0,
-                    Some(
-                        self.scalable.sme_implemented
-                            && self.scalable.streaming
-                            && self.scalable.full_a64_enabled == Some(false),
-                    ),
+                    self.fp_traps_suppressed(self.scalable.streaming),
                 )
                 .map_err(|_| BindingError::MissingPolicy)? as u64
             }
@@ -546,11 +573,7 @@ impl Bindings {
                 return Ok(Some(vec![crate::arm64::fp_sign::controls(
                     args[0] as u32,
                     Some(self.afp),
-                    Some(
-                        self.scalable.sme_implemented
-                            && self.scalable.streaming
-                            && self.scalable.full_a64_enabled == Some(false),
-                    ),
+                    self.fp_traps_suppressed(self.scalable.streaming),
                 )
                 .map_err(|_| BindingError::MissingPolicy)?
                     as u64]));
@@ -887,7 +910,7 @@ impl Bindings {
                 if id == "aarch64.fp.bfloat.arithmetic.controls" && !self.ebf16 {
                     fpcr &= !(1 << 13);
                 }
-                if self.scalable.streaming && self.scalable.full_a64_enabled != Some(true) {
+                if self.fp_traps_suppressed(self.scalable.streaming) != Some(false) {
                     fpcr &= !(1 << 11);
                 }
                 fpcr.into()

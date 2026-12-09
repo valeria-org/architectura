@@ -5,7 +5,14 @@
 //! the word to its route and hosts the runtime service interface.
 use crate::arm64::programs::sysptr_apple as generated;
 use architectura_core::SemProgram;
+pub mod afp_fmul;
+pub mod afp_minmax;
+pub mod afpcr;
 pub mod amx;
+pub mod apflg;
+pub mod gxf;
+pub mod prsv;
+pub mod system;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generation {

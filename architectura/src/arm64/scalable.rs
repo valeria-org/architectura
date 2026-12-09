@@ -28,6 +28,7 @@ fn program_for_register_file(
         .or_else(|| crate::arm64::sve_latest::program_for(insn))
         .or_else(|| crate::arm64::sme_luti6::program_for(insn))
         .or_else(|| crate::arm64::fp_atomic::program_for(insn))
+        .or_else(|| crate::arm64::fp_misc::register_conversion_program(insn, vector_overlap))
         .or_else(|| crate::arm64::fp_misc::program_for(insn))
         .or_else(|| crate::arm64::memory_pair_extra::program_for(insn))
         .or_else(|| crate::arm64::rcw::program_for(insn))

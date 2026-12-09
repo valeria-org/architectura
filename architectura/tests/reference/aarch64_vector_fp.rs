@@ -77,6 +77,12 @@ impl OpaqueEnvironment for VectorFpEnvironment {
         &mut self,
         invocation: OpaqueInvocation<'_>,
     ) -> Result<Vec<BitVector>, EnvironmentError> {
+        if invocation.descriptor.identity.name == "aarch64.fp.round.controls" {
+            let fpcr = invocation.arguments[0].low_u64();
+            // This oracle uses FEAT_AFP with Streaming SVE disabled.
+            let controls = ((fpcr >> 1) & 3) | ((fpcr & 1) << 2);
+            return Ok(vec![environment_value(controls, 3)?]);
+        }
         if self.fail_fp_state {
             return Err(EnvironmentError::failure("FP state", "injected FP trap"));
         }
@@ -430,6 +436,21 @@ fn scalar_indexed_instruction(registers: [u32; 3], bits: u16, lane: u32) -> Vect
         lanes: vec![None, None, Some((bits, lane))],
         width: bits,
     }
+}
+
+fn set_scalar_indexed_parent(environment: &mut VectorFpEnvironment, bits: u16, low: u64) {
+    environment
+        .concrete
+        .set_register(regmap::REG_FPCR, BitVector::zero(32).unwrap())
+        .unwrap();
+    environment
+        .concrete
+        .set_register(vreg(0, bits), BitVector::from_u64(low, bits).unwrap())
+        .unwrap();
+    environment
+        .concrete
+        .set_register(vreg(0, 128), pack64([low, u64::MAX]))
+        .unwrap();
 }
 
 fn assert_fp_state_boundary(environment: &VectorFpEnvironment, expected_name: &str) {
@@ -1238,10 +1259,7 @@ fn scalar_indexed_fmul_and_fmulx_select_nonzero_lanes_before_scalar_routing() {
         let mut environment = VectorFpEnvironment::default();
         // Vd == Vn makes the read-before-write snapshot observable as well as
         // pinning that scalar indexed execution still emits one scalar result.
-        environment
-            .concrete
-            .set_register(vreg(0, bits), BitVector::from_u64(left, bits).unwrap())
-            .unwrap();
+        set_scalar_indexed_parent(&mut environment, bits, left);
         environment
             .concrete
             .set_register(vreg(2, 128), indexed)
@@ -1252,12 +1270,8 @@ fn scalar_indexed_fmul_and_fmulx_select_nonzero_lanes_before_scalar_routing() {
             mnemonic,
         );
         assert_eq!(
-            environment
-                .concrete
-                .register(vreg(0, bits))
-                .unwrap()
-                .low_u64(),
-            expected,
+            register_lanes(&environment, 0),
+            [expected, 0],
             "{mnemonic} must select indexed lane {lane}"
         );
         assert_eq!(environment.requests.len(), 1);
@@ -1328,13 +1342,7 @@ fn scalar_indexed_fmla_fmls_snapshot_aliases_and_select_nonzero_lanes() {
         let mut environment = VectorFpEnvironment::default();
         // Vd == Vn: both the accumulator and multiplicand must observe the old
         // scalar before the sole destination write.
-        environment
-            .concrete
-            .set_register(
-                vreg(0, bits),
-                BitVector::from_u64(old_destination, bits).unwrap(),
-            )
-            .unwrap();
+        set_scalar_indexed_parent(&mut environment, bits, old_destination);
         environment
             .concrete
             .set_register(vreg(2, 128), indexed)
@@ -1345,12 +1353,8 @@ fn scalar_indexed_fmla_fmls_snapshot_aliases_and_select_nonzero_lanes() {
             mnemonic,
         );
         assert_eq!(
-            environment
-                .concrete
-                .register(vreg(0, bits))
-                .unwrap()
-                .low_u64(),
-            expected,
+            register_lanes(&environment, 0),
+            [expected, 0],
             "{mnemonic} must snapshot Vd/Vn and select indexed lane {lane}"
         );
         assert_eq!(

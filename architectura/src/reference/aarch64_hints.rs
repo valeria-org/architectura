@@ -3,6 +3,9 @@
 use super::{BitVector, EnvironmentError, OpaqueInvocation, OpaqueResult, StateDelta};
 use architectura_core::{FaultClass, FaultKind, FaultTrigger};
 
+#[path = "aarch64_wfx_traps.rs"]
+pub mod traps;
+
 /// A wait instruction whose immediate completion check did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitKind {
@@ -97,6 +100,9 @@ pub struct HintState {
     interrupt_pending: bool,
     pub wait: WaitPolicy,
     pub timed_wait: Option<TimedWait>,
+    /// Opt in to resolved architectural trap controls before scheduling.
+    /// None preserves trap decisions supplied by the existing resolvers.
+    pub wait_traps: Option<traps::TrapPolicy>,
     pub event_on_resume: EventOnResume,
     pub notify: Option<fn(HintNotification)>,
 }
@@ -198,11 +204,16 @@ impl HintState {
     }
 
     fn resolve(&mut self, kind: WaitKind) -> Result<Option<EnvironmentError>, EnvironmentError> {
+        if let Some(policy) = self.wait_traps
+            && let Some(result) = policy.resolve(kind, None)?
+        {
+            return self.finish_wait(kind, None, result);
+        }
         let result = match self.wait {
             WaitPolicy::Complete => WaitResolution::Complete,
             WaitPolicy::Resolve(resolve) => resolve(kind)?,
         };
-        self.finish_wait(kind, None, result)
+        self.finish_scheduled_wait(kind, None, result)
     }
 
     fn resolve_timed(
@@ -222,17 +233,40 @@ impl HintState {
             return Ok(None);
         }
         let register = (invocation.arguments[0].low_u64() & 31) as u8;
+        let request = TimedWaitRequest {
+            kind,
+            deadline,
+            counter,
+            register,
+            interrupt_pending: self.interrupt_pending,
+        };
+        if let Some(policy) = self.wait_traps
+            && let Some(result) = policy.resolve(kind, Some(request))?
+        {
+            return self.finish_wait(kind, Some(register), result);
+        }
         let result = match timed.resolve {
-            Some(resolve) => resolve(TimedWaitRequest {
-                kind,
-                deadline,
-                counter,
-                register,
-                interrupt_pending: self.interrupt_pending,
-            })?,
+            Some(resolve) => resolve(request)?,
             None => WaitResolution::Complete,
         };
-        self.finish_wait(kind, Some(register), result)
+        self.finish_scheduled_wait(kind, Some(register), result)
+    }
+
+    fn finish_scheduled_wait(
+        &mut self,
+        kind: WaitKind,
+        register: Option<u8>,
+        result: WaitResolution,
+    ) -> Result<Option<EnvironmentError>, EnvironmentError> {
+        if self.wait_traps.is_some()
+            && matches!(result, WaitResolution::Trap(_) | WaitResolution::Undefined)
+        {
+            return Err(EnvironmentError::failure(
+                "AArch64 wait scheduler",
+                "the selected architectural trap controls admit this wait",
+            ));
+        }
+        self.finish_wait(kind, register, result)
     }
 
     fn finish_wait(

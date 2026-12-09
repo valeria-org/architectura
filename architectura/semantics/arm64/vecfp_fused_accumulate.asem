@@ -1,6 +1,6 @@
 language asem 1.0;
 module arm64.vecfp_fused_accumulate;
-import "registers.asem";
+import "fp_common.asem";
 
 // `FMLA`/`FMLS Vd.<T>, Vn.<T>, Vm.<T>` and the by-element forms
 // `Vm.<Ts>[i]` (vector and scalar `FMLA Sd/Dd/Hd, Sn, Vm.<Ts>[i]`) — per-lane
@@ -60,6 +60,13 @@ opaque intrinsic fmls_effects {
 
 pattern FMLA {
     static if operand_has_lane(2) {
+        static if is_vector {
+            let nep_parent = const 0 : bits<128>;
+            let nep_merging = const 0 : bits<1>;
+        } else {
+            let nep_merging = scalar_nep_controls();
+            let nep_parent = read decoded operand 0 parent bits<128>;
+        }
         let a       = read operand 1 : bits<mul(elem_bits, lane_count)>;
         let vm_full = read operand 2 : bits<operand_width(2)>;
         let elem    = vec_extract(vm_full, operand_lane(2)) : bits<elem_bits>;
@@ -67,8 +74,13 @@ pattern FMLA {
         let acc     = read operand 0 : bits<mul(elem_bits, lane_count)>;
         let fma     = vec_fp_fma(a, b, acc) lanes(elem_bits, lane_count);
         opaque () = fmla_effects(a, vm_full, acc) : bits<mul(elem_bits, lane_count)>;
-        let widened = zext(fma) : bits<operand_width(0)>;
-        write operand 0 <- widened;
+        static if is_vector {
+            let widened = zext(fma) : bits<operand_width(0)>;
+            write operand 0 <- widened;
+        } else {
+            let scalar = zext(fma) : bits<dst_width>;
+            expand scalar_nep_write(scalar, nep_parent, nep_merging);
+        }
         finish fallthrough;
     } else {
         let a       = read operand 1 : bits<mul(elem_bits, lane_count)>;
@@ -84,6 +96,13 @@ pattern FMLA {
 
 pattern FMLS {
     static if operand_has_lane(2) {
+        static if is_vector {
+            let nep_parent = const 0 : bits<128>;
+            let nep_merging = const 0 : bits<1>;
+        } else {
+            let nep_merging = scalar_nep_controls();
+            let nep_parent = read decoded operand 0 parent bits<128>;
+        }
         let a       = read operand 1 : bits<mul(elem_bits, lane_count)>;
         let vm_full = read operand 2 : bits<operand_width(2)>;
         let acc     = read operand 0 : bits<mul(elem_bits, lane_count)>;
@@ -92,8 +111,13 @@ pattern FMLS {
         let b       = vec_broadcast(elem) lanes(elem_bits, lane_count);
         let fma     = vec_fp_fma(neg_a, b, acc) lanes(elem_bits, lane_count);
         opaque () = fmls_effects(a, vm_full, acc) : bits<mul(elem_bits, lane_count)>;
-        let widened = zext(fma) : bits<operand_width(0)>;
-        write operand 0 <- widened;
+        static if is_vector {
+            let widened = zext(fma) : bits<operand_width(0)>;
+            write operand 0 <- widened;
+        } else {
+            let scalar = zext(fma) : bits<dst_width>;
+            expand scalar_nep_write(scalar, nep_parent, nep_merging);
+        }
         finish fallthrough;
     } else {
         let a       = read operand 1 : bits<mul(elem_bits, lane_count)>;

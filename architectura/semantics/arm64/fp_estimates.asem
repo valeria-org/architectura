@@ -511,8 +511,14 @@ fragment rsqrt_estimate_graph(source: value, control: value, bits: const, lanes:
 // Prescribed estimate buckets, not host reciprocal arithmetic. The guest
 // precision query binds FEAT_RPRES explicitly; D never requests it.
 pattern FRECPE {
+    static if is_vector {
+        let nep_parent = const 0 : bits<128>;
+        let nep_merging = const 0 : bits<1>;
+    } else {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 0 parent bits<128>;
+    }
     let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
-    let parent = read decoded operand 0 parent bits<128>;
     let control = read reg FPCR : bits<32>;
     expand recip_estimate_graph(source, control, elem_bits, lane_count)
         -> (nep, full, exception_trace, raised, trap_raised, status_zero, result);
@@ -533,9 +539,8 @@ pattern FRECPE {
         write operand 0 <- full;
     } else {
         let result = vec_extract(full, 0) : bits<elem_bits>;
-        let merged = vec_insert(parent, result, 0);
-        let full = select(nep, merged, full);
-        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        let scalar = zext(result) : bits<dst_width>;
+        expand scalar_nep_write(scalar, nep_parent, nep_merging);
     }
     finish fallthrough;
 }
@@ -543,8 +548,14 @@ pattern FRECPE {
 // Binary lifting finds the same strict integer bound as Arm's increment
 // loop. All candidate products fit 64 bits, including RPRES precision.
 pattern FRSQRTE {
+    static if is_vector {
+        let nep_parent = const 0 : bits<128>;
+        let nep_merging = const 0 : bits<1>;
+    } else {
+        let nep_merging = scalar_nep_controls();
+        let nep_parent = read decoded operand 0 parent bits<128>;
+    }
     let source = read operand 1 : bits<mul(elem_bits, lane_count)>;
-    let parent = read decoded operand 0 parent bits<128>;
     let control = read reg FPCR : bits<32>;
     expand rsqrt_estimate_graph(source, control, elem_bits, lane_count)
         -> (nep, full, exception_trace, raised, trap_raised, status_zero, result);
@@ -565,9 +576,8 @@ pattern FRSQRTE {
         write operand 0 <- full;
     } else {
         let result = vec_extract(full, 0) : bits<elem_bits>;
-        let merged = vec_insert(parent, result, 0);
-        let full = select(nep, merged, full);
-        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+        let scalar = zext(result) : bits<dst_width>;
+        expand scalar_nep_write(scalar, nep_parent, nep_merging);
     }
     finish fallthrough;
 }

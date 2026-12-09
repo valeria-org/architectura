@@ -911,6 +911,34 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_bit_permute(
     })
 }
 
+/// Configure the effective CHKFEAT and GCS controls for a bound guest.
+/// # Safety
+/// `handle` must be live; `error` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn archsem_machine_bind_arm64_chkfeat(
+    handle: *mut MachineHandle,
+    implemented: u8,
+    gcs_enabled: u8,
+    error: *mut *mut Error,
+) -> i32 {
+    guarded(error, || {
+        let handle = unsafe { handle.as_mut() }.ok_or_else(|| invalid("null machine"))?;
+        if handle.machine.platform() != Platform::Aarch64 || implemented > 1 || gcs_enabled > 1 {
+            return Err(invalid("invalid AArch64 CHKFEAT controls"));
+        }
+        let bindings = handle
+            .machine
+            .arm64_bindings
+            .as_mut()
+            .ok_or_else(|| invalid("configure the AArch64 guest before selecting CHKFEAT"))?;
+        bindings.chkfeat = architectura::arm64::guest::ChkfeatState {
+            implemented: implemented == 1,
+            gcs_enabled: gcs_enabled == 1,
+        };
+        Ok(())
+    })
+}
+
 /// Select the researched M1..M4 AMX value model and the machine's byte memory.
 /// AMX remains disabled until SET executes. GXF uses a separate guest handler.
 /// # Safety

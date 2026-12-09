@@ -59,7 +59,11 @@ mod vector;
 pub mod aarch64;
 #[cfg(feature = "arm64-guest")]
 pub mod aarch64_asimd_access;
+#[cfg(feature = "arm64-guest")]
+pub mod aarch64_bti;
 pub mod aarch64_crypto;
+#[cfg(feature = "arm64-guest")]
+pub mod aarch64_flat_tme;
 #[cfg(feature = "arm64-guest")]
 pub mod aarch64_guest;
 #[cfg(feature = "arm64-guest")]
@@ -88,6 +92,8 @@ pub use emitter::{
     ReferenceExecution, ReferenceExitSource, ReferenceMemoryMutation, ReferenceMetadata,
     ReferenceProgramInput, ReferenceTraceEvent, ReferenceValue, ReferenceVisibilityBoundary,
 };
+#[cfg(feature = "arm64-semantics")]
+pub use environment::OpaqueGcsCompareExchange;
 pub use environment::{
     AtomicMemoryEffect, AtomicMemoryOperation, ChoiceEnvironment, ConcreteEnvironment,
     ExclusiveStoreEffect, FaultInjectingEnvironment, FloatingPointEnvironment,

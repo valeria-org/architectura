@@ -193,4 +193,129 @@ mod tests {
             assert!(super::prototype_for(name).is_some(), "{name}");
         }
     }
+
+    #[cfg(feature = "arm64-guest")]
+    #[test]
+    fn prefetch_retires_with_lane_hints_and_no_architectural_transfer() {
+        use crate::arm64::{self, guest::Bindings, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS};
+        use crate::reference::{
+            BitVector, ConcreteEnvironment, ExecutionEvent, ReferenceCompletion, ReferenceEmitter,
+            ReferenceEmitterConfig,
+        };
+        use architectura_core::{
+            BinaryMode, DecodeContext, DecodeFeature, Decoder, EnabledFeatures, InsnView, LiftCtx,
+            NoDecodeState, NoState, ResourceLimits,
+        };
+
+        const BASE: u64 = u64::MAX - 2;
+        const INDEX: u64 = 0x8000_0001;
+        let limits = ResourceLimits::STANDARD;
+        let features = EnabledFeatures::try_from_iter(
+            (0..ARM64_MANIFEST.extensions.len()).map(|index| DecodeFeature(index as u16)),
+            &limits,
+        )
+        .unwrap();
+        let decode =
+            DecodeContext::for_manifest(&ARM64_MANIFEST, A64, features, NoDecodeState, &limits)
+                .unwrap();
+        for &(word, route) in EXEMPLARS {
+            let raw =
+                farm64::Decoder::new(&word.to_le_bytes(), 0, farm64::DecoderOptions::NONE).decode();
+            let form = super::form(&raw).unwrap();
+            let modifier = match form.kind {
+                0 => 63u32 << 16, // Signed MUL VL displacement of -1.
+                3 => 3 << 16,     // Unsigned displacement scaled by element bytes.
+                _ => 0,
+            };
+            let word = word | modifier | 11; // PSTL2STRM.
+            let insn = arm64::decode::Farm64Decoder
+                .decode(&word.to_le_bytes(), 0x1000, &decode)
+                .unwrap()
+                .instruction;
+            let index = arm64::decode::sem_index(insn.instruction()).unwrap();
+            let entry = &ARM64_SEMANTICS[usize::from(index.get())];
+            let mut env = ConcreteEnvironment::new()
+                .with_arm64_bindings(Bindings::configured(128, 128, 1, 1, None).unwrap());
+            let mut vector = [0; 32];
+            vector[0] = INDEX;
+            if form.bits == 32 {
+                vector[0] |= (INDEX + 1) << 32;
+            } else {
+                vector[1] = INDEX + 1;
+            }
+            let stride = form.bits / 8;
+            for (register, value) in [
+                (regmap::gpr(0, 64), BitVector::from_u64(BASE, 64).unwrap()),
+                (
+                    regmap::predicate(0),
+                    BitVector::from_limbs(256, &[1 | (1 << stride), 0, 0, 0]).unwrap(),
+                ),
+                (
+                    regmap::scalable_vector(0),
+                    BitVector::from_limbs(2048, &vector).unwrap(),
+                ),
+            ] {
+                env.set_register(register, value).unwrap();
+            }
+            let mut emitter = ReferenceEmitter::new(&mut env, ReferenceEmitterConfig::default());
+            let lifted = arm64::lift_checked(
+                &mut LiftCtx {
+                    emitter: &mut emitter,
+                    arch: &ARM64_MANIFEST,
+                    mode: A64,
+                    profile: arm64::profile_of(A64).unwrap(),
+                    insn_va: insn.address(),
+                    next_va: insn.next_address(),
+                    image: None,
+                    binary_mode: BinaryMode::Image,
+                    arch_state: &mut NoState,
+                },
+                &insn,
+                entry,
+            );
+            let result = emitter.finish_vm(lifted);
+            assert!(
+                matches!(result.completion, Ok(ReferenceCompletion::Control(_))),
+                "{route}: {:?}",
+                result.completion
+            );
+            let mut hints = Vec::new();
+            for event in result.outcome.events {
+                if let ExecutionEvent::Opaque {
+                    descriptor,
+                    arguments,
+                    effects,
+                    ..
+                } = event
+                    && descriptor.identity.name == "aarch64.sve.prefetch.hint"
+                    && arguments[0].low_u64() == 1
+                {
+                    assert!(effects.is_some(), "{route}: unhandled hint");
+                    assert_eq!(arguments[2].low_u64(), 11, "{route}");
+                    hints.push(arguments[1].low_u64());
+                }
+            }
+            let bytes = u64::from(form.bytes);
+            let expected = [0u64, 1].map(|lane| match form.kind {
+                0 => BASE.wrapping_sub(16).wrapping_add(lane * bytes),
+                1 => BASE.wrapping_add(BASE.wrapping_add(lane).wrapping_mul(bytes)),
+                2 => {
+                    let value = INDEX + lane;
+                    let offset = if form.signed {
+                        value as i32 as i64 as u64
+                    } else {
+                        value
+                    };
+                    BASE.wrapping_add(offset.wrapping_mul(bytes))
+                }
+                3 => INDEX + lane + 3 * bytes,
+                _ => unreachable!(),
+            });
+            assert_eq!(hints, expected, "{route}");
+            assert!(result.outcome.state_delta.registers.is_empty(), "{route}");
+            assert!(result.outcome.state_delta.memory.is_empty(), "{route}");
+            assert_eq!(result.outcome.stats.memory_reads, 0, "{route}");
+            assert_eq!(result.outcome.stats.memory_writes, 0, "{route}");
+        }
+    }
 }
