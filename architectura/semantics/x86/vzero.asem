@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.vzero;
 import "registers.asem";
+import "avx_activation.asem";
 
 // VEC_BASE is 0x100. VZEROUPPER and VZEROALL affect the sixteen legacy AVX
 // vector registers only; the offset declarations name each upper 384-bit
@@ -35,6 +36,7 @@ register VEC14_UPPER = physical 270 arch 0 offset 128;
 register VEC15_UPPER = physical 271 arch 0 offset 128;
 
 template zero_upper() {
+    expand avx_require_state(0);
     let zero = const 0 : bits<384>;
     write reg VEC0_UPPER <- zero : bits<384>;
     write reg VEC1_UPPER <- zero : bits<384>;
@@ -58,6 +60,7 @@ template zero_upper() {
 }
 
 template zero_all() {
+    expand avx_require_state(0);
     let zero = const 0 : bits<512>;
     write reg VEC0 <- zero : bits<512>;
     write reg VEC1 <- zero : bits<512>;
@@ -89,6 +92,10 @@ form VZEROUPPER for VZEROUPPER {
     modes(32, 64);
     features(avx);
     lowering zero_upper;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "VEC0_UPPER" reg write vector : bits<384>;
     implicit "VEC1_UPPER" reg write vector : bits<384>;
     implicit "VEC2_UPPER" reg write vector : bits<384>;
@@ -112,6 +119,10 @@ form VZEROALL for VZEROALL {
     modes(32, 64);
     features(avx);
     lowering zero_all;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     implicit "VEC0" reg write vector : bits<512>;
     implicit "VEC1" reg write vector : bits<512>;
     implicit "VEC2" reg write vector : bits<512>;

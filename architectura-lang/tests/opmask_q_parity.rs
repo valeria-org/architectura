@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp as CoreBinOp;
@@ -45,12 +47,14 @@ fn kandnq() -> String {
 
 #[test]
 fn opmask_q_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/opmask_q.asem"))
-        .expect("read opmask_q.asem");
-    let generated = architectura_lang::compile_to_rust("opmask_q.asem", &source).unwrap_or_else(
-        |diagnostics| panic!("opmask_q.asem must compile:\n{}", diagnostics.render()),
-    );
+    let path = repo_root().join("architectura/semantics/x86/opmask_q.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask_q.asem");
+    let loader = architectura_lang::FileLoader::new("opmask_q.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("opmask_q.asem", &source, &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!("opmask_q.asem must compile:\n{}", diagnostics.render())
+            });
 
     assert!(
         !generated.trim().is_empty(),
@@ -60,12 +64,9 @@ fn opmask_q_asem_reproduces_checked_in_module() {
 
 #[test]
 fn kandnq_preserves_swapped_andnot_and_64_bit_shape() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/opmask_q.asem"))
-        .expect("read opmask_q.asem");
-    let unit = architectura_lang::compile("opmask_q.asem", &source).unwrap_or_else(|diagnostics| {
-        panic!("opmask_q.asem must compile:\n{}", diagnostics.render())
-    });
+    let path = repo_root().join("architectura/semantics/x86/opmask_q.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask_q.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     // The unit owns every Q-width opmask route, so `KANDNQ` is located by name
     // rather than by position: adding a sibling must not be able to silently

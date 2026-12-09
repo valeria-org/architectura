@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 
+mod common;
+
 /// `ImmExprRef` nests by reference, and a `Lit` of a runtime value is not
 /// const-promotable, so these trees need process-lifetime storage to build on
 /// the 1.88 MSRV. The other parity tests use the same idiom.
@@ -200,11 +202,11 @@ fn movmsk(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn lane_gpr_insert_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/lane_gpr_insert.asem"))
-            .expect("read lane_gpr_insert.asem");
-    let generated = architectura_lang::compile_to_rust("lane_gpr_insert.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/lane_gpr_insert.asem");
+    let source = std::fs::read_to_string(&path).expect("read lane_gpr_insert.asem");
+    let name = "lane_gpr_insert.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
         .unwrap_or_else(|d| panic!("lane_gpr_insert.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
@@ -214,14 +216,15 @@ fn lane_gpr_insert_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_preserves_operand_layout_and_lane_semantics() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/lane_gpr_insert.asem"))
-            .expect("read lane_gpr_insert.asem");
-    let unit = architectura_lang::compile("lane_gpr_insert.asem", &source)
-        .unwrap_or_else(|d| panic!("lane_gpr_insert.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/lane_gpr_insert.asem");
+    let source = std::fs::read_to_string(&path).expect("read lane_gpr_insert.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
-    for (route, dst_op, src_op, imm_op) in [("INSERTPS", 0, 1, 2), ("VINSERTPS", 1, 2, 3)] {
+    for (route, dst_op, src_op, imm_op) in [
+        ("INSERTPS", 0, 1, 2),
+        ("VINSERTPS", 1, 2, 3),
+        ("VINSERTPS.evex", 1, 2, 3),
+    ] {
         let program = unit
             .programs
             .iter()
@@ -254,5 +257,5 @@ fn each_route_preserves_operand_layout_and_lane_semantics() {
         );
     }
 
-    assert_eq!(unit.programs.len(), 8);
+    assert_eq!(unit.programs.len(), 9);
 }

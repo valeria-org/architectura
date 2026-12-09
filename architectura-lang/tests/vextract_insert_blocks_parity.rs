@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -180,12 +182,11 @@ fn insert(block: i64, elem_bits: i64) -> String {
 
 #[test]
 fn vextract_insert_blocks_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/vextract_insert_blocks.asem"),
-    )
-    .expect("read vextract_insert_blocks.asem");
-    let generated = architectura_lang::compile_to_rust("vextract_insert_blocks.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/vextract_insert_blocks.asem");
+    let source = std::fs::read_to_string(&path).expect("read vextract_insert_blocks.asem");
+    let name = "vextract_insert_blocks.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
         .unwrap_or_else(|d| panic!("vextract_insert_blocks.asem must compile:\n{}", d.render()));
 
     assert!(
@@ -196,13 +197,9 @@ fn vextract_insert_blocks_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_block_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/vextract_insert_blocks.asem"),
-    )
-    .expect("read vextract_insert_blocks.asem");
-    let unit = architectura_lang::compile("vextract_insert_blocks.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/vextract_insert_blocks.asem");
+    let source = std::fs::read_to_string(&path).expect("read vextract_insert_blocks.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, block, elem_bits) in [
         ("VEXTRACTF32X4", 128, 32),

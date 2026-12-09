@@ -13,6 +13,15 @@ import "choices.asem";
 // raises #GP(0) otherwise, independently of the AC alignment-check machinery.
 // CMPXCHG8B has no alignment requirement.
 
+// A memory compare-exchange checks destination write access before reading
+// its contents. Both outcomes perform a write, including a failed compare
+// that stores back the old value. Bochs models this as a write-checked RMW
+// read. The probe makes the fault a write fault even if the read cannot begin.
+fragment cmpxchg_probe_destination(width: width) {
+    let address = effective_address operand 0;
+    probe_write(address) : bits<width>;
+}
+
 // `CMPXCHG r/m, r`: compare the accumulator with the destination; equal stores
 // the source into the destination, unequal loads the destination into the
 // accumulator. Subtraction flags.
@@ -29,6 +38,9 @@ import "choices.asem";
 // uses rAX is formed from its original value.
 template cmpxchg() {
     let accumulator = read reg RAX : bits<dst_width>;
+    static if operand_is_memory(0) {
+        expand cmpxchg_probe_destination(dst_width);
+    }
     let destination = read operand 0 : bits<dst_width>;
     let source = read operand 1 : bits<dst_width>;
     let difference = binop sub(accumulator, destination) : bits<dst_width>;
@@ -66,15 +78,14 @@ template cmpxchg() {
 // affected. On success EAX/EDX are not written at all, so their 64-bit parents
 // stay intact; on failure the 32-bit writes zero-extend.
 template cmpxchg8b() {
+    expand cmpxchg_probe_destination(64);
     let memory = read operand 0 : bits<64>;
-    let rax = read reg RAX : bits<64>;
-    let rdx = read reg RDX : bits<64>;
+    let expected_low = read reg RAX : bits<32>;
+    let expected_high = read reg RDX : bits<32>;
     let rbx = read reg RBX : bits<32>;
     let rcx = read reg RCX : bits<32>;
     let memory_low = vec_extract(memory, 0) : bits<32>;
     let memory_high = vec_extract(memory, 1) : bits<32>;
-    let expected_low = trunc(rax) : bits<32>;
-    let expected_high = trunc(rdx) : bits<32>;
     let low_equal = cmp eq(memory_low, expected_low);
     let high_equal = cmp eq(memory_high, expected_high);
     let equal = binop and(low_equal, high_equal) : bits<1>;
@@ -84,12 +95,13 @@ template cmpxchg8b() {
     let stored = select(equal, desired, memory);
     write operand 0 <- stored;
     write flag zero <- equal;
+    let failed = unop not(equal) : bits<1>;
     let old_rax = zext(memory_low) : bits<64>;
     let old_rdx = zext(memory_high) : bits<64>;
-    let result_rax = select(equal, rax, old_rax);
-    let result_rdx = select(equal, rdx, old_rdx);
-    write reg RAX <- result_rax : bits<64>;
-    write reg RDX <- result_rdx : bits<64>;
+    when failed {
+        write reg RAX <- old_rax : bits<64>;
+        write reg RDX <- old_rdx : bits<64>;
+    }
     finish fallthrough;
 }
 
@@ -101,7 +113,8 @@ template cmpxchg16b() {
     let offset_in_line = binop and(address, align_mask) : bits<addr_width>;
     let aligned_zero = const 0 : bits<addr_width>;
     let misaligned = cmp ne(offset_in_line, aligned_zero);
-    fault GP_UNALIGNED when misaligned;
+    fault GP_UNALIGNED when misaligned code (const 0 : bits<32>);
+    expand cmpxchg_probe_destination(128);
     let memory = read operand 0 : bits<128>;
     let rax = read reg RAX : bits<64>;
     let rdx = read reg RDX : bits<64>;
@@ -118,8 +131,11 @@ template cmpxchg16b() {
     let stored = select(equal, desired, memory);
     write operand 0 <- stored;
     write flag zero <- equal;
-    write reg RAX <- memory_low : bits<64>;
-    write reg RDX <- memory_high : bits<64>;
+    let failed = unop not(equal) : bits<1>;
+    when failed {
+        write reg RAX <- memory_low : bits<64>;
+        write reg RDX <- memory_high : bits<64>;
+    }
     finish fallthrough;
 }
 

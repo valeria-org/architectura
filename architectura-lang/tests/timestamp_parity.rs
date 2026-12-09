@@ -268,5 +268,5 @@ fn each_program_matches_the_hand_written_timestamp_structure() {
         );
     }
 
-    assert_eq!(unit.programs.len(), 3);
+    assert_eq!(unit.programs.len(), 6);
 }

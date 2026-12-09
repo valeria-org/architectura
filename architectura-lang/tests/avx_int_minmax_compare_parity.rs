@@ -16,6 +16,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -257,13 +259,12 @@ fn expected_compare(cmp: CmpOp, elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/avx_int_minmax_compare.asem"),
-    )
-    .expect("read avx_int_minmax_compare.asem");
-    let generated = architectura_lang::compile_to_rust("avx_int_minmax_compare.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_int_minmax_compare.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_int_minmax_compare.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_int_minmax_compare.asem");
+    let name = "avx_int_minmax_compare.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -272,35 +273,38 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn every_route_preserves_its_exact_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/avx_int_minmax_compare.asem"),
-    )
-    .expect("read avx_int_minmax_compare.asem");
-    let unit =
-        architectura_lang::compile("avx_int_minmax_compare.asem", &source).unwrap_or_else(|d| {
-            panic!(
-                "avx_int_minmax_compare.asem must compile and verify:\n{}",
-                d.render()
-            )
-        });
+    let path = repo_root().join("architectura/semantics/x86/avx_int_minmax_compare.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_int_minmax_compare.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, cmp, elem_bits, log2_lanes) in [
         ("VPMAXSB", BinOp::SMax, 8, 3),
+        ("VPMAXSB.evex", BinOp::SMax, 8, 3),
         ("VPMAXSW", BinOp::SMax, 16, 4),
+        ("VPMAXSW.evex", BinOp::SMax, 16, 4),
         ("VPMAXSD", BinOp::SMax, 32, 5),
+        ("VPMAXSD.evex", BinOp::SMax, 32, 5),
         ("VPMAXSQ", BinOp::SMax, 64, 6),
         ("VPMINSB", BinOp::SMin, 8, 3),
+        ("VPMINSB.evex", BinOp::SMin, 8, 3),
         ("VPMINSW", BinOp::SMin, 16, 4),
+        ("VPMINSW.evex", BinOp::SMin, 16, 4),
         ("VPMINSD", BinOp::SMin, 32, 5),
+        ("VPMINSD.evex", BinOp::SMin, 32, 5),
         ("VPMINSQ", BinOp::SMin, 64, 6),
         ("VPMAXUB", BinOp::UMax, 8, 3),
+        ("VPMAXUB.evex", BinOp::UMax, 8, 3),
         ("VPMAXUW", BinOp::UMax, 16, 4),
+        ("VPMAXUW.evex", BinOp::UMax, 16, 4),
         ("VPMAXUD", BinOp::UMax, 32, 5),
+        ("VPMAXUD.evex", BinOp::UMax, 32, 5),
         ("VPMAXUQ", BinOp::UMax, 64, 6),
         ("VPMINUB", BinOp::UMin, 8, 3),
+        ("VPMINUB.evex", BinOp::UMin, 8, 3),
         ("VPMINUW", BinOp::UMin, 16, 4),
+        ("VPMINUW.evex", BinOp::UMin, 16, 4),
         ("VPMINUD", BinOp::UMin, 32, 5),
+        ("VPMINUD.evex", BinOp::UMin, 32, 5),
         ("VPMINUQ", BinOp::UMin, 64, 6),
     ] {
         let program = unit
@@ -359,5 +363,5 @@ fn every_route_preserves_its_exact_stream() {
         );
     }
 
-    assert_eq!(unit.programs.len(), 24);
+    assert_eq!(unit.programs.len(), 36);
 }

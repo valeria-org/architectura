@@ -46,10 +46,12 @@ fn expected(sign: bool, in_eb: i64, out_eb: i64, log2: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_extend.asem")).unwrap();
-    let generated = architectura_lang::compile_to_rust("avx_extend.asem", &source).unwrap();
+    let path = repo_root().join("architectura/semantics/x86/avx_extend.asem");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let loader = architectura_lang::FileLoader::new("avx_extend.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_extend.asem", &source, &loader)
+            .unwrap();
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -58,10 +60,9 @@ fn checked_in_module_is_reproducible() {
 
 #[test]
 fn every_route_matches_the_handwritten_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_extend.asem")).unwrap();
-    let unit = architectura_lang::compile("avx_extend.asem", &source).unwrap();
+    let path = repo_root().join("architectura/semantics/x86/avx_extend.asem");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
     for (route, sign, in_eb, out_eb, log2) in [
         ("VPMOVSXBW", true, 8, 16, 4),
         ("VPMOVSXBD", true, 8, 32, 5),
@@ -76,16 +77,18 @@ fn every_route_matches_the_handwritten_stream() {
         ("VPMOVZXWQ", false, 16, 64, 6),
         ("VPMOVZXDQ", false, 32, 64, 6),
     ] {
-        let program = unit
-            .programs
-            .iter()
-            .find(|program| program.route == route)
-            .unwrap();
-        assert_eq!(
-            format!("{}", display_sem_program(&program.program.as_program())),
-            expected(sign, in_eb, out_eb, log2),
-            "{route}"
-        );
+        for route in [route.to_owned(), format!("{route}.evex")] {
+            let program = unit
+                .programs
+                .iter()
+                .find(|program| program.route == route)
+                .unwrap_or_else(|| panic!("{route} route present"));
+            assert_eq!(
+                format!("{}", display_sem_program(&program.program.as_program())),
+                expected(sign, in_eb, out_eb, log2),
+                "{route}"
+            );
+        }
     }
-    assert_eq!(unit.programs.len(), 12);
+    assert_eq!(unit.programs.len(), 24);
 }

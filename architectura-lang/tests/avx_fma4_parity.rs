@@ -1,7 +1,7 @@
 //! Parity checks for the AMD FMA4 semantic routes.
 //!
 //! Three independent source operands, optional per-source negation, alternating
-//! lane polarity, and scalar lane-0 replacement with the source-1 upper bits.
+//! lane polarity, and scalar results that clear the upper destination lanes.
 //! Negation is a sign flip of non-NaN operands only: hardware returns a NaN
 //! source quieted with its own sign.
 
@@ -58,7 +58,7 @@ fn fma4_routes_and_forms_are_exhaustive() {
         "VFNMSUBSS",
         "VFNMSUBSD",
     ];
-    assert_eq!(unit.programs.len(), 80, "60 existing FMA3 + 20 FMA4 routes");
+    assert_eq!(unit.programs.len(), 140, "120 FMA3 + 20 FMA4 routes");
     assert_eq!(
         unit.forms.len(),
         292,
@@ -92,8 +92,8 @@ fn fma4_routes_and_forms_are_exhaustive() {
         }
         if route.ends_with("SS") || route.ends_with("SD") {
             assert!(
-                rendered.contains("VInsert"),
-                "{route} must preserve scalar upper lanes"
+                rendered.contains("Zext") && !rendered.contains("VInsert"),
+                "{route} must clear scalar upper lanes"
             );
         } else if route.starts_with("VFMADDSUB") || route.starts_with("VFMSUBADD") {
             assert!(

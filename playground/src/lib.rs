@@ -1058,7 +1058,7 @@ fn analyze_x86(
     bytes: &[u8],
     base_va: u64,
 ) -> Result<AnalyzeResponse, String> {
-    use architectura::x86::decode::{architecture_profiles_for_code, sem_index, IcedX86Decoder};
+    use architectura::x86::decode::IcedX86Decoder;
     use architectura::x86::{profile_of, X86_MANIFEST, X86_SEMANTICS};
     use iced_x86::Formatter as _;
 
@@ -1116,16 +1116,21 @@ fn analyze_x86(
         let insn_len = insn.byte_len().max(1).min(slice.len());
         let raw_hex = format_bytes_hex(&slice[..insn_len]);
 
-        let mut disassembly = String::new();
-        formatter.format(native, &mut disassembly);
-        let mnemonic = format!("{:?}", native.mnemonic()).to_uppercase();
-        let decoder_form = format!("{:?}", native.code());
-        let profile_ids = architecture_profiles_for_code(native.code());
+        let disassembly = insn.supplemental_disassembly().unwrap_or_else(|| {
+            let mut disassembly = String::new();
+            formatter.format(native, &mut disassembly);
+            disassembly
+        });
+        let mnemonic = insn.mnemonic_name();
+        let decoder_form = insn.decoder_form_name();
+        let profile_ids = insn.architecture_profiles();
         let profiles = resolve_profile_names(&X86_MANIFEST, &profile_ids);
         let operand_width = insn.operand_width();
         let flow_control = format!("{:?}", insn.flow_control());
 
-        let sem_entry = sem_index(native).and_then(|idx| lookup_checked(X86_SEMANTICS, idx).ok());
+        let sem_entry = insn
+            .semantic_index()
+            .and_then(|idx| lookup_checked(X86_SEMANTICS, idx).ok());
         let sem_program = sem_entry.and_then(|entry| {
             architectura::x86::programs::program_for(entry.mnemonic)
                 .or(entry.program)

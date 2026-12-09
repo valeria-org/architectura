@@ -514,6 +514,9 @@ fn flatten_node(
         Node::AtomicCmpxchg { event, .. } => {
             flat.kind = abi::NODE_ATOMIC_CMPXCHG;
             flat.memory = memory(event.request(), strings);
+            if event.descriptor().writeback_on_failure {
+                flat.op_name = strings.intern("writeback_on_failure");
+            }
         }
         Node::LoadExcl { event, .. } => {
             flat.kind = abi::NODE_LOAD_EXCLUSIVE;

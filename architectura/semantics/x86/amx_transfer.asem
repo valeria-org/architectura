@@ -1,0 +1,167 @@
+language asem 1.0;
+module x86.amx_transfer;
+import "registers.asem";
+import "amx_state.asem";
+import "segmentation_arch.asem";
+
+fault AMX_SS = "#SS" trigger privileged class fault;
+
+// Intel SDM Vol. 2A AMX-E3. The starting row must be within the
+// configured tile and each row must contain whole dwords.
+fragment amx_transfer_shape(config: bits<512>, operand: const) -> (rows, columns, restart) {
+    expand amx_tile_shape(config, operand) -> (rows, columns);
+    let restart = config[15:8];
+    let wrong_palette = cmp ne(config[7:0], (const 1 : bits<8>));
+    let bad_start = cmp uge(restart, rows);
+    expand amx_invalid_dword_tile(rows, columns) -> (bad_shape);
+    let bad_tile = binop or(wrong_palette, bad_start) : bits<1>;
+    let invalid = binop or(bad_tile, bad_shape) : bits<1>;
+    fault AMX_UD when invalid;
+}
+
+// SIBMEM uses index*scale as the stride between rows. A missing index gives
+// a zero stride. Row offsets wrap at the decoded effective address width.
+fragment amx_transfer_address(mem: const) -> (base_address, stride, segment) {
+    let base = memory_base operand mem;
+    let displacement = const mem_disp(mem) : bits<addr_width>;
+    let base_address = binop add(base, displacement) : bits<addr_width>;
+    let index = memory_index operand mem;
+    let scale = const mem_scale(mem) : bits<addr_width>;
+    let stride = binop mul(index, scale) : bits<addr_width>;
+    let segment = const mem_segment(mem) : bits<3>;
+}
+
+fragment amx_row_address(base: bits<addr_width>, stride: bits<addr_width>, segment_base: bits<64>, row: const) -> (address) {
+    let row_index = const row : bits<addr_width>;
+    let offset = binop mul(stride, row_index) : bits<addr_width>;
+    let row_offset = binop add(base, offset) : bits<addr_width>;
+    let extended = zext(row_offset) : bits<64>;
+    let linear = binop add(extended, segment_base) : bits<64>;
+    expand mask_data_linear_address(linear) -> (address);
+}
+
+fragment amx_row_pending(row: const, rows: bits<8>, restart: bits<8>) -> (active) {
+    let index = const row : bits<8>;
+    let configured = cmp ult(index, rows);
+    let pending = cmp uge(index, restart);
+    let active = binop and(configured, pending) : bits<1>;
+}
+
+fragment amx_check_memory_address(address: bits<64>, bytes: bits<16>, segment: bits<3>, active: bits<1>) {
+    let count = zext(bytes) : bits<64>;
+    let last_delta = binop sub(count, (const 1 : bits<64>)) : bits<64>;
+    let last = binop add(address, last_delta) : bits<64>;
+    expand non_canonical(address) -> (first_bad);
+    let first_bad = snapshot(first_bad) : bits<1>;
+    expand non_canonical(last) -> (last_bad);
+    let noncanonical = binop or(first_bad, last_bad) : bits<1>;
+    let invalid = binop and(active, noncanonical) : bits<1>;
+    let stack = cmp eq(segment, (const 2 : bits<3>));
+    let stack_fault = binop and(invalid, stack) : bits<1>;
+    let general_fault = binop andnot(invalid, stack) : bits<1>;
+    let code = const 0 : bits<32>;
+    fault AMX_SS when stack_fault code code;
+    fault AMX_GP when general_fault code code;
+}
+
+// LDTILECFG and STTILECFG use a single 64-byte memory operand.
+fragment amx_config_address() -> (address) {
+    let segment = const mem_segment(0) : bits<3>;
+    // Canonicality applies to the linear address after FS/GS translation.
+    expand long_linear_operand(0) -> (linear);
+    expand mask_data_linear_address(linear) -> (address);
+    let bytes = const 64 : bits<16>;
+    let active = const 1 : bits<1>;
+    expand amx_check_memory_address(address, bytes, segment, active);
+}
+
+fragment amx_advance_row(config: bits<512>, row: const) {
+    let next = const add(row, 1) : bits<8>;
+    let updated = vec_insert(config, next, 1);
+    write reg TILECFG <- updated : bits<512>;
+}
+
+// Exactly one guarded access has the configured width. Load the whole row
+// before publishing it, so a fault leaves that row in its precleared state.
+fragment amx_read_row(address: bits<64>, columns: bits<16>, active: bits<1>) -> (result) {
+    let result = const 0 : bits<512>;
+    static for size in 1 .. 17 {
+        let row_bytes = const mul(size, 4) : bits<16>;
+        let correct_width = cmp eq(columns, row_bytes);
+        let enabled = binop and(active, correct_width) : bits<1>;
+        let loaded = load_cond linear(address, enabled) : bits<mul(size, 32)>;
+        let extended = zext(loaded) : bits<512>;
+        let result = select(enabled, extended, result);
+    }
+}
+
+fragment amx_write_row(address: bits<64>, value: bits<512>, columns: bits<16>, active: bits<1>) {
+    static for size in 1 .. 17 {
+        let row_bytes = const mul(size, 4) : bits<16>;
+        let correct_width = cmp eq(columns, row_bytes);
+        let enabled = binop and(active, correct_width) : bits<1>;
+        let data = trunc(value) : bits<mul(size, 32)>;
+        store_cond linear(address, data, enabled);
+    }
+}
+
+fragment amx_load_tile() {
+    expand amx_require_xstate();
+    let config = read reg TILECFG : bits<512>;
+    expand amx_transfer_shape(config, 0) -> (rows, columns, restart);
+    expand amx_require_tiledata();
+    expand amx_transfer_address(1) -> (base, stride, segment);
+    expand long_segment_base(segment) -> (segment_base);
+
+    // TILELOADD zeroes all rows from the restart point before accessing
+    // memory. Rows below that point have already been loaded on a retry.
+    let tile = read operand 0 : bits<operand_width(0)>;
+    let zero = const 0 : bits<512>;
+    static for row in 0 .. 16 {
+        let prior = vec_extract(tile, row) : bits<512>;
+        let preserve = cmp ult((const row : bits<8>), restart);
+        let cell = select(preserve, prior, zero);
+        let tile = vec_insert(tile, cell, row);
+    }
+    write operand 0 <- tile;
+    commit;
+
+    static for row in 0 .. 16 {
+        expand amx_row_pending(row, rows, restart) -> (active);
+        expand amx_row_address(base, stride, segment_base, row) -> (address);
+        expand amx_check_memory_address(address, columns, segment, active);
+        expand amx_read_row(address, columns, active) -> (loaded);
+        let prior = vec_extract(tile, row) : bits<512>;
+        let cell = select(active, loaded, prior);
+        let tile = vec_insert(tile, cell, row);
+        when active {
+            write decoded operand 0 <- tile : bits<8192> parent bits<8192> preserve;
+            expand amx_advance_row(config, row);
+        }
+        commit;
+    }
+    expand amx_clear_start_row(config);
+}
+
+fragment amx_store_tile() {
+    expand amx_require_xstate();
+    let config = read reg TILECFG : bits<512>;
+    expand amx_transfer_shape(config, 1) -> (rows, columns, restart);
+    expand amx_require_tiledata();
+    expand amx_transfer_address(0) -> (base, stride, segment);
+    expand long_segment_base(segment) -> (segment_base);
+    let tile = read operand 1 : bits<operand_width(1)>;
+
+    static for row in 0 .. 16 {
+        expand amx_row_pending(row, rows, restart) -> (active);
+        expand amx_row_address(base, stride, segment_base, row) -> (address);
+        expand amx_check_memory_address(address, columns, segment, active);
+        let cell = vec_extract(tile, row) : bits<512>;
+        expand amx_write_row(address, cell, columns, active);
+        when active {
+            expand amx_advance_row(config, row);
+        }
+        commit;
+    }
+    expand amx_clear_start_row(config);
+}

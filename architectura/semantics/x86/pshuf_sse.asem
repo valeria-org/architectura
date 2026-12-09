@@ -1,11 +1,14 @@
 language asem 1.0;
 module x86.pshuf_sse;
+import "avx_activation.asem";
 
 // SSE immediate shuffle programs copied structurally from the explicit PSHUFD
 // static and pshuf_word! expansion in archsem-x86/src/programs.rs. PSHUFW (MMX)
 // is in `mmx.asem`; the AVX masked variants remain outside this family.
 
 template pshuf_zero(width: width, elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src = read operand 1 : bits<width>;
     let result = const 0 : bits<width>;
     static for lane in 0 .. lane_count {
@@ -20,6 +23,8 @@ template pshuf_zero(width: width, elem_bits: width, lane_count: width) {
 }
 
 template pshuf_word(width: width, lane_count: width, group_base: width, word_offset: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src = read operand 1 : bits<width>;
     let result = snapshot(src) : bits<width>;
     static for lane in 0 .. lane_count {
@@ -46,6 +51,11 @@ form PSHUFD_XMM_XMMM128_IMM8 for PSHUFD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form PSHUFLW_XMM_XMMM128_IMM8 for PSHUFLW {
     decoder "Pshuflw_xmm_xmmm128_imm8";
@@ -56,6 +66,11 @@ form PSHUFLW_XMM_XMMM128_IMM8 for PSHUFLW {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form PSHUFHW_XMM_XMMM128_IMM8 for PSHUFHW {
     decoder "Pshufhw_xmm_xmmm128_imm8";
@@ -66,4 +81,9 @@ form PSHUFHW_XMM_XMMM128_IMM8 for PSHUFHW {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }

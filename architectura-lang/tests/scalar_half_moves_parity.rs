@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::CmpOp;
@@ -455,12 +457,17 @@ fn compiled_program<'a>(
 
 #[test]
 fn scalar_half_moves_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/scalar_half_moves.asem"))
-            .expect("read scalar_half_moves.asem");
-    let generated = architectura_lang::compile_to_rust("scalar_half_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("scalar_half_moves.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/scalar_half_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read scalar_half_moves.asem");
+    let loader = architectura_lang::FileLoader::new("scalar_half_moves.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("scalar_half_moves.asem", &source, &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!(
+                    "scalar_half_moves.asem must compile:\n{}",
+                    diagnostics.render()
+                )
+            });
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -469,12 +476,9 @@ fn scalar_half_moves_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_move_route_matches_the_handwritten_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/scalar_half_moves.asem"))
-            .expect("read scalar_half_moves.asem");
-    let unit = architectura_lang::compile("scalar_half_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/scalar_half_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read scalar_half_moves.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits) in [("MOVSS", 32), ("MOVSD", 64)] {
         let got = format!(
@@ -484,7 +488,13 @@ fn each_move_route_matches_the_handwritten_stream() {
         assert_eq!(got, scalar_move(elem_bits), "{route} mismatch");
     }
 
-    for (route, elem_bits) in [("VMOVSS", 32), ("VMOVSD", 64), ("VMOVSH", 16)] {
+    for (route, elem_bits) in [
+        ("VMOVSS", 32),
+        ("VMOVSD", 64),
+        ("VMOVSS.evex", 32),
+        ("VMOVSD.evex", 64),
+        ("VMOVSH", 16),
+    ] {
         let got = format!(
             "{}",
             display_sem_program(&compiled_program(&unit, route).program.as_program())
@@ -492,7 +502,14 @@ fn each_move_route_matches_the_handwritten_stream() {
         assert_eq!(got, vex_scalar_move(elem_bits), "{route} mismatch");
     }
 
-    for (route, elem_bits) in [("MOVD", 32), ("MOVQ", 64), ("VMOVD", 32), ("VMOVQ", 64)] {
+    for (route, elem_bits) in [
+        ("MOVD", 32),
+        ("MOVQ", 64),
+        ("VMOVD", 32),
+        ("VMOVQ", 64),
+        ("VMOVD.evex", 32),
+        ("VMOVQ.evex", 64),
+    ] {
         let got = format!(
             "{}",
             display_sem_program(&compiled_program(&unit, route).program.as_program())
@@ -525,6 +542,10 @@ fn each_move_route_matches_the_handwritten_stream() {
         ("VMOVLPD", 0),
         ("VMOVHPS", 1),
         ("VMOVHPD", 1),
+        ("VMOVLPS.evex", 0),
+        ("VMOVLPD.evex", 0),
+        ("VMOVHPS.evex", 1),
+        ("VMOVHPD.evex", 1),
     ] {
         let got = format!(
             "{}",
@@ -533,7 +554,12 @@ fn each_move_route_matches_the_handwritten_stream() {
         assert_eq!(got, vex_half_move(lane), "{route} mismatch");
     }
 
-    for (route, source2_lane, destination_lane) in [("VMOVLHPS", 0, 1), ("VMOVHLPS", 1, 0)] {
+    for (route, source2_lane, destination_lane) in [
+        ("VMOVLHPS", 0, 1),
+        ("VMOVHLPS", 1, 0),
+        ("VMOVLHPS.evex", 0, 1),
+        ("VMOVHLPS.evex", 1, 0),
+    ] {
         let got = format!(
             "{}",
             display_sem_program(&compiled_program(&unit, route).program.as_program())
@@ -545,5 +571,5 @@ fn each_move_route_matches_the_handwritten_stream() {
         );
     }
 
-    assert_eq!(unit.programs.len(), 21);
+    assert_eq!(unit.programs.len(), 31);
 }

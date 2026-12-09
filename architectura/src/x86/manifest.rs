@@ -3,10 +3,11 @@
 use architectura_core::{
     AddrSpace, AddressSpaceAliasGroup, AddressSpaceDesc, AddressingModel, ArchManifest,
     Architecture, ArchitectureProfileDesc, ArchitectureProfileId, CarryPolarity, CpuMode,
-    DecoderModeId, Endian, ExceptionModel, Extension, FaultClass, FaultKind, FaultTrigger, Flag,
-    FlagDesc, FlagModel, FlagWritePolicy, MemoryAccessClass, ModeDesc, ModeProfile, PrivilegeLevel,
-    PrivilegeModel, RegisterBank, RegisterFile, RegisterRole, SegSemantics, SegmentCacheLayout,
-    StackDirection, StackModel, SubRegMap, WriteRules, WritebackKind,
+    DecodeFeature, DecoderModeId, Endian, ExceptionModel, Extension, FaultClass, FaultKind,
+    FaultTrigger, Flag, FlagDesc, FlagModel, FlagWritePolicy, MemoryAccessClass, ModeDesc,
+    ModeProfile, PrivilegeLevel, PrivilegeModel, RegisterBank, RegisterFile, RegisterRole,
+    SegSemantics, SegmentCacheLayout, StackDirection, StackModel, SubRegMap, WriteRules,
+    WritebackKind,
 };
 use architectura_core::{ExtentCond as C, ExtentExpr as X, OpaqueAccessExtent, SegmentAccess};
 
@@ -16,6 +17,31 @@ use crate::x86::regmap;
 pub const REAL16: CpuMode = CpuMode::new(0);
 pub const PROT32: CpuMode = CpuMode::new(3);
 pub const LONG64: CpuMode = CpuMode::new(5);
+pub(crate) const X86_FEATURE_BMI2: DecodeFeature = DecodeFeature(3);
+pub(crate) const X86_FEATURE_APX_F: DecodeFeature = DecodeFeature(5);
+pub(crate) const X86_FEATURE_APX_NCI_NDD_NF: DecodeFeature = DecodeFeature(6);
+pub(crate) const X86_FEATURE_ADX: DecodeFeature = DecodeFeature(7);
+pub(crate) const X86_FEATURE_POPCNT: DecodeFeature = DecodeFeature(8);
+pub(crate) const X86_FEATURE_BMI1: DecodeFeature = DecodeFeature(9);
+pub(crate) const X86_FEATURE_LZCNT: DecodeFeature = DecodeFeature(10);
+pub(crate) const X86_FEATURE_MOVBE: DecodeFeature = DecodeFeature(11);
+pub(crate) const X86_FEATURE_MOVRS: DecodeFeature = DecodeFeature(12);
+pub(crate) const X86_FEATURE_MOVDIRI: DecodeFeature = DecodeFeature(13);
+pub(crate) const X86_FEATURE_MOVDIR64B: DecodeFeature = DecodeFeature(14);
+pub(crate) const X86_FEATURE_ENQCMD: DecodeFeature = DecodeFeature(15);
+pub(crate) const X86_FEATURE_RAO_INT: DecodeFeature = DecodeFeature(16);
+pub(crate) const X86_FEATURE_MSR_IMM: DecodeFeature = DecodeFeature(17);
+pub(crate) const X86_FEATURE_USER_MSR: DecodeFeature = DecodeFeature(18);
+pub(crate) const X86_FEATURE_VMX: DecodeFeature = DecodeFeature(19);
+pub(crate) const X86_FEATURE_INVPCID: DecodeFeature = DecodeFeature(20);
+pub(crate) const X86_FEATURE_CET_SS: DecodeFeature = DecodeFeature(21);
+pub(crate) const X86_FEATURE_AMX_TILE: DecodeFeature = DecodeFeature(22);
+pub(crate) const X86_FEATURE_AMX_MOVRS: DecodeFeature = DecodeFeature(23);
+pub(crate) const X86_FEATURE_AVX512F: DecodeFeature = DecodeFeature(24);
+pub(crate) const X86_FEATURE_AVX512DQ: DecodeFeature = DecodeFeature(25);
+pub(crate) const X86_FEATURE_AVX512BW: DecodeFeature = DecodeFeature(26);
+pub(crate) const X86_FEATURE_AVX10_1: DecodeFeature = DecodeFeature(27);
+pub(crate) const X86_FEATURE_CMPCCXADD: DecodeFeature = DecodeFeature(28);
 
 const MODES: &[ModeDesc] = &[
     ModeDesc {
@@ -60,7 +86,7 @@ const BANKS: &[RegisterBank] = &[
     RegisterBank {
         name: "gpr",
         base_cid: 0,
-        count: 16,
+        count: regmap::GPR_COUNT,
         widths: &[8, 16, 32, 64],
         sub_register_map: SubRegMap::X86Nested,
         role: RegisterRole::Physical,
@@ -197,6 +223,15 @@ const BANKS: &[RegisterBank] = &[
         banked_by: None,
     },
     RegisterBank {
+        name: "pkru",
+        base_cid: regmap::PKRU,
+        count: 1,
+        widths: &[32],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
         name: "debug",
         base_cid: regmap::DR_BASE,
         count: 16,
@@ -210,6 +245,60 @@ const BANKS: &[RegisterBank] = &[
         base_cid: regmap::SEG_BASE,
         count: 6,
         widths: &[16],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "mpx-bounds",
+        base_cid: regmap::BND_BASE,
+        count: 4,
+        widths: &[128],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "mpx-status",
+        base_cid: regmap::BNDSTATUS,
+        count: 1,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "mpx-control",
+        base_cid: regmap::MPX_ENABLED,
+        count: 2,
+        widths: &[1],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "mpx-configuration",
+        base_cid: regmap::BNDCFGU,
+        count: 2,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "mpx-user-address-width-adjustment",
+        base_cid: regmap::MPX_MAWAU,
+        count: 1,
+        widths: &[5],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "mpx-xcr0-enabled",
+        base_cid: regmap::MPX_XCR0_ENABLED,
+        count: 1,
+        widths: &[1],
         sub_register_map: SubRegMap::None,
         role: RegisterRole::System,
         banked_by: None,
@@ -237,6 +326,96 @@ const BANKS: &[RegisterBank] = &[
         base_cid: regmap::SHSTK_ENABLED,
         count: 1,
         widths: &[1],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "cet-control",
+        base_cid: regmap::IA32_U_CET,
+        count: 2,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "privilege-shadow-stack-pointers",
+        base_cid: regmap::IA32_PL0_SSP,
+        count: 4,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "maximum-linear-address-bits",
+        base_cid: regmap::MAX_LINEAR_ADDRESS_BITS,
+        count: 1,
+        widths: &[8],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "interrupt-shadow-stack-pointer-table",
+        base_cid: regmap::IA32_INTERRUPT_SSP_TABLE_ADDR,
+        count: 1,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "fred-configuration",
+        base_cid: regmap::IA32_FRED_CONFIG,
+        count: 2,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "fred-stack-pointers",
+        base_cid: regmap::IA32_FRED_RSP0,
+        count: 4,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "fred-shadow-stack-pointers",
+        base_cid: regmap::IA32_FRED_SSP1,
+        count: 3,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "interrupt-block-and-single-step",
+        base_cid: regmap::STI_BLOCKED,
+        count: 2,
+        widths: &[1],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "extended-state-controls",
+        base_cid: regmap::XCR0,
+        count: 3,
+        widths: &[64],
+        sub_register_map: SubRegMap::None,
+        role: RegisterRole::System,
+        banked_by: None,
+    },
+    RegisterBank {
+        name: "tile-configuration",
+        base_cid: regmap::TILECFG,
+        count: 1,
+        widths: &[512],
         sub_register_map: SubRegMap::None,
         role: RegisterRole::System,
         banked_by: None,
@@ -358,6 +537,30 @@ const EXTENSIONS: &[Extension] = &[
     Extension::new("avx2"),
     Extension::new("bmi2"),
     Extension::new("aesni"),
+    Extension::new("apx_f"),
+    Extension::new("apx_nci_ndd_nf"),
+    Extension::new("adx"),
+    Extension::new("popcnt"),
+    Extension::new("bmi1"),
+    Extension::new("lzcnt"),
+    Extension::new("movbe"),
+    Extension::new("movrs"),
+    Extension::new("movdiri"),
+    Extension::new("movdir64b"),
+    Extension::new("enqcmd"),
+    Extension::new("rao_int"),
+    Extension::new("msr_imm"),
+    Extension::new("user_msr"),
+    Extension::new("vmx"),
+    Extension::new("invpcid"),
+    Extension::new("cet_ss"),
+    Extension::new("amx_tile"),
+    Extension::new("amx_movrs"),
+    Extension::new("avx512f"),
+    Extension::new("avx512dq"),
+    Extension::new("avx512bw"),
+    Extension::new("avx10_1"),
+    Extension::new("cmpccxadd"),
 ];
 
 pub const X86_PROFILE_BASELINE: ArchitectureProfileId = ArchitectureProfileId::new(0);
@@ -559,7 +762,7 @@ const fn extent(
     }
 }
 
-/// The access extents of the register-addressed opaque boundaries, checked
+/// The access extents of address inputs to opaque boundaries, checked
 /// against their segments at the call site under the architectural
 /// segmentation model. An input is listed when its extent is a function of
 /// the boundary's inputs; `complete: false` marks inputs through which the
@@ -569,16 +772,44 @@ const fn extent(
 /// CW[7]; the MONTMUL2/XMODEXP scratch area, of undocumented size) are checked
 /// by the boundary itself, which the call site declares.
 const OPAQUE_ACCESS_EXTENTS: &[OpaqueAccessExtent] = &[
+    // Both vendors allow execute-only segments for CLFLUSH and CLFLUSHOPT.
+    // Segment permissions and limits cover the addressed byte.
+    extent(
+        "x86.clflush",
+        0,
+        SegmentAccess::ReadOrExecute,
+        X::Const(1),
+        true,
+    ),
+    extent(
+        "x86.clflushopt",
+        0,
+        SegmentAccess::ReadOrExecute,
+        X::Const(1),
+        true,
+    ),
+    // AMD also explicitly permits execute-only segments for CLWB. Intel
+    // specifies byte-load checks without that exception. Expose the segment
+    // cache to the provider so it can resolve this permission.
+    extent(
+        "x86.clwb",
+        0,
+        SegmentAccess::ReadOrExecute,
+        X::Const(1),
+        false,
+    ),
     // MONITOR / MONITORX / UMONITOR: "subject to the permission checking and
     // faults associated with a byte load".
     extent("x86.monitor", 0, SegmentAccess::Read, X::Const(1), true),
     extent("x86.monitorx", 0, SegmentAccess::Read, X::Const(1), true),
     extent("x86.umonitor", 0, SegmentAccess::Read, X::Const(1), true),
-    // MOVDIR64B: 64-byte store to ES:[reg], 64-byte load from the operand.
-    extent("x86.movdir64b", 0, SegmentAccess::Write, X::Const(64), true),
-    extent("x86.movdir64b", 1, SegmentAccess::Read, X::Const(64), true),
-    extent("x86.enqcmd", 0, SegmentAccess::Write, X::Const(64), true),
-    extent("x86.enqcmds", 0, SegmentAccess::Write, X::Const(64), true),
+    extent(
+        "x86.wait.monitor",
+        2,
+        SegmentAccess::Read,
+        X::Input(1),
+        true,
+    ),
     // REP XCRYPT: source and destination blocks; ECB's odd-count extra source
     // block, CBC/CFB digest mode's fixed destination block and the IV write
     // (vendor and direction dependent) stay the engine's.

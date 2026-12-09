@@ -3568,10 +3568,9 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         (acc, status)
     }
     /// Under `sequential_atomics` (see [`Self::atomic_rmw`]) a compare-exchange
-    /// is an ordinary load, an equality test against `expected`, and a store of
-    /// `desired` only on success, returning the pre-operation value and the
-    /// success bit. Exact when nothing else can observe memory; refused
-    /// otherwise.
+    /// compares the loaded value with `expected` and stores `desired` on
+    /// success. Writeback events check write permission first and store the
+    /// old value on failure. Both forms return the old value and success bit.
     fn atomic_cmpxchg(
         &mut self,
         address: Self::Value,
@@ -3625,6 +3624,10 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         plain.reservation = architectura_core::ReservationAction::None;
         plain.ordering = architectura_core::MemoryOrdering::Unordered;
 
+        let writeback = event.descriptor().writeback_on_failure;
+        if writeback {
+            self.probe_write(address.clone(), None, plain.clone());
+        }
         let loaded = self.load(address.clone(), plain.clone());
         plain.aarch64_load_barrier_read_excluded = false;
         let unavailable = || {
@@ -3642,6 +3645,8 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         let success = previous == expected;
         if success {
             self.store(address, desired, plain);
+        } else if writeback {
+            self.store(address, ReferenceValue::concrete(previous.clone()), plain);
         }
         let Ok(ok) = BitVector::from_u64(u64::from(success), 1) else {
             return unavailable();

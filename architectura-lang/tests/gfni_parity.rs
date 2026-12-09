@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, UnOp};
@@ -573,10 +575,10 @@ fn expected_affineinv(
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/gfni.asem"))
-        .expect("read gfni.asem");
-    let generated = architectura_lang::compile_to_rust("gfni.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/gfni.asem");
+    let source = std::fs::read_to_string(&path).expect("read gfni.asem");
+    let loader = architectura_lang::FileLoader::new("gfni.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("gfni.asem", &source, &loader)
         .unwrap_or_else(|d| panic!("gfni.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
@@ -586,11 +588,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn each_route_preserves_the_exact_handwritten_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/gfni.asem"))
-        .expect("read gfni.asem");
-    let unit = architectura_lang::compile("gfni.asem", &source)
-        .unwrap_or_else(|d| panic!("gfni.asem must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/gfni.asem");
+    let source = std::fs::read_to_string(&path).expect("read gfni.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     let expected = [
         // Sixteen slots: the compiler numbers the GF constants densely, without
@@ -636,5 +636,5 @@ fn each_route_preserves_the_exact_handwritten_stream() {
             "{route} differs from the exact handwritten stream"
         );
     }
-    assert_eq!(unit.programs.len(), 6);
+    assert_eq!(unit.programs.len(), 9);
 }

@@ -922,13 +922,16 @@ fn describe_x86(insn: &architectura::x86::decode::IcedInsn) -> InsnMeta {
     use iced_x86::Formatter as _;
 
     let native = insn.instruction();
-    let mut disassembly = String::new();
-    let mut formatter = iced_x86::IntelFormatter::new();
-    formatter.options_mut().set_first_operand_char_index(0);
-    formatter.format(native, &mut disassembly);
+    let disassembly = insn.supplemental_disassembly().unwrap_or_else(|| {
+        let mut disassembly = String::new();
+        let mut formatter = iced_x86::IntelFormatter::new();
+        formatter.options_mut().set_first_operand_char_index(0);
+        formatter.format(native, &mut disassembly);
+        disassembly
+    });
     let mut meta = InsnMeta {
         length: native.len() as u32,
-        mnemonic: format!("{:?}", native.mnemonic()).to_uppercase(),
+        mnemonic: insn.mnemonic_name(),
         disassembly,
         ..InsnMeta::default()
     };
@@ -936,11 +939,11 @@ fn describe_x86(insn: &architectura::x86::decode::IcedInsn) -> InsnMeta {
         &mut meta,
         &architectura::x86::X86_MANIFEST,
         insn.flow_control(),
-        architectura::x86::decode::sem_index(native),
+        insn.semantic_index(),
         architectura::x86::X86_SEMANTICS,
         architectura::x86::programs::program_for,
         architectura::x86::coverage::audited_fidelity,
-        &architectura::x86::decode::architecture_profiles_for_code(native.code()),
+        &insn.architecture_profiles(),
     );
     meta
 }
@@ -949,10 +952,9 @@ fn lift_x86<E: IrEmitter>(
     insn: &architectura::x86::decode::IcedInsn,
     ctx: &mut LiftCtx<'_, E>,
 ) -> Result<SemanticControl<E::Value>, LiftError> {
-    let native = insn.instruction();
-    let index = architectura::x86::decode::sem_index(native).ok_or_else(|| {
+    let index = insn.semantic_index().ok_or_else(|| {
         LiftError::unsupported(
-            format!("{:?}", native.mnemonic()).to_uppercase(),
+            insn.mnemonic_name(),
             UnsupportedSemanticsReason::MissingProgram,
         )
     })?;

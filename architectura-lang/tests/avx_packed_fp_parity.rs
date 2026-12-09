@@ -86,7 +86,7 @@ fn each_avx_packed_fp_route_binds_ieee_status_into_mxcsr() {
     )
     .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
 
-    assert_eq!(unit.programs.len(), 12);
+    assert_eq!(unit.programs.len(), 24);
     for program in &unit.programs {
         let ops = program.program.ops();
         assert!(

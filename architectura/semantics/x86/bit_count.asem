@@ -1,26 +1,67 @@
 language asem 1.0;
 module x86.bit_count;
+import "apx_activation.asem";
 
-// Scalar TZCNT/LZCNT count operations. CF reports a property of the *source*
-// (was it zero?), not of the result, so it is a value-level arm; ZF comes from
-// the role-derived `zf` primitive since it does equal `result == 0`. OF/SF/PF/AF
-// each receive an independent unspecified produced value.
+// TZCNT/LZCNT set CF when the source is zero and ZF when the count is zero.
+// Intel SDM Vol. 2 and AMD APM Vol. 3 leave OF/SF/PF/AF undefined. The
+// machine profile can select independent unspecified bits (0), clear them
+// as observed on Coffee Lake, Core i5-13600, and Core Ultra X7 358H (1),
+// compute PF from the result and clear the others as in QEMU TCG (2), or
+// preserve them as in Bochs (3). 4 preserves OF and clears SF/PF/AF for
+// register sources, matching BinPrey records for Ryzen 3600, 5825U, 8845HS,
+// and 9950X3D in 64-bit mode at all operand widths. Memory sources in profile
+// 4 keep the generic policy.
+choice BIT_COUNT_UNDEFINED_FLAGS = implementation_defined scope machine_profile key 8717 values(0, 1, 2, 3, 4) : bits<3>;
+
 // Intel SDM Vol. 2 and AMD APM Vol. 3, TZCNT and LZCNT: on CPUs without the
 // relevant instruction support, the same encodings execute as BSF and BSR.
 // The decoder personality selects the bit_scan route for those CPUs.
-template count_with_unspecified_flags<Op: unop>() {
+template count_zero_bits<Op: unop>() {
     let source = read operand 1 : bits<dst_width>;
     let result = unop Op(source) : bits<dst_width>;
     write operand 0 <- result;
     let zero = const 0 : bits<dst_width>;
     let source_zero = cmp eq(source, zero);
+
+    let policy = choose BIT_COUNT_UNDEFINED_FLAGS;
+    let unspecified_code = const 0 : bits<3>;
+    let parity_code = const 2 : bits<3>;
+    let preserve_code = const 3 : bits<3>;
+    let ryzen_code = const 4 : bits<3>;
+    let generic = cmp eq(policy, unspecified_code);
+    let ryzen = cmp eq(policy, ryzen_code);
+    static if operand_is_register(1) {
+        let unspecified = snapshot(generic) : bits<1>;
+        let preserves_overflow = snapshot(ryzen) : bits<1>;
+    } else {
+        let unspecified = binop or(generic, ryzen) : bits<1>;
+        let preserves_overflow = const 0 : bits<1>;
+    }
+    let derive_parity = cmp eq(policy, parity_code);
+    let update_undefined_flags = cmp ne(policy, preserve_code);
+    let sets_overflow = unop not(preserves_overflow) : bits<1>;
+    let update_overflow = binop and(update_undefined_flags, sets_overflow) : bits<1>;
+    let result_population = unop popcnt(result) : bits<dst_width>;
+    let odd_parity = trunc(result_population) : bits<1>;
+    let result_parity = unop not(odd_parity) : bits<1>;
+    let clear = const 0 : bits<1>;
+    let profile_parity = select(derive_parity, result_parity, clear);
+    let unknown_overflow = choose unspecified : bits<1>;
+    let unknown_sign = choose unspecified : bits<1>;
+    let unknown_parity = choose unspecified : bits<1>;
+    let unknown_aux_carry = choose unspecified : bits<1>;
+    let overflow_value = select(unspecified, unknown_overflow, clear);
+    let sign_value = select(unspecified, unknown_sign, clear);
+    let parity_value = select(unspecified, unknown_parity, profile_parity);
+    let aux_carry_value = select(unspecified, unknown_aux_carry, clear);
+
     flags over(result: result, a: source, b: zero) : bits<dst_width> {
         carry     <- source_zero;
         zero      <- zf;
-        overflow  <- undefined;
-        sign      <- undefined;
-        parity    <- undefined;
-        aux_carry <- undefined;
+        overflow  <- overflow_value when update_overflow;
+        sign      <- sign_value when update_undefined_flags;
+        parity    <- parity_value when update_undefined_flags;
+        aux_carry <- aux_carry_value when update_undefined_flags;
     }
     finish fallthrough;
 }
@@ -28,10 +69,7 @@ template count_with_unspecified_flags<Op: unop>() {
 // POPCNT clears the five non-ZF arithmetic flags with one shared constant. ZF
 // tracks the *source* being zero (equivalently the result, since POPCNT(0) is
 // the only zero-result input), so it is a value-level arm rather than `zf`.
-template popcnt() {
-    let source = read operand 1 : bits<dst_width>;
-    let result = unop popcnt(source) : bits<dst_width>;
-    write operand 0 <- result;
+fragment popcnt_flags(source: value) {
     let zero = const 0 : bits<dst_width>;
     let source_zero = cmp eq(source, zero);
     flags {
@@ -42,12 +80,59 @@ template popcnt() {
         aux_carry <- 0;
         parity    <- 0;
     }
+}
+
+template popcnt() {
+    let source = read operand 1 : bits<dst_width>;
+    let result = unop popcnt(source) : bits<dst_width>;
+    write operand 0 <- result;
+    expand popcnt_flags(source);
     finish fallthrough;
 }
 
-program TZCNT route "TZCNT" = count_with_unspecified_flags<ctz>();
-program LZCNT route "LZCNT" = count_with_unspecified_flags<clz>();
+// Intel APX rev. 9 §§6.34, 6.46, 6.67. Map 4 requires APX activation
+// even when both operands use the original GPRs. The NF form suppresses
+// every arithmetic flag update, including writes to undefined flags.
+template apx_bit_count<Op: unop>(update_flags: width, population: width) {
+    expand require_apx();
+    static if operand_is_memory(1) {
+        let active = const 1 : bits<1>;
+        expand check_apx_memory_operand(1, active);
+    }
+    let source = read operand 1 : bits<dst_width>;
+    let result = unop Op(source) : bits<dst_width>;
+    write operand 0 <- result;
+    static if update_flags {
+        static if population {
+            expand popcnt_flags(source);
+        } else {
+            let zero = const 0 : bits<dst_width>;
+            let source_zero = cmp eq(source, zero);
+            let count_zero = cmp eq(result, zero);
+            // Legacy hardware measurements do not identify a flag
+            // policy for this encoding.
+            flags {
+                carry     <- source_zero;
+                zero      <- count_zero;
+                overflow  <- undefined;
+                sign      <- undefined;
+                parity    <- undefined;
+                aux_carry <- undefined;
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+program TZCNT route "TZCNT" = count_zero_bits<ctz>();
+program LZCNT route "LZCNT" = count_zero_bits<clz>();
 program POPCNT route "POPCNT" = popcnt();
+program APX_POPCNT route "APX_POPCNT" = apx_bit_count<popcnt>(1, 1);
+program APX_POPCNT_NF route "APX_POPCNT_NF" = apx_bit_count<popcnt>(0, 1);
+program APX_TZCNT route "APX_TZCNT" = apx_bit_count<ctz>(1, 0);
+program APX_TZCNT_NF route "APX_TZCNT_NF" = apx_bit_count<ctz>(0, 0);
+program APX_LZCNT route "APX_LZCNT" = apx_bit_count<clz>(1, 0);
+program APX_LZCNT_NF route "APX_LZCNT_NF" = apx_bit_count<clz>(0, 0);
 
 form TZCNT_R16_RM16 for TZCNT {
     decoder "Tzcnt_r16_rm16";

@@ -1,0 +1,92 @@
+language asem 1.0;
+module x86.apx_conditional_move;
+import "apx_activation.asem";
+
+// Intel APX rev. 9 Table 3.5. CFCMOV with a two-operand register
+// destination writes zero when the condition is false.
+template apx_cfcmov() {
+    expand require_apx();
+    let taken = eval_cond insn_predicate;
+    static if operand_is_memory(1) {
+        expand check_apx_memory_operand(1, taken);
+        let address = effective_address operand 1;
+        let result = load_cond(address, taken) : bits<dst_width>;
+    } else {
+        let source = read operand 1 : bits<dst_width>;
+        let result = select(taken, source, (const 0 : bits<dst_width>));
+    }
+    expand write_apx_zero_upper(result);
+    finish fallthrough;
+}
+
+// NF reverses the two-operand CFCMOV. An untaken memory destination
+// performs no access; an untaken register destination still writes zero.
+template apx_cfcmov_reverse() {
+    expand require_apx();
+    let taken = eval_cond insn_predicate;
+    let source = read operand 1 : bits<dst_width>;
+    static if operand_is_memory(0) {
+        expand check_apx_memory_operand(0, taken);
+        let address = effective_address operand 0;
+        store_cond(address, source, taken);
+    } else {
+        let result = select(taken, source, (const 0 : bits<dst_width>));
+        expand write_apx_zero_upper(result);
+    }
+    finish fallthrough;
+}
+
+// The three-operand forms use the explicit register fallback. Plain CMOV
+// loads a memory source regardless of the predicate; CFCMOV guards the load.
+template apx_cmov_ndd(suppress_memory: width) {
+    expand require_apx();
+    let taken = eval_cond insn_predicate;
+    static if suppress_memory {
+        static if operand_is_memory(2) {
+            expand check_apx_memory_operand(2, taken);
+            let address = effective_address operand 2;
+            let source = load_cond(address, taken) : bits<dst_width>;
+        } else {
+            let source = read operand 2 : bits<dst_width>;
+        }
+    } else {
+        static if operand_is_memory(2) {
+            let active = const 1 : bits<1>;
+            expand check_apx_memory_operand(2, active);
+        }
+        let source = read operand 2 : bits<dst_width>;
+    }
+    let fallback = read operand 1 : bits<dst_width>;
+    let result = select(taken, source, fallback);
+    expand write_apx_zero_upper(result);
+    finish fallthrough;
+}
+
+// Intel APX rev. 9 §3.1.3.2.3. SETcc.zu changes register writeback;
+// both memory encodings still store one byte.
+template apx_setcc(zero_upper: width) {
+    expand require_apx();
+    static if operand_is_memory(0) {
+        let active = const 1 : bits<1>;
+        expand check_apx_memory_operand(0, active);
+    }
+    let taken = eval_cond insn_predicate;
+    let result = zext(taken) : bits<8>;
+    static if zero_upper {
+        static if operand_is_register(0) {
+            expand write_apx_zero_upper(result);
+        } else {
+            write operand 0 <- result;
+        }
+    } else {
+        write operand 0 <- result;
+    }
+    finish fallthrough;
+}
+
+program APX_CFCMOVCC route "APX_CFCMOVCC" = apx_cfcmov();
+program APX_CFCMOVCC_REVERSE route "APX_CFCMOVCC_REVERSE" = apx_cfcmov_reverse();
+program APX_CMOVCC_NDD route "APX_CMOVCC_NDD" = apx_cmov_ndd(0);
+program APX_CFCMOVCC_NDD route "APX_CFCMOVCC_NDD" = apx_cmov_ndd(1);
+program APX_SETCC route "APX_SETCC" = apx_setcc(0);
+program APX_SETCC_ZU route "APX_SETCC_ZU" = apx_setcc(1);

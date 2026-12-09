@@ -47,11 +47,12 @@ fn whole_register_logic(op: BinOp, a: u16, b: u16) -> String {
 
 #[test]
 fn packed_logic_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/packed_logic.asem"))
-        .expect("read packed_logic.asem");
-    let generated = architectura_lang::compile_to_rust("packed_logic.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_logic.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_logic.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_logic.asem");
+    let loader = architectura_lang::FileLoader::new("packed_logic.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("packed_logic.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("packed_logic.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -61,11 +62,9 @@ fn packed_logic_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_exact_whole_register_logic_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/packed_logic.asem"))
-        .expect("read packed_logic.asem");
-    let unit = architectura_lang::compile("packed_logic.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_logic.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_logic.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_logic.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, op, a, b) in [
         ("PXOR", BinOp::Xor, 0, 1),

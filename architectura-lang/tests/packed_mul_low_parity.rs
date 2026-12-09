@@ -10,6 +10,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -45,12 +47,12 @@ fn packed_mul_low(elem_bits: i64, lanes: i64) -> String {
 
 #[test]
 fn packed_mul_low_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_mul_low.asem"))
-            .expect("read packed_mul_low.asem");
-    let generated = architectura_lang::compile_to_rust("packed_mul_low.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_mul_low.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_mul_low.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_mul_low.asem");
+    let name = "packed_mul_low.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -59,12 +61,9 @@ fn packed_mul_low_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_three_slot_vec_binop_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_mul_low.asem"))
-            .expect("read packed_mul_low.asem");
-    let unit = architectura_lang::compile("packed_mul_low.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_mul_low.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_mul_low.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, lanes) in [("PMULLW", 16, 8), ("PMULLD", 32, 4)] {
         let program = unit

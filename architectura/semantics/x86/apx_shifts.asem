@@ -1,0 +1,49 @@
+language asem 1.0;
+module x86.apx_shifts;
+import "scalar_shifts_bitops.asem";
+
+// Intel APX rev. 9 §4.2.11 and §§6.47–6.60. Group 2 and the double shifts
+// retain the legacy count and results. NDD adds a destination, including
+// writeback at a zero count, and NF suppresses all architectural flag updates.
+
+program APX_SHL route "APX_SHL" = scalar_shift<shl>(1, 0, 0, 1, 0, 1);
+program APX_SHL_NDD route "APX_SHL_NDD" = scalar_shift<shl>(1, 0, 0, 1, 1, 1);
+program APX_SHL_NF route "APX_SHL_NF" = scalar_shift<shl>(1, 0, 0, 1, 0, 0);
+program APX_SHL_NDD_NF route "APX_SHL_NDD_NF" = scalar_shift<shl>(1, 0, 0, 1, 1, 0);
+
+program APX_SHR route "APX_SHR" = scalar_shift<lshr>(0, 0, 0, 1, 0, 1);
+program APX_SHR_NDD route "APX_SHR_NDD" = scalar_shift<lshr>(0, 0, 0, 1, 1, 1);
+program APX_SHR_NF route "APX_SHR_NF" = scalar_shift<lshr>(0, 0, 0, 1, 0, 0);
+program APX_SHR_NDD_NF route "APX_SHR_NDD_NF" = scalar_shift<lshr>(0, 0, 0, 1, 1, 0);
+
+program APX_SAR route "APX_SAR" = scalar_shift<ashr>(0, 1, 0, 1, 0, 1);
+program APX_SAR_NDD route "APX_SAR_NDD" = scalar_shift<ashr>(0, 1, 0, 1, 1, 1);
+program APX_SAR_NF route "APX_SAR_NF" = scalar_shift<ashr>(0, 1, 0, 1, 0, 0);
+program APX_SAR_NDD_NF route "APX_SAR_NDD_NF" = scalar_shift<ashr>(0, 1, 0, 1, 1, 0);
+
+program APX_ROL route "APX_ROL" = rotate<rol>(1, 1, 0, 1);
+program APX_ROL_NDD route "APX_ROL_NDD" = rotate<rol>(1, 1, 1, 1);
+program APX_ROL_NF route "APX_ROL_NF" = rotate<rol>(1, 1, 0, 0);
+program APX_ROL_NDD_NF route "APX_ROL_NDD_NF" = rotate<rol>(1, 1, 1, 0);
+
+program APX_ROR route "APX_ROR" = rotate<ror>(0, 1, 0, 1);
+program APX_ROR_NDD route "APX_ROR_NDD" = rotate<ror>(0, 1, 1, 1);
+program APX_ROR_NF route "APX_ROR_NF" = rotate<ror>(0, 1, 0, 0);
+program APX_ROR_NDD_NF route "APX_ROR_NDD_NF" = rotate<ror>(0, 1, 1, 0);
+
+// Carry rotates read CF and reserve NF=1.
+program APX_RCL route "APX_RCL" = rotate_carry(1, 1, 0);
+program APX_RCL_NDD route "APX_RCL_NDD" = rotate_carry(1, 1, 1);
+
+program APX_RCR route "APX_RCR" = rotate_carry(0, 1, 0);
+program APX_RCR_NDD route "APX_RCR_NDD" = rotate_carry(0, 1, 1);
+
+program APX_SHLD route "APX_SHLD" = double_shift(1, 1, 0, 1);
+program APX_SHLD_NDD route "APX_SHLD_NDD" = double_shift(1, 1, 1, 1);
+program APX_SHLD_NF route "APX_SHLD_NF" = double_shift(1, 1, 0, 0);
+program APX_SHLD_NDD_NF route "APX_SHLD_NDD_NF" = double_shift(1, 1, 1, 0);
+
+program APX_SHRD route "APX_SHRD" = double_shift(0, 1, 0, 1);
+program APX_SHRD_NDD route "APX_SHRD_NDD" = double_shift(0, 1, 1, 1);
+program APX_SHRD_NF route "APX_SHRD_NF" = double_shift(0, 1, 0, 0);
+program APX_SHRD_NDD_NF route "APX_SHRD_NDD_NF" = double_shift(0, 1, 1, 0);

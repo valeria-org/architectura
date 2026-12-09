@@ -234,11 +234,12 @@ fn expected_avx(elem_bits: i64, log2_lanes: i64, imm_operand: u8) -> String {
 
 #[test]
 fn shuf_fp_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/shuf_fp.asem"))
-        .expect("read shuf_fp.asem");
-    let generated = architectura_lang::compile_to_rust("shuf_fp.asem", &source)
-        .unwrap_or_else(|d| panic!("shuf_fp.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/shuf_fp.asem");
+    let source = std::fs::read_to_string(&path).expect("read shuf_fp.asem");
+    let loader = architectura_lang::FileLoader::new("shuf_fp.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("shuf_fp.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("shuf_fp.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -248,11 +249,9 @@ fn shuf_fp_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_two_source_shuffle_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/shuf_fp.asem"))
-        .expect("read shuf_fp.asem");
-    let unit = architectura_lang::compile("shuf_fp.asem", &source)
-        .unwrap_or_else(|d| panic!("shuf_fp.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/shuf_fp.asem");
+    let source = std::fs::read_to_string(&path).expect("read shuf_fp.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, log2_lanes, imm_operand, expected) in [
         ("SHUFPS", 32, 5, 2, expected_sse(32, 5, 2)),
@@ -277,6 +276,8 @@ fn each_route_is_the_exact_two_source_shuffle_structure() {
     for (route, elem_bits, log2_lanes, imm_operand, expected) in [
         ("VSHUFPS", 32, 5, 3, expected_avx(32, 5, 3)),
         ("VSHUFPD", 64, 6, 3, expected_avx(64, 6, 3)),
+        ("VSHUFPS.evex", 32, 5, 3, expected_avx(32, 5, 3)),
+        ("VSHUFPD.evex", 64, 6, 3, expected_avx(64, 6, 3)),
     ] {
         let program = unit
             .programs
@@ -294,5 +295,5 @@ fn each_route_is_the_exact_two_source_shuffle_structure() {
         let _ = (elem_bits, log2_lanes, imm_operand);
     }
 
-    assert_eq!(unit.programs.len(), 4);
+    assert_eq!(unit.programs.len(), 6);
 }

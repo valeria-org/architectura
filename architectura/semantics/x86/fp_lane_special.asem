@@ -1,6 +1,7 @@
 language asem 1.0;
 module x86.fp_lane_special;
 import "mxcsr.asem";
+import "fp_binary_special.asem";
 
 // ROUND*/VROUND* take their rounding mode from imm8[1:0] only when imm8[2] is 0;
 // with imm8[2] set the mode comes from MXCSR.RC (roundps.pdf, Operation). The
@@ -9,229 +10,73 @@ import "mxcsr.asem";
 // two-arm shape below is the one `wide_fp_conversions.asem` already uses for
 // VCVTPS2PH, whose imm8[2] carries the identical meaning.
 
-// Explicit SSE3/SSE4.1/AVX floating-point lane and special operations.  The
-// templates intentionally retain the scratch-slot layout of the former
-// hand-written programs in archsem-x86/src/programs.rs.
-
-template fhadd_sse_add(elem_bits: width, lane_scale: width, log2_half: width, lane_mask: width, half: width, lanes: width) {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let result = const 0 : bits<128>;
-    let raised = const 0 : bits<32>;
-    static for lane in 0 .. lanes {
-        let left = vec_extract(
-            lhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            lhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let sum = fp_binop_ex add(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            sum,
-            add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask))
-        );
-        let left = vec_extract(
-            rhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            rhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let sum = fp_binop_ex add(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            sum,
-            add(add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)), half)
-        );
+fragment fp_lane_operands(vex: const) -> (lhs, rhs) {
+    static if vex {
+        expand avx_require_state(0);
+        let lhs = read operand 1 : bits<operand_width(0)>;
+        let rhs = read operand 2 : bits<operand_width(0)>;
+    } else {
+        expand sse_require_state();
+        expand sse_require_aligned_source();
+        let lhs = read operand 0 : bits<operand_width(0)>;
+        let rhs = read operand 1 : bits<operand_width(0)>;
     }
-    expand accumulate_mxcsr_status(raised);
+}
+
+// HADD/HSUB process each 128-bit block independently. Each source takes
+// half of the output block, with adjacent elements supplying each result.
+template fp_horizontal<Op: fp_binop>(vex: width, elem_bits: width, mant_bits: width, block_pairs: width) {
+    expand fp_lane_operands(vex) -> (lhs, rhs);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    let result = const 0 : bits<operand_width(0)>;
+    let raised = const 0 : bits<32>;
+    static for pair in 0 .. div(operand_width(0), mul(elem_bits, 2)) {
+        let left = vec_extract(lhs, mul(pair, 2)) : bits<elem_bits>;
+        let right = vec_extract(lhs, add(mul(pair, 2), 1)) : bits<elem_bits>;
+        expand simd_arithmetic_lane(Op, left, right, underflow_masked, flush_subnormals,
+            elem_bits, mant_bits, 0, 0) -> (first, step);
+        let raised = binop or(raised, step) : bits<32>;
+        let left = vec_extract(rhs, mul(pair, 2)) : bits<elem_bits>;
+        let right = vec_extract(rhs, add(mul(pair, 2), 1)) : bits<elem_bits>;
+        expand simd_arithmetic_lane(Op, left, right, underflow_masked, flush_subnormals,
+            elem_bits, mant_bits, 0, 0) -> (second, step);
+        let raised = binop or(raised, step) : bits<32>;
+        let result = vec_insert(result, first, add(pair, mul(div(pair, block_pairs), block_pairs)));
+        let result = vec_insert(result, second, add(add(pair, mul(div(pair, block_pairs), block_pairs)), block_pairs));
+    }
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
     finish fallthrough;
 }
 
-template fhadd_sse_sub(elem_bits: width, lane_scale: width, log2_half: width, lane_mask: width, half: width, lanes: width) {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let result = const 0 : bits<128>;
-    let raised = const 0 : bits<32>;
-    static for lane in 0 .. lanes {
-        let left = vec_extract(
-            lhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            lhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let difference = fp_binop_ex sub(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            difference,
-            add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask))
-        );
-        let left = vec_extract(
-            rhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            rhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let difference = fp_binop_ex sub(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            difference,
-            add(add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)), half)
-        );
-    }
-    expand accumulate_mxcsr_status(raised);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template fhadd_avx_add(elem_bits: width, lane_scale: width, log2_half: width, lane_mask: width, half: width, log2_lanes: width, log2_total_lanes: width) {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read operand 2 : bits<operand_width(0)>;
+template fp_alternating(vex: width, elem_bits: width, mant_bits: width) {
+    expand fp_lane_operands(vex) -> (lhs, rhs);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
     let result = const 0 : bits<operand_width(0)>;
     let raised = const 0 : bits<32>;
-    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
-        // Both elements of the src1 pair come from `lhs`; only the second pair
-        // reads `rhs`.
-        let left = vec_extract(
-            lhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            lhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let sum = fp_binop_ex add(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            sum,
-            add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask))
-        );
-        let left = vec_extract(
-            rhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            rhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let sum = fp_binop_ex add(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            sum,
-            add(add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)), half)
-        );
-    }
-    expand accumulate_mxcsr_status(raised);
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_total_lanes));
-    finish fallthrough;
-}
-
-template fhadd_avx_sub(elem_bits: width, lane_scale: width, log2_half: width, lane_mask: width, half: width, log2_lanes: width, log2_total_lanes: width) {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read operand 2 : bits<operand_width(0)>;
-    let result = const 0 : bits<operand_width(0)>;
-    let raised = const 0 : bits<32>;
-    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
-        let left = vec_extract(
-            lhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            lhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let difference = fp_binop_ex sub(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            difference,
-            add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask))
-        );
-        let left = vec_extract(
-            rhs,
-            add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask)))
-        ) : bits<elem_bits>;
-        let right = vec_extract(
-            rhs,
-            add(add(mul(shr(lane, log2_half), lane_scale), mul(2, and(lane, lane_mask))), 1)
-        ) : bits<elem_bits>;
-        let difference = fp_binop_ex sub(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(
-            result,
-            difference,
-            add(add(mul(shr(lane, log2_half), lane_scale), and(lane, lane_mask)), half)
-        );
-    }
-    expand accumulate_mxcsr_status(raised);
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_total_lanes));
-    finish fallthrough;
-}
-
-template addsub_sse_sub_add(elem_bits: width, lanes: width) {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let result = const 0 : bits<128>;
-    let raised = const 0 : bits<32>;
-    static for lane in 0 .. lanes {
+    static for lane in 0 .. div(operand_width(0), elem_bits) {
         let left = vec_extract(lhs, lane) : bits<elem_bits>;
         let right = vec_extract(rhs, lane) : bits<elem_bits>;
-        // Both arms bind the status to the same slot, so it is live after the
-        // branch and one fold serves either operation.
         static if lane_even {
-            let value = fp_binop_ex sub(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
+            expand simd_arithmetic_lane(sub, left, right, underflow_masked, flush_subnormals,
+                elem_bits, mant_bits, 0, 0) -> (element, step);
         } else {
-            let value = fp_binop_ex add(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
+            expand simd_arithmetic_lane(add, left, right, underflow_masked, flush_subnormals,
+                elem_bits, mant_bits, 0, 0) -> (element, step);
         }
         let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(result, value, lane);
+        let result = vec_insert(result, element, lane);
     }
-    expand accumulate_mxcsr_status(raised);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    finish fallthrough;
-}
-
-template addsub_avx_sub_add(elem_bits: width, log2_lanes: width) {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read operand 2 : bits<operand_width(0)>;
-    let result = const 0 : bits<operand_width(0)>;
-    let raised = const 0 : bits<32>;
-    static for lane in 0 .. shr(operand_width(0), log2_lanes) {
-        let left = vec_extract(lhs, lane) : bits<elem_bits>;
-        let right = vec_extract(rhs, lane) : bits<elem_bits>;
-        // Both arms bind the status to the same slot, so it is live after the
-        // branch and one fold serves either operation.
-        static if lane_even {
-            let value = fp_binop_ex sub(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        } else {
-            let value = fp_binop_ex add(left, right) : bits<elem_bits> round(control_reg MXCSR) status(step);
-        }
-        let raised = binop or(raised, step) : bits<32>;
-        let result = vec_insert(result, value, lane);
-    }
-    expand accumulate_mxcsr_status(raised);
-    write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
 }
 
 // MOVDDUP xmm, xmm/m64 likewise reads only 64 bits from a memory source.
 template movdup_sse_low(elem_bits: width, log2_lanes: width) {
+    expand sse_require_state();
     static if operand_width(1) >= 128 {
+        expand sse_require_aligned_source();
         let source = read operand 1 : bits<128>;
         let result = const 0 : bits<128>;
         static for lane in 0 .. shr(128, log2_lanes) {
@@ -249,6 +94,8 @@ template movdup_sse_low(elem_bits: width, log2_lanes: width) {
 }
 
 template movdup_sse_high() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let source = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
     static for lane in 0 .. 4 {
@@ -262,7 +109,9 @@ template movdup_sse_high() {
 // VMOVDDUP xmm, xmm/m64 reads only the low quadword of its source; a 128-bit
 // read would over-fetch an m64 memory operand.  The 128-bit 64-bit-element
 // realization therefore reads 64 bits and broadcasts them into both lanes.
-template movdup_avx_low(elem_bits: width, log2_lanes: width) {
+// EVEX E4NF/E5NF do not suppress the memory read based on the output mask.
+template movdup_avx_low(elem_bits: width, log2_lanes: width, evex: width) {
+    expand avx_require_state(evex);
     static if operand_width(1) >= 128 {
         let source = read operand 1 : bits<operand_width(0)>;
         let result = const 0 : bits<operand_width(0)>;
@@ -280,7 +129,8 @@ template movdup_avx_low(elem_bits: width, log2_lanes: width) {
     }
 }
 
-template movdup_avx_high() {
+template movdup_avx_high(evex: width) {
+    expand avx_require_state(evex);
     let source = read operand 1 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
     static for lane in 0 .. shr(operand_width(0), 5) {
@@ -295,6 +145,8 @@ template movdup_avx_high() {
 // The denormal-operand exception is not reported, even with DAZ clear
 // (Intel SDM Vol. 2, ROUNDPS/ROUNDPD/ROUNDSS/ROUNDSD).
 template round_sse_packed(elem_bits: width, lanes: width, mant_bits: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let source = read operand 1 : bits<128>;
     // MXCSR.DAZ (bit 6) reads a denormal source element as a zero of its sign
     // in both rounding arms; the imm8 arm names no control register, so the
@@ -324,12 +176,13 @@ template round_sse_packed(elem_bits: width, lanes: width, mant_bits: width) {
         let exception_mask = const 17 : bits<32>;
     }
     let raised = binop and(step, exception_mask) : bits<32>;
-    expand accumulate_mxcsr_status(raised);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
     finish fallthrough;
 }
 
 template round_avx_packed(elem_bits: width, log2_lanes: width, mant_bits: width) {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<operand_width(0)>;
     // MXCSR.DAZ (bit 6) reads a denormal source element as a zero of its sign
     // in both rounding arms; the imm8 arm names no control register, so the
@@ -359,12 +212,13 @@ template round_avx_packed(elem_bits: width, log2_lanes: width, mant_bits: width)
         let exception_mask = const 17 : bits<32>;
     }
     let raised = binop and(step, exception_mask) : bits<32>;
-    expand accumulate_mxcsr_status(raised);
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
     finish fallthrough;
 }
 
 template round_sse_scalar(elem_bits: width, mant_bits: width) {
+    expand sse_require_state();
     let destination = read operand 0 : bits<128>;
     let source = read operand 1 : bits<128>;
     let elem = vec_extract(source, 0) : bits<elem_bits>;
@@ -394,12 +248,13 @@ template round_sse_scalar(elem_bits: width, mant_bits: width) {
         let exception_mask = const 17 : bits<32>;
     }
     let raised = binop and(step, exception_mask) : bits<32>;
-    expand accumulate_mxcsr_status(raised);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
     finish fallthrough;
 }
 
 template round_avx_scalar(elem_bits: width, mant_bits: width) {
+    expand avx_require_state(0);
     let destination = read operand 1 : bits<128>;
     let source = read operand 2 : bits<128>;
     let elem = vec_extract(source, 0) : bits<elem_bits>;
@@ -429,208 +284,97 @@ template round_avx_scalar(elem_bits: width, mant_bits: width) {
         let exception_mask = const 17 : bits<32>;
     }
     let raised = binop and(step, exception_mask) : bits<32>;
-    expand accumulate_mxcsr_status(raised);
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(128, 1);
     finish fallthrough;
 }
 
-template dpps_sse() {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let raised = const 0 : bits<32>;
-    let zero = const 0 : bits<32>;
-    let result = const 0 : bits<128>;
-
-    let lhs_elem = vec_extract(lhs, 0) : bits<32>;
-    let rhs_elem = vec_extract(rhs, 0) : bits<32>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(2, 4) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(2), 4), 1) : bits<1>;
-    let p0 = select(enabled, product, zero);
-    let lhs_elem = vec_extract(lhs, 1) : bits<32>;
-    let rhs_elem = vec_extract(rhs, 1) : bits<32>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(2, 5) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(2), 5), 1) : bits<1>;
-    let p1 = select(enabled, product, zero);
-    let lhs_elem = vec_extract(lhs, 2) : bits<32>;
-    let rhs_elem = vec_extract(rhs, 2) : bits<32>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(2, 6) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(2), 6), 1) : bits<1>;
-    let p2 = select(enabled, product, zero);
-    let lhs_elem = vec_extract(lhs, 3) : bits<32>;
-    let rhs_elem = vec_extract(rhs, 3) : bits<32>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(2, 7) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(2), 7), 1) : bits<1>;
-    let p3 = select(enabled, product, zero);
-    let sum01 = fp_binop_ex add(p0, p1) : bits<32> round(control_reg MXCSR) status(step);
-    let raised = binop or(raised, step) : bits<32>;
-    let sum23 = fp_binop_ex add(p2, p3) : bits<32> round(control_reg MXCSR) status(step);
-    let raised = binop or(raised, step) : bits<32>;
-    let sum = fp_binop_ex add(sum01, sum23) : bits<32> round(control_reg MXCSR) status(step);
-    let raised = binop or(raised, step) : bits<32>;
-
-    let enabled = const and(imm_of_operand(2), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 0);
-    let enabled = const and(shr(imm_of_operand(2), 1), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 1);
-    let enabled = const and(shr(imm_of_operand(2), 2), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 2);
-    let enabled = const and(shr(imm_of_operand(2), 3), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 3);
-    expand accumulate_mxcsr_status(raised);
-    write operand 0 <- result;
-    finish fallthrough;
+fragment dot_product_multiply(lhs: value, rhs: value, lane: const,
+                              underflow_masked: value, flush_subnormals: value) -> (product, status) {
+    let a = vec_extract(lhs, lane) : bits<elem_bits>;
+    let b = vec_extract(rhs, lane) : bits<elem_bits>;
+    expand simd_arithmetic_lane(mul, a, b, underflow_masked, flush_subnormals,
+        elem_bits, mant_bits, 1, 0) -> (product, status);
 }
 
-template dpps_avx() {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read operand 2 : bits<operand_width(0)>;
+// Intel SDM Vol. 2A DP_primitive and SP_primitive. Check each whole-vector
+// stage before beginning the next, including both blocks of 256-bit VDPPS.
+// NaN payloads follow the addition tree's operand order. The SDM leaves the
+// horizontal prioritization and destination-lane placement model dependent.
+template fp_dot_product(vex: width, elem_bits: width, mant_bits: width, block_lanes: width, single: width) {
+    expand fp_lane_operands(vex) -> (lhs, rhs);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    let products = const 0 : bits<operand_width(0)>;
     let raised = const 0 : bits<32>;
-    let zero = const 0 : bits<32>;
+    static for block in 0 .. shr(operand_width(0), 7) {
+        static if operand_imm_bit(add(2, vex), 4) {
+            expand dot_product_multiply(lhs, rhs, mul(block, block_lanes),
+                underflow_masked, flush_subnormals) -> (product, status);
+            let products = vec_insert(products, product, mul(block, block_lanes));
+            let raised = binop or(raised, status) : bits<32>;
+        }
+        static if operand_imm_bit(add(2, vex), 5) {
+            expand dot_product_multiply(lhs, rhs, add(mul(block, block_lanes), 1),
+                underflow_masked, flush_subnormals) -> (product, status);
+            let products = vec_insert(products, product, add(mul(block, block_lanes), 1));
+            let raised = binop or(raised, status) : bits<32>;
+        }
+        static if single {
+            static if operand_imm_bit(add(2, vex), 6) {
+                expand dot_product_multiply(lhs, rhs, add(mul(block, block_lanes), 2),
+                    underflow_masked, flush_subnormals) -> (product, status);
+                let products = vec_insert(products, product, add(mul(block, block_lanes), 2));
+                let raised = binop or(raised, status) : bits<32>;
+            }
+            static if operand_imm_bit(add(2, vex), 7) {
+                expand dot_product_multiply(lhs, rhs, add(mul(block, block_lanes), 3),
+                    underflow_masked, flush_subnormals) -> (product, status);
+                let products = vec_insert(products, product, add(mul(block, block_lanes), 3));
+                let raised = binop or(raised, status) : bits<32>;
+            }
+        }
+    }
+    expand complete_mxcsr_status(raised);
+
+    let sums = const 0 : bits<operand_width(0)>;
+    let raised = const 0 : bits<32>;
+    static for pair in 0 .. div(operand_width(0), mul(elem_bits, 2)) {
+        let a = vec_extract(products, mul(pair, 2)) : bits<elem_bits>;
+        let b = vec_extract(products, add(mul(pair, 2), 1)) : bits<elem_bits>;
+        expand simd_arithmetic_lane(add, a, b, underflow_masked, flush_subnormals,
+            elem_bits, mant_bits, 0, 0) -> (sum, status);
+        let sums = vec_insert(sums, sum, mul(pair, 2));
+        let raised = binop or(raised, status) : bits<32>;
+    }
+    expand complete_mxcsr_status(raised);
+
+    static if single {
+        let raised = const 0 : bits<32>;
+        static for block in 0 .. shr(operand_width(0), 7) {
+            let a = vec_extract(sums, mul(block, 4)) : bits<32>;
+            let b = vec_extract(sums, add(mul(block, 4), 2)) : bits<32>;
+            expand simd_arithmetic_lane(add, a, b, underflow_masked, flush_subnormals,
+                elem_bits, mant_bits, 0, 0) -> (sum, status);
+            let sums = vec_insert(sums, sum, mul(block, 4));
+            let raised = binop or(raised, status) : bits<32>;
+        }
+        expand complete_mxcsr_status(raised);
+    }
+
     let result = const 0 : bits<operand_width(0)>;
-    static for lane in 0 .. shr(operand_width(0), 7) {
-        let lhs_elem = vec_extract(lhs, mul(4, lane)) : bits<32>;
-        let rhs_elem = vec_extract(rhs, mul(4, lane)) : bits<32>;
-        let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-        static if operand_imm_bit(3, 4) {
-            let raised = binop or(raised, step) : bits<32>;
-        }
-        let enabled = const and(shr(imm_of_operand(3), 4), 1) : bits<1>;
-        let p0 = select(enabled, product, zero);
-        let lhs_elem = vec_extract(lhs, add(mul(4, lane), 1)) : bits<32>;
-        let rhs_elem = vec_extract(rhs, add(mul(4, lane), 1)) : bits<32>;
-        let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-        static if operand_imm_bit(3, 5) {
-            let raised = binop or(raised, step) : bits<32>;
-        }
-        let enabled = const and(shr(imm_of_operand(3), 5), 1) : bits<1>;
-        let p1 = select(enabled, product, zero);
-        let lhs_elem = vec_extract(lhs, add(mul(4, lane), 2)) : bits<32>;
-        let rhs_elem = vec_extract(rhs, add(mul(4, lane), 2)) : bits<32>;
-        let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-        static if operand_imm_bit(3, 6) {
-            let raised = binop or(raised, step) : bits<32>;
-        }
-        let enabled = const and(shr(imm_of_operand(3), 6), 1) : bits<1>;
-        let p2 = select(enabled, product, zero);
-        let lhs_elem = vec_extract(lhs, add(mul(4, lane), 3)) : bits<32>;
-        let rhs_elem = vec_extract(rhs, add(mul(4, lane), 3)) : bits<32>;
-        let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<32> round(control_reg MXCSR) status(step);
-        static if operand_imm_bit(3, 7) {
-            let raised = binop or(raised, step) : bits<32>;
-        }
-        let enabled = const and(shr(imm_of_operand(3), 7), 1) : bits<1>;
-        let p3 = select(enabled, product, zero);
-        let sum01 = fp_binop_ex add(p0, p1) : bits<32> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let sum23 = fp_binop_ex add(p2, p3) : bits<32> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let sum = fp_binop_ex add(sum01, sum23) : bits<32> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-        let enabled = const and(imm_of_operand(3), 1) : bits<1>;
-        let broadcast = select(enabled, sum, zero);
-        let result = vec_insert(result, broadcast, mul(4, lane));
-        let enabled = const and(shr(imm_of_operand(3), 1), 1) : bits<1>;
-        let broadcast = select(enabled, sum, zero);
-        let result = vec_insert(result, broadcast, add(mul(4, lane), 1));
-        let enabled = const and(shr(imm_of_operand(3), 2), 1) : bits<1>;
-        let broadcast = select(enabled, sum, zero);
-        let result = vec_insert(result, broadcast, add(mul(4, lane), 2));
-        let enabled = const and(shr(imm_of_operand(3), 3), 1) : bits<1>;
-        let broadcast = select(enabled, sum, zero);
-        let result = vec_insert(result, broadcast, add(mul(4, lane), 3));
+    let zero = const 0 : bits<elem_bits>;
+    static for lane in 0 .. div(operand_width(0), elem_bits) {
+        let sum = vec_extract(sums, mul(div(lane, block_lanes), block_lanes)) : bits<elem_bits>;
+        let enabled = const and(shr(imm_of_operand(add(2, vex)), and(lane, sub(block_lanes, 1))), 1) : bits<1>;
+        let output = select(enabled, sum, zero);
+        let result = vec_insert(result, output, lane);
     }
-    expand accumulate_mxcsr_status(raised);
-    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
-    finish fallthrough;
-}
-
-template dppd_sse() {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let raised = const 0 : bits<32>;
-    let zero = const 0 : bits<64>;
-    let lhs_elem = vec_extract(lhs, 0) : bits<64>;
-    let rhs_elem = vec_extract(rhs, 0) : bits<64>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<64> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(2, 4) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(2), 4), 1) : bits<1>;
-    let p0 = select(enabled, product, zero);
-    let lhs_elem = vec_extract(lhs, 1) : bits<64>;
-    let rhs_elem = vec_extract(rhs, 1) : bits<64>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<64> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(2, 5) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(2), 5), 1) : bits<1>;
-    let p1 = select(enabled, product, zero);
-    let sum = fp_binop_ex add(p0, p1) : bits<64> round(control_reg MXCSR) status(step);
-    let raised = binop or(raised, step) : bits<32>;
-    let result = const 0 : bits<128>;
-    let enabled = const and(imm_of_operand(2), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 0);
-    let enabled = const and(shr(imm_of_operand(2), 1), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 1);
-    expand accumulate_mxcsr_status(raised);
     write operand 0 <- result;
-    finish fallthrough;
-}
-
-template dppd_avx() {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read operand 2 : bits<operand_width(0)>;
-    let raised = const 0 : bits<32>;
-    let zero = const 0 : bits<64>;
-    let lhs_elem = vec_extract(lhs, 0) : bits<64>;
-    let rhs_elem = vec_extract(rhs, 0) : bits<64>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<64> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(3, 4) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(3), 4), 1) : bits<1>;
-    let p0 = select(enabled, product, zero);
-    let lhs_elem = vec_extract(lhs, 1) : bits<64>;
-    let rhs_elem = vec_extract(rhs, 1) : bits<64>;
-    let product = fp_binop_ex mul(lhs_elem, rhs_elem) : bits<64> round(control_reg MXCSR) status(step);
-    static if operand_imm_bit(3, 5) {
-        let raised = binop or(raised, step) : bits<32>;
-    }
-    let enabled = const and(shr(imm_of_operand(3), 5), 1) : bits<1>;
-    let p1 = select(enabled, product, zero);
-    let sum = fp_binop_ex add(p0, p1) : bits<64> round(control_reg MXCSR) status(step);
-    let raised = binop or(raised, step) : bits<32>;
-    let result = const 0 : bits<operand_width(0)>;
-    let enabled = const and(imm_of_operand(3), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 0);
-    let enabled = const and(shr(imm_of_operand(3), 1), 1) : bits<1>;
-    let broadcast = select(enabled, sum, zero);
-    let result = vec_insert(result, broadcast, 1);
-    expand accumulate_mxcsr_status(raised);
-    write masked operand 0 <- result lanes(64, 2);
     finish fallthrough;
 }
 
 template vtest_fp(elem_bits: width, log2_lanes: width, sign_shift: width) {
+    expand avx_require_state(0);
     let lhs = read operand 0 : bits<operand_width(0)>;
     let rhs = read operand 1 : bits<operand_width(0)>;
     let both = const 0 : bits<elem_bits>;
@@ -665,6 +409,8 @@ template vtest_fp(elem_bits: width, log2_lanes: width, sign_shift: width) {
 }
 
 template blendv_sse(elem_bits: width, lanes: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let destination = read operand 0 : bits<128>;
     let source = read operand 1 : bits<128>;
     let mask = read reg VEC0 : bits<128>;
@@ -683,6 +429,7 @@ template blendv_sse(elem_bits: width, lanes: width) {
 }
 
 template blendv_avx(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(0);
     let destination = read operand 1 : bits<operand_width(0)>;
     let source = read operand 2 : bits<operand_width(0)>;
     let mask = read operand 3 : bits<operand_width(0)>;
@@ -700,26 +447,29 @@ template blendv_avx(elem_bits: width, log2_lanes: width) {
     finish fallthrough;
 }
 
-program HADDPS route "HADDPS"  = fhadd_sse_add(32, 4, 1, 1, 2, 2);
-program HADDPD route "HADDPD"  = fhadd_sse_add(64, 2, 0, 0, 1, 1);
-program HSUBPS route "HSUBPS"  = fhadd_sse_sub(32, 4, 1, 1, 2, 2);
-program HSUBPD route "HSUBPD"  = fhadd_sse_sub(64, 2, 0, 0, 1, 1);
-program VHADDPS route "VHADDPS" = fhadd_avx_add(32, 4, 1, 1, 2, 6, 5);
-program VHADDPD route "VHADDPD" = fhadd_avx_add(64, 2, 0, 0, 1, 7, 6);
-program VHSUBPS route "VHSUBPS" = fhadd_avx_sub(32, 4, 1, 1, 2, 6, 5);
-program VHSUBPD route "VHSUBPD" = fhadd_avx_sub(64, 2, 0, 0, 1, 7, 6);
+program HADDPS route "HADDPS" = fp_horizontal<add>(0, 32, 23, 2);
+program HADDPD route "HADDPD" = fp_horizontal<add>(0, 64, 52, 1);
+program HSUBPS route "HSUBPS" = fp_horizontal<sub>(0, 32, 23, 2);
+program HSUBPD route "HSUBPD" = fp_horizontal<sub>(0, 64, 52, 1);
+program VHADDPS route "VHADDPS" = fp_horizontal<add>(1, 32, 23, 2);
+program VHADDPD route "VHADDPD" = fp_horizontal<add>(1, 64, 52, 1);
+program VHSUBPS route "VHSUBPS" = fp_horizontal<sub>(1, 32, 23, 2);
+program VHSUBPD route "VHSUBPD" = fp_horizontal<sub>(1, 64, 52, 1);
 
-program ADDSUBPS route "ADDSUBPS"  = addsub_sse_sub_add(32, 4);
-program ADDSUBPD route "ADDSUBPD"  = addsub_sse_sub_add(64, 2);
-program VADDSUBPS route "VADDSUBPS" = addsub_avx_sub_add(32, 5);
-program VADDSUBPD route "VADDSUBPD" = addsub_avx_sub_add(64, 6);
+program ADDSUBPS route "ADDSUBPS" = fp_alternating(0, 32, 23);
+program ADDSUBPD route "ADDSUBPD" = fp_alternating(0, 64, 52);
+program VADDSUBPS route "VADDSUBPS" = fp_alternating(1, 32, 23);
+program VADDSUBPD route "VADDSUBPD" = fp_alternating(1, 64, 52);
 
 program MOVSLDUP route "MOVSLDUP"  = movdup_sse_low(32, 5);
 program MOVSHDUP route "MOVSHDUP"  = movdup_sse_high();
 program MOVDDUP route "MOVDDUP"   = movdup_sse_low(64, 6);
-program VMOVSLDUP route "VMOVSLDUP" = movdup_avx_low(32, 5);
-program VMOVSHDUP route "VMOVSHDUP" = movdup_avx_high();
-program VMOVDDUP route "VMOVDDUP"  = movdup_avx_low(64, 6);
+program VMOVSLDUP route "VMOVSLDUP" = movdup_avx_low(32, 5, 0);
+program VMOVSHDUP route "VMOVSHDUP" = movdup_avx_high(0);
+program VMOVDDUP route "VMOVDDUP"  = movdup_avx_low(64, 6, 0);
+program VMOVSLDUP_EVEX route "VMOVSLDUP.evex" = movdup_avx_low(32, 5, 1);
+program VMOVSHDUP_EVEX route "VMOVSHDUP.evex" = movdup_avx_high(1);
+program VMOVDDUP_EVEX route "VMOVDDUP.evex" = movdup_avx_low(64, 6, 1);
 
 program ROUNDPS route "ROUNDPS"  = round_sse_packed(32, 4, 23);
 program ROUNDPD route "ROUNDPD"  = round_sse_packed(64, 2, 52);
@@ -730,10 +480,10 @@ program ROUNDSD route "ROUNDSD"  = round_sse_scalar(64, 52);
 program VROUNDSS route "VROUNDSS" = round_avx_scalar(32, 23);
 program VROUNDSD route "VROUNDSD" = round_avx_scalar(64, 52);
 
-program DPPS route "DPPS"  = dpps_sse();
-program VDPPS route "VDPPS" = dpps_avx();
-program DPPD route "DPPD"  = dppd_sse();
-program VDPPD route "VDPPD" = dppd_avx();
+program DPPS route "DPPS" = fp_dot_product(0, 32, 23, 4, 1);
+program VDPPS route "VDPPS" = fp_dot_product(1, 32, 23, 4, 1);
+program DPPD route "DPPD" = fp_dot_product(0, 64, 52, 2, 0);
+program VDPPD route "VDPPD" = fp_dot_product(1, 64, 52, 2, 0);
 
 program VTESTPS route "VTESTPS" = vtest_fp(32, 5, 31);
 program VTESTPD route "VTESTPD" = vtest_fp(64, 6, 63);
@@ -756,6 +506,8 @@ form HADDPD_XMM_XMMM128 for HADDPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VHADDPD_XMM_XMM_XMMM128 for VHADDPD {
     decoder "VEX_Vhaddpd_xmm_xmm_xmmm128";
@@ -769,6 +521,10 @@ form VHADDPD_XMM_XMM_XMMM128 for VHADDPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VHADDPD_YMM_YMM_YMMM256 for VHADDPD {
     decoder "VEX_Vhaddpd_ymm_ymm_ymmm256";
@@ -782,6 +538,10 @@ form VHADDPD_YMM_YMM_YMMM256 for VHADDPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form HADDPS_XMM_XMMM128 for HADDPS {
     decoder "Haddps_xmm_xmmm128";
@@ -794,6 +554,8 @@ form HADDPS_XMM_XMMM128 for HADDPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VHADDPS_XMM_XMM_XMMM128 for VHADDPS {
     decoder "VEX_Vhaddps_xmm_xmm_xmmm128";
@@ -807,6 +569,10 @@ form VHADDPS_XMM_XMM_XMMM128 for VHADDPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VHADDPS_YMM_YMM_YMMM256 for VHADDPS {
     decoder "VEX_Vhaddps_ymm_ymm_ymmm256";
@@ -820,6 +586,10 @@ form VHADDPS_YMM_YMM_YMMM256 for VHADDPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form HSUBPD_XMM_XMMM128 for HSUBPD {
     decoder "Hsubpd_xmm_xmmm128";
@@ -832,6 +602,8 @@ form HSUBPD_XMM_XMMM128 for HSUBPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VHSUBPD_XMM_XMM_XMMM128 for VHSUBPD {
     decoder "VEX_Vhsubpd_xmm_xmm_xmmm128";
@@ -845,6 +617,10 @@ form VHSUBPD_XMM_XMM_XMMM128 for VHSUBPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VHSUBPD_YMM_YMM_YMMM256 for VHSUBPD {
     decoder "VEX_Vhsubpd_ymm_ymm_ymmm256";
@@ -858,6 +634,10 @@ form VHSUBPD_YMM_YMM_YMMM256 for VHSUBPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form HSUBPS_XMM_XMMM128 for HSUBPS {
     decoder "Hsubps_xmm_xmmm128";
@@ -870,6 +650,8 @@ form HSUBPS_XMM_XMMM128 for HSUBPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VHSUBPS_XMM_XMM_XMMM128 for VHSUBPS {
     decoder "VEX_Vhsubps_xmm_xmm_xmmm128";
@@ -883,6 +665,10 @@ form VHSUBPS_XMM_XMM_XMMM128 for VHSUBPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VHSUBPS_YMM_YMM_YMMM256 for VHSUBPS {
     decoder "VEX_Vhsubps_ymm_ymm_ymmm256";
@@ -896,6 +682,10 @@ form VHSUBPS_YMM_YMM_YMMM256 for VHSUBPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form ADDSUBPD_XMM_XMMM128 for ADDSUBPD {
     decoder "Addsubpd_xmm_xmmm128";
@@ -908,6 +698,8 @@ form ADDSUBPD_XMM_XMMM128 for ADDSUBPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDSUBPD_XMM_XMM_XMMM128 for VADDSUBPD {
     decoder "VEX_Vaddsubpd_xmm_xmm_xmmm128";
@@ -921,6 +713,10 @@ form VADDSUBPD_XMM_XMM_XMMM128 for VADDSUBPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VADDSUBPD_YMM_YMM_YMMM256 for VADDSUBPD {
     decoder "VEX_Vaddsubpd_ymm_ymm_ymmm256";
@@ -934,6 +730,10 @@ form VADDSUBPD_YMM_YMM_YMMM256 for VADDSUBPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form ADDSUBPS_XMM_XMMM128 for ADDSUBPS {
     decoder "Addsubps_xmm_xmmm128";
@@ -946,6 +746,8 @@ form ADDSUBPS_XMM_XMMM128 for ADDSUBPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VADDSUBPS_XMM_XMM_XMMM128 for VADDSUBPS {
     decoder "VEX_Vaddsubps_xmm_xmm_xmmm128";
@@ -959,6 +761,10 @@ form VADDSUBPS_XMM_XMM_XMMM128 for VADDSUBPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VADDSUBPS_YMM_YMM_YMMM256 for VADDSUBPS {
     decoder "VEX_Vaddsubps_ymm_ymm_ymmm256";
@@ -972,6 +778,10 @@ form VADDSUBPS_YMM_YMM_YMMM256 for VADDSUBPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form ROUNDPS_XMM_XMMM128_IMM8 for ROUNDPS {
     decoder "Roundps_xmm_xmmm128_imm8";
@@ -985,6 +795,8 @@ form ROUNDPS_XMM_XMMM128_IMM8 for ROUNDPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VROUNDPS_XMM_XMMM128_IMM8 for VROUNDPS {
     decoder "VEX_Vroundps_xmm_xmmm128_imm8";
@@ -998,6 +810,10 @@ form VROUNDPS_XMM_XMMM128_IMM8 for VROUNDPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VROUNDPS_YMM_YMMM256_IMM8 for VROUNDPS {
     decoder "VEX_Vroundps_ymm_ymmm256_imm8";
@@ -1011,6 +827,10 @@ form VROUNDPS_YMM_YMMM256_IMM8 for VROUNDPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form ROUNDPD_XMM_XMMM128_IMM8 for ROUNDPD {
     decoder "Roundpd_xmm_xmmm128_imm8";
@@ -1024,6 +844,8 @@ form ROUNDPD_XMM_XMMM128_IMM8 for ROUNDPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VROUNDPD_XMM_XMMM128_IMM8 for VROUNDPD {
     decoder "VEX_Vroundpd_xmm_xmmm128_imm8";
@@ -1037,6 +859,10 @@ form VROUNDPD_XMM_XMMM128_IMM8 for VROUNDPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VROUNDPD_YMM_YMMM256_IMM8 for VROUNDPD {
     decoder "VEX_Vroundpd_ymm_ymmm256_imm8";
@@ -1050,6 +876,10 @@ form VROUNDPD_YMM_YMMM256_IMM8 for VROUNDPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form ROUNDSS_XMM_XMMM32_IMM8 for ROUNDSS {
     decoder "Roundss_xmm_xmmm32_imm8";
@@ -1063,6 +893,8 @@ form ROUNDSS_XMM_XMMM32_IMM8 for ROUNDSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VROUNDSS_XMM_XMM_XMMM32_IMM8 for VROUNDSS {
     decoder "VEX_Vroundss_xmm_xmm_xmmm32_imm8";
@@ -1077,6 +909,10 @@ form VROUNDSS_XMM_XMM_XMMM32_IMM8 for VROUNDSS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form ROUNDSD_XMM_XMMM64_IMM8 for ROUNDSD {
     decoder "Roundsd_xmm_xmmm64_imm8";
@@ -1090,6 +926,8 @@ form ROUNDSD_XMM_XMMM64_IMM8 for ROUNDSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VROUNDSD_XMM_XMM_XMMM64_IMM8 for VROUNDSD {
     decoder "VEX_Vroundsd_xmm_xmm_xmmm64_imm8";
@@ -1104,6 +942,10 @@ form VROUNDSD_XMM_XMM_XMMM64_IMM8 for VROUNDSD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form DPPS_XMM_XMMM128_IMM8 for DPPS {
     decoder "Dpps_xmm_xmmm128_imm8";
@@ -1117,6 +959,8 @@ form DPPS_XMM_XMMM128_IMM8 for DPPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDPPS_XMM_XMM_XMMM128_IMM8 for VDPPS {
     decoder "VEX_Vdpps_xmm_xmm_xmmm128_imm8";
@@ -1131,6 +975,10 @@ form VDPPS_XMM_XMM_XMMM128_IMM8 for VDPPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VDPPS_YMM_YMM_YMMM256_IMM8 for VDPPS {
     decoder "VEX_Vdpps_ymm_ymm_ymmm256_imm8";
@@ -1145,6 +993,10 @@ form VDPPS_YMM_YMM_YMMM256_IMM8 for VDPPS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form DPPD_XMM_XMMM128_IMM8 for DPPD {
     decoder "Dppd_xmm_xmmm128_imm8";
@@ -1158,6 +1010,8 @@ form DPPD_XMM_XMMM128_IMM8 for DPPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VDPPD_XMM_XMM_XMMM128_IMM8 for VDPPD {
     decoder "VEX_Vdppd_xmm_xmm_xmmm128_imm8";
@@ -1172,6 +1026,10 @@ form VDPPD_XMM_XMM_XMMM128_IMM8 for VDPPD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVSLDUP_XMM_XMMM128 for MOVSLDUP {
     decoder "Movsldup_xmm_xmmm128";
@@ -1181,6 +1039,11 @@ form MOVSLDUP_XMM_XMMM128 for MOVSLDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VMOVSLDUP_XMM_XMMM128 for VMOVSLDUP {
     decoder "VEX_Vmovsldup_xmm_xmmm128";
@@ -1190,6 +1053,12 @@ form VMOVSLDUP_XMM_XMMM128 for VMOVSLDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVSLDUP_YMM_YMMM256 for VMOVSLDUP {
     decoder "VEX_Vmovsldup_ymm_ymmm256";
@@ -1199,6 +1068,12 @@ form VMOVSLDUP_YMM_YMMM256 for VMOVSLDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVSHDUP_XMM_XMMM128 for MOVSHDUP {
     decoder "Movshdup_xmm_xmmm128";
@@ -1208,6 +1083,11 @@ form MOVSHDUP_XMM_XMMM128 for MOVSHDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VMOVSHDUP_XMM_XMMM128 for VMOVSHDUP {
     decoder "VEX_Vmovshdup_xmm_xmmm128";
@@ -1217,6 +1097,12 @@ form VMOVSHDUP_XMM_XMMM128 for VMOVSHDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVSHDUP_YMM_YMMM256 for VMOVSHDUP {
     decoder "VEX_Vmovshdup_ymm_ymmm256";
@@ -1226,6 +1112,12 @@ form VMOVSHDUP_YMM_YMMM256 for VMOVSHDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVDDUP_XMM_XMMM64 for MOVDDUP {
     decoder "Movddup_xmm_xmmm64";
@@ -1235,6 +1127,10 @@ form MOVDDUP_XMM_XMMM64 for MOVDDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<64>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMOVDDUP_XMM_XMMM64 for VMOVDDUP {
     decoder "VEX_Vmovddup_xmm_xmmm64";
@@ -1244,6 +1140,12 @@ form VMOVDDUP_XMM_XMMM64 for VMOVDDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<64>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVDDUP_YMM_YMMM256 for VMOVDDUP {
     decoder "VEX_Vmovddup_ymm_ymmm256";
@@ -1253,6 +1155,12 @@ form VMOVDDUP_YMM_YMMM256 for VMOVDDUP {
     lowering fp_duplicate;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VTESTPS_XMM_XMMM128 for VTESTPS {
     decoder "VEX_Vtestps_xmm_xmmm128";
@@ -1262,6 +1170,11 @@ form VTESTPS_XMM_XMMM128 for VTESTPS {
     lowering fp_test;
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VTESTPS_YMM_YMMM256 for VTESTPS {
     decoder "VEX_Vtestps_ymm_ymmm256";
@@ -1271,6 +1184,11 @@ form VTESTPS_YMM_YMMM256 for VTESTPS {
     lowering fp_test;
     operand 0 read reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VTESTPD_XMM_XMMM128 for VTESTPD {
     decoder "VEX_Vtestpd_xmm_xmmm128";
@@ -1280,6 +1198,11 @@ form VTESTPD_XMM_XMMM128 for VTESTPD {
     lowering fp_test;
     operand 0 read reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VTESTPD_YMM_YMMM256 for VTESTPD {
     decoder "VEX_Vtestpd_ymm_ymmm256";
@@ -1289,6 +1212,11 @@ form VTESTPD_YMM_YMMM256 for VTESTPD {
     lowering fp_test;
     operand 0 read reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form PBLENDVB_XMM_XMMM128 for PBLENDVB {
     decoder "Pblendvb_xmm_xmmm128";
@@ -1299,6 +1227,11 @@ form PBLENDVB_XMM_XMMM128 for PBLENDVB {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     implicit "VEC0" reg read vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form BLENDVPS_XMM_XMMM128 for BLENDVPS {
     decoder "Blendvps_xmm_xmmm128";
@@ -1309,6 +1242,11 @@ form BLENDVPS_XMM_XMMM128 for BLENDVPS {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     implicit "VEC0" reg read vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form BLENDVPD_XMM_XMMM128 for BLENDVPD {
     decoder "Blendvpd_xmm_xmmm128";
@@ -1319,6 +1257,11 @@ form BLENDVPD_XMM_XMMM128 for BLENDVPD {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     implicit "VEC0" reg read vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VPBLENDVB_XMM_XMM_XMMM128_XMM for VPBLENDVB {
     decoder "VEX_Vpblendvb_xmm_xmm_xmmm128_xmm";
@@ -1331,6 +1274,12 @@ form VPBLENDVB_XMM_XMM_XMMM128_XMM for VPBLENDVB {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPBLENDVB_YMM_YMM_YMMM256_YMM for VPBLENDVB {
     decoder "VEX_Vpblendvb_ymm_ymm_ymmm256_ymm";
@@ -1342,6 +1291,12 @@ form VPBLENDVB_YMM_YMM_YMMM256_YMM for VPBLENDVB {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read reg vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDVPS_XMM_XMM_XMMM128_XMM for VBLENDVPS {
     decoder "VEX_Vblendvps_xmm_xmm_xmmm128_xmm";
@@ -1353,6 +1308,12 @@ form VBLENDVPS_XMM_XMM_XMMM128_XMM for VBLENDVPS {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDVPS_YMM_YMM_YMMM256_YMM for VBLENDVPS {
     decoder "VEX_Vblendvps_ymm_ymm_ymmm256_ymm";
@@ -1364,6 +1325,12 @@ form VBLENDVPS_YMM_YMM_YMMM256_YMM for VBLENDVPS {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read reg vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDVPD_XMM_XMM_XMMM128_XMM for VBLENDVPD {
     decoder "VEX_Vblendvpd_xmm_xmm_xmmm128_xmm";
@@ -1375,6 +1342,12 @@ form VBLENDVPD_XMM_XMM_XMMM128_XMM for VBLENDVPD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
     operand 3 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VBLENDVPD_YMM_YMM_YMMM256_YMM for VBLENDVPD {
     decoder "VEX_Vblendvpd_ymm_ymm_ymmm256_ymm";
@@ -1386,10 +1359,16 @@ form VBLENDVPD_YMM_YMM_YMMM256_YMM for VBLENDVPD {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read reg vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 // EVEX/legacy/VEX realizations completing decoder-identity coverage.
-form EVEX_VMOVSLDUP_XMM_K1Z_XMMM128 for VMOVSLDUP {
+form EVEX_VMOVSLDUP_XMM_K1Z_XMMM128 for VMOVSLDUP_EVEX {
     decoder "EVEX_Vmovsldup_xmm_k1z_xmmm128";
     family evex;
     modes(32, 64);
@@ -1398,8 +1377,14 @@ form EVEX_VMOVSLDUP_XMM_K1Z_XMMM128 for VMOVSLDUP {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVSLDUP_YMM_K1Z_YMMM256 for VMOVSLDUP {
+form EVEX_VMOVSLDUP_YMM_K1Z_YMMM256 for VMOVSLDUP_EVEX {
     decoder "EVEX_Vmovsldup_ymm_k1z_ymmm256";
     family evex;
     modes(32, 64);
@@ -1408,8 +1393,14 @@ form EVEX_VMOVSLDUP_YMM_K1Z_YMMM256 for VMOVSLDUP {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVSLDUP_ZMM_K1Z_ZMMM512 for VMOVSLDUP {
+form EVEX_VMOVSLDUP_ZMM_K1Z_ZMMM512 for VMOVSLDUP_EVEX {
     decoder "EVEX_Vmovsldup_zmm_k1z_zmmm512";
     family evex;
     modes(32, 64);
@@ -1418,8 +1409,14 @@ form EVEX_VMOVSLDUP_ZMM_K1Z_ZMMM512 for VMOVSLDUP {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVDDUP_XMM_K1Z_XMMM64 for VMOVDDUP {
+form EVEX_VMOVDDUP_XMM_K1Z_XMMM64 for VMOVDDUP_EVEX {
     decoder "EVEX_Vmovddup_xmm_k1z_xmmm64";
     family evex;
     modes(32, 64);
@@ -1428,8 +1425,14 @@ form EVEX_VMOVDDUP_XMM_K1Z_XMMM64 for VMOVDDUP {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVDDUP_YMM_K1Z_YMMM256 for VMOVDDUP {
+form EVEX_VMOVDDUP_YMM_K1Z_YMMM256 for VMOVDDUP_EVEX {
     decoder "EVEX_Vmovddup_ymm_k1z_ymmm256";
     family evex;
     modes(32, 64);
@@ -1438,8 +1441,14 @@ form EVEX_VMOVDDUP_YMM_K1Z_YMMM256 for VMOVDDUP {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVDDUP_ZMM_K1Z_ZMMM512 for VMOVDDUP {
+form EVEX_VMOVDDUP_ZMM_K1Z_ZMMM512 for VMOVDDUP_EVEX {
     decoder "EVEX_Vmovddup_zmm_k1z_zmmm512";
     family evex;
     modes(32, 64);
@@ -1448,8 +1457,14 @@ form EVEX_VMOVDDUP_ZMM_K1Z_ZMMM512 for VMOVDDUP {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVSHDUP_XMM_K1Z_XMMM128 for VMOVSHDUP {
+form EVEX_VMOVSHDUP_XMM_K1Z_XMMM128 for VMOVSHDUP_EVEX {
     decoder "EVEX_Vmovshdup_xmm_k1z_xmmm128";
     family evex;
     modes(32, 64);
@@ -1458,8 +1473,14 @@ form EVEX_VMOVSHDUP_XMM_K1Z_XMMM128 for VMOVSHDUP {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVSHDUP_YMM_K1Z_YMMM256 for VMOVSHDUP {
+form EVEX_VMOVSHDUP_YMM_K1Z_YMMM256 for VMOVSHDUP_EVEX {
     decoder "EVEX_Vmovshdup_ymm_k1z_ymmm256";
     family evex;
     modes(32, 64);
@@ -1468,8 +1489,14 @@ form EVEX_VMOVSHDUP_YMM_K1Z_YMMM256 for VMOVSHDUP {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VMOVSHDUP_ZMM_K1Z_ZMMM512 for VMOVSHDUP {
+form EVEX_VMOVSHDUP_ZMM_K1Z_ZMMM512 for VMOVSHDUP_EVEX {
     decoder "EVEX_Vmovshdup_zmm_k1z_zmmm512";
     family evex;
     modes(32, 64);
@@ -1478,4 +1505,10 @@ form EVEX_VMOVSHDUP_ZMM_K1Z_ZMMM512 for VMOVSHDUP {
     operand 0 write reg vector : bits<512>;
     operand 1 read rm vector : bits<512>;
     mask operand 0 : bits<64> zeroing optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

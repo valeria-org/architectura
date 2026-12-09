@@ -24,10 +24,10 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn andn_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/andn.asem"))
-        .expect("read andn.asem");
-    let generated = architectura_lang::compile_to_rust("andn.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/andn.asem");
+    let source = std::fs::read_to_string(&path).expect("read andn.asem");
+    let loader = architectura_lang::FileLoader::new("andn.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("andn.asem", &source, &loader)
         .unwrap_or_else(|diagnostics| panic!("andn.asem must compile:\n{}", diagnostics.render()));
 
     assert!(
@@ -37,17 +37,22 @@ fn andn_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn andn_still_defines_exactly_one_program() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/andn.asem"))
-        .expect("read andn.asem");
-    let unit = architectura_lang::compile("andn.asem", &source)
-        .unwrap_or_else(|diagnostics| panic!("andn.asem must compile:\n{}", diagnostics.render()));
+fn andn_defines_bmi1_and_apx_routes() {
+    let path = repo_root().join("architectura/semantics/x86/andn.asem");
+    let source = std::fs::read_to_string(&path).expect("read andn.asem");
+    let loader = architectura_lang::FileLoader::new("andn.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "andn.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| panic!("andn.asem must compile:\n{}", diagnostics.render()));
 
     let routes: Vec<&str> = unit
         .programs
         .iter()
         .map(|program| program.route.as_str())
         .collect();
-    assert_eq!(routes, ["ANDN"]);
+    assert_eq!(routes, ["ANDN", "APX_ANDN", "APX_ANDN_NF"]);
 }

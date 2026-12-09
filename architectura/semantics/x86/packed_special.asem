@@ -1,11 +1,18 @@
 language asem 1.0;
 module x86.packed_special;
+import "avx_activation.asem";
 
 // PHMINPOSUW / VPHMINPOSUW: unsigned horizontal minimum over eight words.
 // Strict unsigned-less-than preserves the existing minimum on equality, so the
 // selected index is always the lowest index containing the minimum. The result
 // is zero except for bits 15:0 (the minimum) and bits 18:16 (the index).
-template phminposuw() {
+template phminposuw(vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+        expand sse_require_aligned_source();
+    }
     let source = read operand 1 : bits<128>;
     let minimum = vec_extract(source, 0) : bits<16>;
     let index = const 0 : bits<16>;
@@ -30,6 +37,8 @@ template phminposuw() {
 // source uses the low two bits of that field. Each result is the sum of four
 // unsigned byte absolute differences.
 template mpsad_sse() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -70,6 +79,7 @@ template mpsad_sse() {
 }
 
 template mpsad_avx() {
+    expand avx_require_state(0);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -113,6 +123,7 @@ template mpsad_avx() {
 // It then compares four bytes per output word. The source-window expressions
 // intentionally retain the 64-bit-superblock layout of the handwritten stream.
 template vdbpsadbw() {
+    expand avx_require_state(1);
     let source1 = read operand 1 : bits<operand_width(0)>;
     let source2 = read operand 2 : bits<operand_width(0)>;
     let shuffled = const 0 : bits<operand_width(0)>;
@@ -163,8 +174,8 @@ template vdbpsadbw() {
     finish fallthrough;
 }
 
-program PHMINPOSUW route "PHMINPOSUW"  = phminposuw();
-program VPHMINPOSUW route "VPHMINPOSUW" = phminposuw();
+program PHMINPOSUW route "PHMINPOSUW"  = phminposuw(0);
+program VPHMINPOSUW route "VPHMINPOSUW" = phminposuw(1);
 program MPSADBW route "MPSADBW"     = mpsad_sse();
 program VMPSADBW route "VMPSADBW"    = mpsad_avx();
 program VDBPSADBW route "VDBPSADBW"   = vdbpsadbw();
@@ -174,6 +185,9 @@ form PHMINPOSUW_XMM_XMMM128 for PHMINPOSUW {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_special;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -183,6 +197,9 @@ form MPSADBW_XMM_XMMM128_IMM8 for MPSADBW {
     family legacy;
     modes(16, 32, 64);
     features(sse4_1);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering packed_special;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -193,6 +210,10 @@ form EVEX_VDBPSADBW_XMM_K1Z_XMM_XMMM128_IMM8 for VDBPSADBW {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering packed_special;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -207,6 +228,10 @@ form EVEX_VDBPSADBW_YMM_K1Z_YMM_YMMM256_IMM8 for VDBPSADBW {
     family evex;
     modes(32, 64);
     features(avx512vl, avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering packed_special;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -221,6 +246,10 @@ form EVEX_VDBPSADBW_ZMM_K1Z_ZMM_ZMMM512_IMM8 for VDBPSADBW {
     family evex;
     modes(32, 64);
     features(avx512bw);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering packed_special;
     operand 0 write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
@@ -235,6 +264,10 @@ form VPHMINPOSUW_XMM_XMMM128 for VPHMINPOSUW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering packed_special;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -244,6 +277,10 @@ form VMPSADBW_XMM_XMM_XMMM128_IMM8 for VMPSADBW {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering packed_special;
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -255,6 +292,10 @@ form VMPSADBW_YMM_YMM_YMMM256_IMM8 for VMPSADBW {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering packed_special;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;

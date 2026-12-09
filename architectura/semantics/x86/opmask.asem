@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.opmask;
+import "avx_activation.asem";
 
 // Narrow AVX-512 opmask (K-register) semantics.
 //
@@ -20,6 +21,7 @@ module x86.opmask;
 
 // dst <- Op(operand1, operand2) at width `w`.
 template binary_to_dest<Op: binop>(w: width) {
+    expand avx_require_state(1);
     let lhs    = read operand 1 : bits<w>;
     let rhs    = read operand 2 : bits<w>;
     let narrow = binop Op(lhs, rhs) : bits<w>;
@@ -31,6 +33,7 @@ template binary_to_dest<Op: binop>(w: width) {
 // dst <- Op(operand2, operand1) at width `w`. KANDN computes `~src1 & src2`,
 // which is archsem's AndNot with the operands reversed (AndNot(a, b) = a & ~b).
 template binary_reversed_to_dest<Op: binop>(w: width) {
+    expand avx_require_state(1);
     let lhs    = read operand 2 : bits<w>;
     let rhs    = read operand 1 : bits<w>;
     let narrow = binop Op(lhs, rhs) : bits<w>;
@@ -41,6 +44,7 @@ template binary_reversed_to_dest<Op: binop>(w: width) {
 
 // dst <- Op(operand1) at width `w`.
 template unary_to_dest<Op: unop>(w: width) {
+    expand avx_require_state(1);
     let src    = read operand 1 : bits<w>;
     let narrow = unop Op(src) : bits<w>;
     let result = zext(narrow) : bits<64>;

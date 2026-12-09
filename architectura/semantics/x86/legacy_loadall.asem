@@ -25,9 +25,10 @@ import "registers.asem";
 // caches for TSS, IDT, GDT, LDT, GS, FS, DS, SS, CS, ES. A 386 cache entry is
 // { dword: bits 16-23 access rights (type, S, DPL, P), bit 14 D/B, bit 15
 // "undefined (was G bit)"; dword base; dword byte-granular limit } -- "the
-// Granularity bit has no effect on the limit field". The table is addressed
-// through EDI at the model's flat ES, exactly as the string instructions
-// address ES:rDI.
+// Granularity bit has no effect on the limit field". Intel's 386 LOADALL
+// memo specifies normal address translation for ES:[(E)DI]. The modeled
+// fields end at 0CCh. The rest of the 512-byte buffer holds CPU-dependent
+// state, and Intel leaves the processor state undefined on image faults.
 //
 // Both load every listed register exactly, the hidden caches into the
 // segmentation unit's cache registers (base, expanded limit, VMX-layout
@@ -56,8 +57,6 @@ import "registers.asem";
 // CL encodes the length, how far a memory offset may reach), so the extracted
 // and inserted values are structured opaque with every input declared and the
 // flags left unchanged.
-
-register DR6 = system 550;
 
 fault LOADALL_PRIVILEGE = "#GP" trigger privileged class fault;
 
@@ -267,7 +266,18 @@ template loadall286() {
 
 template loadall386() {
     let (old_cr0, pe) = loadall_privilege_check();
-    let table = read reg RDI : bits<32>;
+    let index = read reg RDI : bits<addr_width>;
+    let offset = zext(index) : bits<32>;
+    // Validate the 0CCh-byte visible image before reading its fields, as
+    // PCjs does. Check in chunks of at most 64 bytes, the DSL extent limit.
+    let table = segment_address es(offset) : bits<32> data bits<512> access read;
+    static for part in 1 .. 3 {
+        let part_offset = const mul(part, 64) : bits<32>;
+        let start = binop add(offset, part_offset) : bits<32>;
+        let checked = segment_address es(start) : bits<32> data bits<512> access read;
+    }
+    let last = binop add(offset, (const 192 : bits<32>)) : bits<32>;
+    let checked = segment_address es(last) : bits<32> data bits<96> access read;
     let four = const 4 : bits<32>;
     let image_cr0 = load(table) : bits<32>;
     let eflags_address = binop add(table, four) : bits<32>;
@@ -754,6 +764,9 @@ form LOADALL386 for LOADALL386 {
     implicit "CR0" reg read_write system : bits<32>;
     implicit "RFLAGS_CONTROL" reg read_write system : bits<64>;
     implicit "CS" reg read_write segment : bits<16>;
+    implicit "ES_BASE" reg read_write system : bits<64>;
+    implicit "ES_LIMIT" reg read_write system : bits<32>;
+    implicit "ES_ATTR" reg read_write system : bits<32>;
     implicit "RDI" reg read_write gpr : bits<64>;
     implicit "RAX" reg write gpr : bits<64>;
     implicit "DR7" reg write system : bits<32>;

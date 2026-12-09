@@ -1,0 +1,320 @@
+language asem 1.0;
+module x86.msr_list;
+import "privilege.asem";
+import "segmentation_arch.asem";
+import "system_state.asem";
+
+fault MSR_LIST_GP = "#GP" trigger undefined class fault;
+
+// Intel SDM Vol. 2B/2D, RDMSRLIST and WRMSRLIST. Keep the two ordinary
+// memory tables and the restart mask explicit. The MSR bank, per-MSR
+// checks, MSR ordering (including IA32_BARRIER), and per-entry VMX
+// intercepts remain environmental. In the MPX profile, an IA32_BNDCFGS
+// entry uses the same validation and register writeback as a scalar MSR.
+// Instruction-level VMX enable/exit and interrupt delivery are outside
+// this model. The ordered path matches the
+// SDM operation and Bochs `cpu/msr.cc`, without the optional table read-ahead
+// or a serializing fence.
+// The segment bases and CET control words use the scalar MSR storage and
+// validation rules. After the entry's memory operands are ready, the service
+// accesses the register selected by that entry.
+opaque intrinsic read_msr_list_entry {
+    identity: "x86.rdmsrlist.entry";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: (value unknown);
+    registers: (register(FS_BASE) : bits<64> read, register(GS_BASE) : bits<64> read,
+                register(KERNEL_GS_BASE) : bits<64> read, register(SHSTK_ENABLED) : bits<1> read,
+                register(EFER_LMA) : bits<1> read,
+                register(IA32_U_CET) : bits<64> read, register(IA32_S_CET) : bits<64> read,
+                register(IA32_PL0_SSP) : bits<64> read, register(IA32_PL1_SSP) : bits<64> read,
+                register(IA32_PL2_SSP) : bits<64> read, register(IA32_PL3_SSP) : bits<64> read,
+                register(IA32_FRED_CONFIG) : bits<64> read,
+                register(IA32_XFD) : bits<64> read,
+                register(IA32_XFD_ERR) : bits<64> read,
+                register(IA32_FRED_STKLVLS) : bits<64> read,
+                register(IA32_FRED_RSP0) : bits<64> read,
+                register(IA32_FRED_RSP1) : bits<64> read,
+                register(IA32_FRED_RSP2) : bits<64> read,
+                register(IA32_FRED_RSP3) : bits<64> read,
+                register(IA32_FRED_SSP1) : bits<64> read,
+                register(IA32_FRED_SSP2) : bits<64> read,
+                register(IA32_FRED_SSP3) : bits<64> read,
+                register(IA32_INTERRUPT_SSP_TABLE_ADDR) : bits<64> read);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+opaque intrinsic write_msr_list_entry {
+    identity: "x86.wrmsrlist.entry";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: (register(FS_BASE) : bits<64> conservative_clobber,
+                register(GS_BASE) : bits<64> conservative_clobber,
+                register(KERNEL_GS_BASE) : bits<64> conservative_clobber,
+                register(IA32_U_CET) : bits<64> conservative_clobber,
+                register(IA32_S_CET) : bits<64> conservative_clobber,
+                register(IA32_PL0_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL1_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL2_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL3_SSP) : bits<64> conservative_clobber,
+                register(IA32_FRED_CONFIG) : bits<64> conservative_clobber,
+                register(IA32_XFD) : bits<64> conservative_clobber,
+                register(IA32_XFD_ERR) : bits<64> conservative_clobber,
+                register(IA32_FRED_STKLVLS) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP0) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP3) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP3) : bits<64> conservative_clobber,
+                register(IA32_INTERRUPT_SSP_TABLE_ADDR) : bits<64> conservative_clobber,
+                register(MAX_LINEAR_ADDRESS_BITS) : bits<8> read,
+                register(SHSTK_ENABLED) : bits<1> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+// Revision 1 validates IA32_BNDCFGS writes before DSL writeback.
+opaque intrinsic write_msr_list_entry_mpx {
+    identity: "x86.wrmsrlist.entry";
+    revision: 1;
+    reason: external_environment;
+    inputs: (state_selector, value);
+    outputs: ();
+    registers: (register(FS_BASE) : bits<64> conservative_clobber,
+                register(GS_BASE) : bits<64> conservative_clobber,
+                register(KERNEL_GS_BASE) : bits<64> conservative_clobber,
+                register(IA32_U_CET) : bits<64> conservative_clobber,
+                register(IA32_S_CET) : bits<64> conservative_clobber,
+                register(IA32_PL0_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL1_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL2_SSP) : bits<64> conservative_clobber,
+                register(IA32_PL3_SSP) : bits<64> conservative_clobber,
+                register(IA32_FRED_CONFIG) : bits<64> conservative_clobber,
+                register(IA32_XFD) : bits<64> conservative_clobber,
+                register(IA32_XFD_ERR) : bits<64> conservative_clobber,
+                register(IA32_FRED_STKLVLS) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP0) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_RSP3) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP1) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP2) : bits<64> conservative_clobber,
+                register(IA32_FRED_SSP3) : bits<64> conservative_clobber,
+                register(IA32_INTERRUPT_SSP_TABLE_ADDR) : bits<64> conservative_clobber,
+                register(MAX_LINEAR_ADDRESS_BITS) : bits<8> read,
+                register(SHSTK_ENABLED) : bits<1> conservative_clobber);
+    memory: none;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail, missing_ordering_detail);
+    };
+}
+
+// Both bases must be aligned even if the mask is empty. The address and
+// operand-size prefixes do not change the 64-bit list layout.
+fragment msr_list_enabled() -> (nonempty) {
+    expand require_ring0();
+    let address_list = read reg RSI : bits<64>;
+    let data_list = read reg RDI : bits<64>;
+    let bases = binop or(address_list, data_list) : bits<64>;
+    let alignment_mask = const 7 : bits<64>;
+    let alignment_bits = binop and(bases, alignment_mask) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let misaligned = cmp ne(alignment_bits, zero);
+    fault MSR_LIST_GP when misaligned;
+    let mask = read reg RCX : bits<64>;
+    let nonempty = cmp ne(mask, zero);
+}
+
+// Repeat enters this body with a nonzero mask. A list entry is a naturally
+// aligned qword, so testing its starting address also checks its extent.
+fragment msr_list_entry() -> (mask, msr, data_addr) {
+    let mask = read reg RCX : bits<64>;
+    let index = unop ctz(mask) : bits<64>;
+    let stride = const 8 : bits<64>;
+    let offset = binop mul(index, stride) : bits<64>;
+    let address_list = read reg RSI : bits<64>;
+    let address = binop add(address_list, offset) : bits<64>;
+    expand non_canonical(address) -> (address_bad);
+    fault MSR_LIST_GP when address_bad;
+    let entry = load linear(address) : bits<64>;
+    let hi = entry[63:32];
+    let zero = const 0 : bits<32>;
+    let invalid = cmp ne(hi, zero);
+    fault MSR_LIST_GP when invalid;
+    let msr = trunc(entry) : bits<32>;
+    let data_list = read reg RDI : bits<64>;
+    let data_addr = binop add(data_list, offset) : bits<64>;
+}
+
+fragment msr_list_complete_entry(mask: bits<64>) {
+    let one = const 1 : bits<64>;
+    let below = binop sub(mask, one) : bits<64>;
+    let remaining = binop and(mask, below) : bits<64>;
+    write reg RCX <- remaining : bits<64>;
+}
+
+subprogram MSR_LIST_LATCH {
+    let mask = read reg RCX : bits<64>;
+    let zero = const 0 : bits<64>;
+    let nonempty = cmp ne(mask, zero);
+    finish loop_latch nonempty;
+}
+
+fragment rdmsrlist_entry(mpx: width) {
+    let (mask, msr, data_addr) = msr_list_entry();
+    static if mpx {
+        opaque (external) = read_msr_list_entry(msr) : bits<64>;
+        let (data) = read_msr_value(msr, external);
+    } else {
+        opaque (data) = read_msr_list_entry(msr) : bits<64>;
+    }
+    expand non_canonical(data_addr) -> (data_bad);
+    fault MSR_LIST_GP when data_bad;
+    store linear(data_addr, data);
+    expand msr_list_complete_entry(mask);
+}
+
+fragment wrmsrlist_entry(mpx: width) {
+    let (mask, msr, data_addr) = msr_list_entry();
+    expand non_canonical(data_addr) -> (data_bad);
+    fault MSR_LIST_GP when data_bad;
+    let data = load linear(data_addr) : bits<64>;
+    static if mpx {
+        opaque () = write_msr_list_entry_mpx(msr, data) : bits<1>;
+        expand commit_bndcfgs_write(msr, data);
+    } else {
+        opaque () = write_msr_list_entry(msr, data) : bits<1>;
+    }
+    expand msr_list_complete_entry(mask);
+}
+
+subprogram RDMSRLIST_BODY {
+    expand rdmsrlist_entry(0);
+    finish fallthrough;
+}
+
+subprogram RDMSRLIST_MPX_BODY {
+    expand rdmsrlist_entry(1);
+    finish fallthrough;
+}
+
+subprogram WRMSRLIST_BODY {
+    expand wrmsrlist_entry(0);
+    finish fallthrough;
+}
+
+subprogram WRMSRLIST_MPX_BODY {
+    expand wrmsrlist_entry(1);
+    finish fallthrough;
+}
+
+template rdmsrlist(mpx: width) {
+    static if long_mode {
+        let (nonempty) = msr_list_enabled();
+        static if mpx {
+            finish rep nonempty body RDMSRLIST_MPX_BODY latch MSR_LIST_LATCH;
+        } else {
+            finish rep nonempty body RDMSRLIST_BODY latch MSR_LIST_LATCH;
+        }
+    } else {
+        let always = const 1 : bits<1>;
+        fault UD when always;
+        finish fallthrough;
+    }
+}
+
+template wrmsrlist(mpx: width) {
+    static if long_mode {
+        let (nonempty) = msr_list_enabled();
+        static if mpx {
+            finish rep nonempty body WRMSRLIST_MPX_BODY latch MSR_LIST_LATCH;
+        } else {
+            finish rep nonempty body WRMSRLIST_BODY latch MSR_LIST_LATCH;
+        }
+    } else {
+        let always = const 1 : bits<1>;
+        fault UD when always;
+        finish fallthrough;
+    }
+}
+
+program RDMSRLIST route "RDMSRLIST" = rdmsrlist(0);
+program RDMSRLIST_MPX route "RDMSRLIST.mpx" = rdmsrlist(1);
+program WRMSRLIST route "WRMSRLIST" = wrmsrlist(0);
+program WRMSRLIST_MPX route "WRMSRLIST.mpx" = wrmsrlist(1);
+
+form RDMSRLIST for RDMSRLIST {
+    decoder "Rdmsrlist";
+    family legacy;
+    modes(64);
+    features(msrlist);
+    prefix lock forbidden;
+    lowering system_state;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MSR_ADDRESSES" memory read : bits<64>;
+    implicit "MSR_DATA" memory write : bits<64>;
+    memory implicit "MSR_ADDRESSES" read may_fault may_alias nonatomic;
+    memory implicit "MSR_DATA" write may_fault may_alias nonatomic;
+}
+
+form WRMSRLIST for WRMSRLIST {
+    decoder "Wrmsrlist";
+    family legacy;
+    modes(64);
+    features(msrlist);
+    prefix lock forbidden;
+    lowering system_state;
+    implicit "RCX" reg read_write gpr : bits<64>;
+    implicit "RSI" reg read gpr : bits<64>;
+    implicit "RDI" reg read gpr : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MSR_ADDRESSES" memory read : bits<64>;
+    implicit "MSR_DATA" memory read : bits<64>;
+    memory implicit "MSR_ADDRESSES" read may_fault may_alias nonatomic;
+    memory implicit "MSR_DATA" read may_fault may_alias nonatomic;
+}

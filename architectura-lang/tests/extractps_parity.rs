@@ -1,5 +1,7 @@
 //! Structural parity for the explicit EXTRACTPS/VEXTRACTPS family.
 
+mod common;
+
 use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
@@ -44,11 +46,12 @@ fn expected() -> String {
 
 #[test]
 fn extractps_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/extractps.asem"))
-        .expect("read extractps.asem");
-    let generated = architectura_lang::compile_to_rust("extractps.asem", &source)
-        .unwrap_or_else(|d| panic!("extractps.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/extractps.asem");
+    let source = std::fs::read_to_string(&path).expect("read extractps.asem");
+    let loader = architectura_lang::FileLoader::new("extractps.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("extractps.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("extractps.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -57,12 +60,10 @@ fn extractps_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_extract_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/extractps.asem"))
-        .expect("read extractps.asem");
-    let unit = architectura_lang::compile("extractps.asem", &source)
-        .unwrap_or_else(|d| panic!("extractps.asem must compile:\n{}", d.render()));
-    for route in ["EXTRACTPS", "VEXTRACTPS"] {
+    let path = repo_root().join("architectura/semantics/x86/extractps.asem");
+    let source = std::fs::read_to_string(&path).expect("read extractps.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
+    for route in ["EXTRACTPS", "VEXTRACTPS", "VEXTRACTPS.evex"] {
         let program = unit
             .programs
             .iter()
@@ -74,5 +75,5 @@ fn each_route_is_the_exact_extract_structure() {
             "{route} mismatch"
         );
     }
-    assert_eq!(unit.programs.len(), 2);
+    assert_eq!(unit.programs.len(), 3);
 }

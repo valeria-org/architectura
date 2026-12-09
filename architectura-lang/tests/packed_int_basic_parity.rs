@@ -1,9 +1,8 @@
 //! Migration parity for the SSE packed integer add/subtract family.
 //!
 //! These programs were hand-written in `archsem-x86/src/programs.rs` (the
-//! `packed_int!` macro). They are now generated from
-//! `architectura/semantics/x86/packed_int_basic.asem`; dispatch integration and removal of
-//! the hand-written definitions are performed by the main migration agent.
+//! `packed_int!` macro). The data paths are now generated from
+//! `architectura/semantics/x86/packed_int_basic.asem`.
 //!
 //! Two gates:
 //!  1. the checked-in generated module is exactly reproducible from source, and
@@ -14,6 +13,8 @@ use std::path::PathBuf;
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
+
+mod common;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -52,11 +53,11 @@ fn packed_int(op: BinOp, elem_bits: i64, lanes: i64) -> String {
 
 #[test]
 fn packed_int_basic_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_int_basic.asem"))
-            .expect("read packed_int_basic.asem");
-    let generated = architectura_lang::compile_to_rust("packed_int_basic.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/packed_int_basic.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_int_basic.asem");
+    let name = "packed_int_basic.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
         .unwrap_or_else(|d| panic!("packed_int_basic.asem must compile:\n{}", d.render()));
 
     assert!(
@@ -67,12 +68,9 @@ fn packed_int_basic_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_packed_int_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_int_basic.asem"))
-            .expect("read packed_int_basic.asem");
-    let unit = architectura_lang::compile("packed_int_basic.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_int_basic.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_int_basic.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, op, elem_bits, lanes) in [
         ("PADDB", BinOp::Add, 8, 16),

@@ -14,6 +14,7 @@ mod generated_cet {
 }
 
 use architectura_core::vm::{ImmExprRef, MicroOpRef, RegRef};
+use architectura_core::{BinOp, CmpOp};
 
 fn is_ssp_write(op: &MicroOpRef<'_>) -> bool {
     matches!(
@@ -52,46 +53,55 @@ fn rdsspq_preserves_disabled_destination_and_writes_full_width() {
     ));
 }
 
-/// The probe stream of one INCSSP body: the unconditional first probe outside
-/// the unroll, 254 guarded probes inside it at `slot_bytes` strides computed at
-/// `address_bits`, and the SSP commit.
-fn assert_probe_body(ops: &[MicroOpRef<'_>], probe_bits: i64, slot_bytes: i64, address_bits: i64) {
-    // The unconditional first probe sits outside the unroll, guarded only by
-    // the shadow-stack-enabled bit.
-    assert!(ops.iter().any(|op| matches!(
-        op,
-        MicroOpRef::LoadCond { w: ImmExprRef::Lit(bits), .. } if *bits == probe_bits
-    )));
-    let (count, body) = ops
+/// The first probe uses SSP. The last probe uses SSP plus an offset at the
+/// shadow-stack address width and is gated by a nonzero count.
+fn assert_probe_body(ops: &[MicroOpRef<'_>], probe_bits: i64, address_bits: i64) {
+    let probes: Vec<_> = ops
         .iter()
-        .find_map(|op| match op {
-            MicroOpRef::Unroll { count, body } => Some((count, body)),
+        .filter_map(|op| match *op {
+            MicroOpRef::LoadCond {
+                addr,
+                cond,
+                w: ImmExprRef::Lit(bits),
+                ..
+            } => Some((addr, cond, bits)),
             _ => None,
         })
-        .expect("INCSSP must retain the bounded probe unroll");
-    assert!(matches!(count, ImmExprRef::Lit(254)));
-    assert!(body.iter().any(|op| matches!(
+        .collect();
+    let &[(first_addr, enabled, first_bits), (last_addr, last_guard, last_bits)] =
+        probes.as_slice()
+    else {
+        panic!("expected exactly two endpoint probe operations");
+    };
+    assert_eq!((first_bits, last_bits), (probe_bits, probe_bits));
+    assert!(ops.iter().any(|op| matches!(
         op,
-        MicroOpRef::LoadCond { w: ImmExprRef::Lit(bits), .. } if *bits == probe_bits
+        MicroOpRef::BinOp { dst, op: BinOp::Add, a, w: ImmExprRef::Lit(bits), .. }
+            if *dst == last_addr && *a == first_addr && *bits == address_bits
     )));
-    assert!(body.iter().any(|op| matches!(
-        op,
-        MicroOpRef::Const { val: ImmExprRef::Mul(_, rhs), w: ImmExprRef::Lit(bits), .. }
-            if *bits == address_bits
-                && matches!(**rhs, ImmExprRef::Lit(value) if value == slot_bytes)
+    let nonzero = ops
+        .iter()
+        .find_map(|op| match *op {
+            MicroOpRef::BinOp {
+                dst,
+                op: BinOp::And,
+                a,
+                b,
+                ..
+            } if dst == last_guard && a == enabled => Some(b),
+            _ => None,
+        })
+        .expect("only the last probe is gated by count");
+    assert!(ops.iter().any(|op| matches!(
+        op, MicroOpRef::Cmp { dst, op: CmpOp::Ne, .. } if *dst == nonzero
     )));
     assert!(ops.iter().any(is_ssp_write));
 }
 
-/// INCSSP probes 255 shadow-stack slots: the one at SSP unconditionally (the
-/// architectural first load happens even at a count of zero), plus 254 guarded
-/// probes for the slots the count may skip past.
-///
-/// INCSSPD exists in every mode, and SSP is 64 bits wide only in 64-bit mode:
-/// its body is a `long_mode` split whose 64-bit arm is the original stream and
-/// whose other arm computes the probe addresses and the new SSP at 32 bits.
+/// INCSSP probes SSP when the count is zero and both endpoints otherwise.
+/// INCSSPD uses 32-bit shadow-stack addresses outside 64-bit mode.
 #[test]
-fn incssp_forms_retain_ud_guard_and_all_255_probes() {
+fn incssp_forms_retain_ud_guard_and_probe_only_endpoints() {
     for program in [&generated_cet::INCSSPD, &generated_cet::INCSSPQ] {
         let ops = program.ops;
         assert!(matches!(
@@ -103,18 +113,18 @@ fn incssp_forms_retain_ud_guard_and_all_255_probes() {
         ));
         assert!(matches!(ops[3], MicroOpRef::TrapIf { .. }));
     }
-    assert_probe_body(generated_cet::INCSSPQ.ops, 64, 8, 64);
+    assert_probe_body(generated_cet::INCSSPQ.ops, 64, 64);
     let Some(MicroOpRef::StaticIf { pred, then, els }) = generated_cet::INCSSPD.ops.get(4) else {
         panic!("INCSSPD splits on the mode after its #UD guard")
     };
     assert!(matches!(pred, architectura_core::vm::BuildPred::LongMode));
-    assert_probe_body(then, 32, 4, 64);
-    assert_probe_body(els, 32, 4, 32);
+    assert_probe_body(then, 32, 64);
+    assert_probe_body(els, 32, 32);
 }
 
 /// RSTORSSP performs a locked 8-byte compare-exchange on the restore token, not
-/// a plain read: it swaps the previous-SSP token in for the expected busy token,
-/// sets SSP, and reports the outcome in CF with the other status flags cleared.
+/// a plain read. A successful exchange sets SSP and reports the original
+/// restore token's alignment-hole bit in CF, clearing the other status flags.
 #[test]
 fn rstorssp_keeps_locked_token_exchange_contract() {
     let debug = format!("{:?}", generated_cet::RSTORSSP.ops);
@@ -123,17 +133,13 @@ fn rstorssp_keeps_locked_token_exchange_contract() {
     // SSP), so that arm crosses its own identity.
     assert!(debug.contains("LongMode"));
     assert!(debug.contains("x86.rstorssp.compat"));
-    let generated = include_str!(concat!(
-        env!("OUT_DIR"),
-        "/x86/cet_shadow_stack_programs.rs"
-    ));
-    assert!(generated.contains("MemoryEventKind::CompareExchange"));
-    assert!(!generated.contains("MemoryEventKind::Read"));
-    assert!(generated.contains("MemoryOrdering::SequentiallyConsistent"));
-    assert!(generated.contains("OpaqueBitWidth::Exact(64)"));
+    assert!(debug.contains("kind: CompareExchange"));
+    assert!(!debug.contains("kind: Read,"));
+    assert!(debug.contains("ordering: SequentiallyConsistent"));
+    assert!(debug.contains("data_width: Exact(64)"));
     // The SSP write and the flag effects are declared, not left implicit.
-    assert!(generated.contains("OpaqueRegisterTarget::Slice"));
-    assert!(generated.contains("cid: 579"));
+    assert!(debug.contains("target: Slice"));
+    assert!(debug.contains("cid: 579"));
     assert!(debug.contains("WriteFlag"));
 }
 
@@ -145,6 +151,7 @@ fn cet_catalog_uses_stable_decoder_spellings_and_records_exact_memory() {
         ("INCSSPD_R32", "Incsspd_r32"),
         ("INCSSPQ_R64", "Incsspq_r64"),
         ("RSTORSSP_M64", "Rstorssp_m64"),
+        ("SAVEPREVSSP_ZO", "Saveprevssp"),
     ] {
         let form = generated_cet::FORM_CATALOG
             .iter()

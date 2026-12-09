@@ -19,7 +19,7 @@ use architectura::reference::{
     ReferenceEmitter, ReferenceEmitterConfig, RegisterEnvironment,
 };
 use architectura::x86::decode::{sem_index, IcedX86DecoderWithOptions};
-use architectura::x86::{profile_of, LONG64, X86_MANIFEST, X86_SEMANTICS};
+use architectura::x86::{profile_of, regmap, LONG64, X86_MANIFEST, X86_SEMANTICS};
 use architectura_core::{
     lookup, BinaryMode, ChoiceContext, ChoiceSpec, DecodeContext, DecodeFeature, Decoder,
     EnabledFeatures, FaultClass, FaultKind, FaultTrigger, InsnView, LiftCtx, MemoryAccessRequest,
@@ -174,17 +174,19 @@ fn decode_context() -> DecodeContext<NoDecodeState> {
 fn seeded(element: &[u8]) -> Machine {
     let mut machine = Machine::new();
     machine.set_mxcsr(MXCSR);
-    let cr4 = architectura_core::RegisterId::system(
-        architectura::x86::regmap::CR_BASE + 4,
-        architectura::x86::regmap::ARCH,
-    );
-    machine
-        .env
-        .set_register(
-            RegisterDesc::new(cr4, 64),
-            BitVector::from_u64(1 << 10, 64).unwrap(),
-        )
-        .unwrap();
+    for (cid, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 10) | (1 << 18)), // OSXMMEXCPT, OSXSAVE
+        (regmap::XCR0, 0xe7),
+    ] {
+        machine
+            .env
+            .set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     let bytes: Vec<u8> = element.iter().copied().cycle().take(0x1000).collect();
     machine.write_memory(PAGE - 0x1000, &bytes);
     machine

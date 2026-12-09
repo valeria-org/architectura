@@ -106,9 +106,10 @@ fn signed(value: u128, bits: u16) -> i128 {
 
 impl Probe {
     pub(crate) fn write_memory(&mut self, addr: u64, value: u128, bytes: u64) {
+        let value_bytes = value.to_le_bytes();
         for i in 0..bytes {
-            self.memory
-                .insert(addr.wrapping_add(i), (value >> (8 * i)) as u8);
+            let byte = value_bytes.get(i as usize).copied().unwrap_or(0);
+            self.memory.insert(addr.wrapping_add(i), byte);
         }
     }
     pub(crate) fn read_memory(&self, addr: u64, bytes: u64) -> Option<u128> {
@@ -207,6 +208,7 @@ impl IrEmitter for Probe {
                 BinOp::Sub => Some(a.wrapping_sub(b)),
                 BinOp::Mul => Some(a.wrapping_mul(b)),
                 BinOp::And => Some(a & b),
+                BinOp::AndNot => Some(a & !b),
                 BinOp::Or => Some(a | b),
                 BinOp::Xor => Some(a ^ b),
                 BinOp::Shl => Some(if b >= u128::from(bits) { 0 } else { a << b }),
@@ -219,6 +221,8 @@ impl IrEmitter for Probe {
             },
             // Absorbing operands fold even when the other side is unknown.
             (Some(0), None) | (None, Some(0)) if op == BinOp::And => Some(0),
+            (Some(0), None) if op == BinOp::AndNot => Some(0),
+            (None, Some(x)) if op == BinOp::AndNot && x == low(u128::MAX, bits) => Some(0),
             (Some(x), None) | (None, Some(x)) if op == BinOp::Or && x == low(u128::MAX, bits) => {
                 Some(x)
             }
@@ -350,6 +354,25 @@ impl IrEmitter for Probe {
             bits: reg.bits,
             value: value.known,
         });
+    }
+    fn preserves_guarded_register_writes(&self) -> bool {
+        true
+    }
+    fn write_reg_cond_with_policy(
+        &mut self,
+        reg: RegisterDesc,
+        value: V,
+        condition: V,
+        policy: architectura_core::RegisterWritePolicy,
+    ) {
+        assert_eq!(condition.bits, 1);
+        match condition.known {
+            Some(1) => self.write_reg_with_policy(reg, value, policy),
+            Some(_) => {}
+            None => {
+                self.registers.remove(&key(reg));
+            }
+        }
     }
     fn select(&mut self, cond: V, if_true: V, if_false: V) -> V {
         assert_eq!(cond.bits, 1);

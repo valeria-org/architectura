@@ -1,0 +1,19 @@
+language asem 1.0;
+module x86.movrs;
+import "apx_activation.asem";
+
+// Intel APX rev. 9 §6.38 and Intel ISE MOVRS. The cache-sharing hint
+// leaves the loaded value, flags, and ordering of the scalar load unchanged.
+template movrs(apx: width) {
+    static if apx {
+        expand require_apx();
+    }
+    let active = const 1 : bits<1>;
+    expand check_apx_memory_operand(1, active);
+    let value = read operand 1 : bits<dst_width>;
+    write operand 0 <- value;
+    finish fallthrough;
+}
+
+program MOVRS route "MOVRS" = movrs(0);
+program APX_MOVRS route "APX_MOVRS" = movrs(1);

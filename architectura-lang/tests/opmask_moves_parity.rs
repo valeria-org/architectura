@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
@@ -147,13 +149,14 @@ fn expected_vpmovm2(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn opmask_moves_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/opmask_moves.asem"))
-        .expect("read opmask_moves.asem");
-    let generated = architectura_lang::compile_to_rust("opmask_moves.asem", &source)
-        .unwrap_or_else(|diagnostics| {
-            panic!("opmask_moves.asem must compile:\n{}", diagnostics.render())
-        });
+    let path = repo_root().join("architectura/semantics/x86/opmask_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask_moves.asem");
+    let loader = architectura_lang::FileLoader::new("opmask_moves.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("opmask_moves.asem", &source, &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!("opmask_moves.asem must compile:\n{}", diagnostics.render())
+            });
 
     assert!(
         !generated.trim().is_empty(),
@@ -163,11 +166,9 @@ fn opmask_moves_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_preserves_the_handwritten_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/opmask_moves.asem"))
-        .expect("read opmask_moves.asem");
-    let unit = architectura_lang::compile("opmask_moves.asem", &source)
-        .unwrap_or_else(|diagnostics| panic!("must compile:\n{}", diagnostics.render()));
+    let path = repo_root().join("architectura/semantics/x86/opmask_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask_moves.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, log2_lanes, sign_bit) in [
         ("VPMOVB2M", 8, 3, 7),

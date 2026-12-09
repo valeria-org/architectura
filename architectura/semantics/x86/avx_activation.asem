@@ -1,0 +1,59 @@
+language asem 1.0;
+module x86.avx_activation;
+import "registers.asem";
+
+fault AVX_NM = "#NM" trigger floating_point class fault;
+
+// Intel SDM Vol. 2A Types 2–5. Legacy XMM instructions use CR0.EM and
+// CR4.OSFXSR, without the AVX XCR0 requirement.
+fragment sse_require_state() {
+    let cr0 = read reg CR0 : bits<64>;
+    let cr4 = read reg CR4 : bits<64>;
+    let no_osfxsr = unop not(cr4[CR4.OSFXSR]) : bits<1>;
+    let disabled = binop or(cr0[CR0.EM], no_osfxsr) : bits<1>;
+    fault UD when disabled;
+    fault AVX_NM when cr0[CR0.TS];
+}
+
+// For legacy SSE forms whose second operand is a 16-byte-aligned source.
+// Check the complete segmented operand before applying the alignment rule.
+// AMD MisAlignSse exposes MXCSR.MM as the waiver.
+fragment sse_require_aligned_source() {
+    static if operand_is_memory(1) {
+        let address = operand_guest_base operand 1 bytes(16) read : bits<guest_addr_width>;
+        let low_byte = trunc(address) : bits<8>;
+        let low_bits = binop and(low_byte, (const 15 : bits<8>)) : bits<8>;
+        let misaligned = cmp ne(low_bits, (const 0 : bits<8>));
+        let mxcsr = read reg MXCSR : bits<32>;
+        let misalign_sse = binop and(mxcsr, (const 0x20000 : bits<32>)) : bits<32>;
+        let requires_alignment = cmp eq(misalign_sse, (const 0 : bits<32>));
+        let alignment_fault = binop and(misaligned, requires_alignment) : bits<1>;
+        fault GP_UNALIGNED when alignment_fault;
+    }
+}
+
+// Intel SDM Vol. 2A Tables 2-39 and 2-65/2-66, AMD APM Vol. 4 §3.2.
+// The AVX-512 state requirement also applies to VEX opmask operations.
+// XSETBV requires SSE and YMM state whenever bits 7:5 are enabled.
+// The decoder handles invalid encodings and rejects real-address mode.
+fragment avx_require_state(avx512: const) {
+    let cr4 = read reg CR4 : bits<64>;
+    let xcr0 = read reg XCR0 : bits<64>;
+    static if avx512 {
+        let required = const 0xe6 : bits<64>;
+    } else {
+        let required = const 6 : bits<64>;
+    }
+    let enabled = binop and(xcr0, required) : bits<64>;
+    let missing_xstate = cmp ne(enabled, required);
+    let no_osxsave = unop not(cr4[CR4.OSXSAVE]) : bits<1>;
+    let disabled = binop or(missing_xstate, no_osxsave) : bits<1>;
+    static if long_mode {
+    } else {
+        let flags = read reg RFLAGS_CONTROL : bits<64>;
+        let disabled = binop or(disabled, flags[RFLAGS_CONTROL.VM]) : bits<1>;
+    }
+    fault UD when disabled;
+    let cr0 = read reg CR0 : bits<64>;
+    fault AVX_NM when cr0[CR0.TS];
+}

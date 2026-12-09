@@ -1,0 +1,40 @@
+language asem 1.0;
+module x86.masked_store;
+import "choices.asem";
+
+// Bochs checks the last and first selected bytes before a masked store. The
+// selected span is at most 64 contiguous address positions, so its endpoints
+// cover every touched page. A dense compress store starts at element zero and
+// has one output element per set mask bit.
+fragment probe_masked_store(address: value, mask_bits: value, lanes: const,
+                            element_bytes: const, dense: const) {
+    static if has_write_mask {
+        let lane_bits = const mask(lanes) : bits<64>;
+        let selected = binop and(mask_bits, lane_bits) : bits<64>;
+        let empty = const 0 : bits<64>;
+        let any_selected = cmp ne(selected, empty);
+        let preflight = choose EVEX_MASKED_STORE_PROBES_ENDPOINTS;
+        let probe = binop and(preflight, any_selected) : bits<1>;
+
+        static if dense {
+            let first = const 0 : bits<64>;
+            let elements = unop popcnt(selected) : bits<64>;
+            let last = binop sub(elements, (const 1 : bits<64>)) : bits<64>;
+        } else {
+            let first = unop ctz(selected) : bits<64>;
+            let leading = unop clz(selected) : bits<64>;
+            let last = binop sub((const 63 : bits<64>), leading) : bits<64>;
+        }
+
+        let first = vec_resize unsigned(first) from(64) lanes(addr_width, 1);
+        let last = vec_resize unsigned(last) from(64) lanes(addr_width, 1);
+        let size = const element_bytes : bits<addr_width>;
+        let first_offset = binop mul(first, size) : bits<addr_width>;
+        let last_offset = binop mul(last, size) : bits<addr_width>;
+        let last_offset = binop add(last_offset, (const sub(element_bytes, 1) : bits<addr_width>)) : bits<addr_width>;
+        let first_address = binop add(address, first_offset) : bits<addr_width>;
+        let last_address = binop add(address, last_offset) : bits<addr_width>;
+        probe_write(last_address, probe) : bits<8>;
+        probe_write(first_address, probe) : bits<8>;
+    }
+}

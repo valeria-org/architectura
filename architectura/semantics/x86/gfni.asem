@@ -1,12 +1,17 @@
 language asem 1.0;
 module x86.gfni;
+import "avx_activation.asem";
 
 // Exact GFNI streams migrated from the handwritten SemPrograms in
 // archsem-x86/src/programs.rs.  The multiplication loops are deliberately
 // spelled out as nested static loops: the outer loop walks bytes and the
 // inner loop is the eight-step Russian-peasant multiplication stream.
+// Intel SDM Vol. 2A exception classes: legacy/VEX Type 4, EVEX multiply
+// E4 with byte-level suppression, and EVEX affine E4NF with a full load.
 
 template gf_mulb_sse() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -36,7 +41,8 @@ template gf_mulb_sse() {
     finish fallthrough;
 }
 
-template gf_mulb_vex() {
+template gf_mulb_vector(evex: width) {
+    expand avx_require_state(evex);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -67,6 +73,8 @@ template gf_mulb_vex() {
 }
 
 template gf_affine_sse() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let source = read operand 0 : bits<128>;
     static if has_broadcast {
         let matrix_scalar = read operand 1 : bits<64>;
@@ -101,7 +109,8 @@ template gf_affine_sse() {
     finish fallthrough;
 }
 
-template gf_affine_vex() {
+template gf_affine_vector(evex: width) {
+    expand avx_require_state(evex);
     let source = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
         let matrix_scalar = read operand 2 : bits<64>;
@@ -139,6 +148,8 @@ template gf_affine_vex() {
 // The inverse-affine form preserves the handwritten three-level shape:
 // byte lane -> exponent bit -> GF multiply -> affine matrix bit.
 template gf_affineinv_sse() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let source = read operand 0 : bits<128>;
     static if has_broadcast {
         let matrix_scalar = read operand 1 : bits<64>;
@@ -177,7 +188,8 @@ template gf_affineinv_sse() {
     finish fallthrough;
 }
 
-template gf_affineinv_vex() {
+template gf_affineinv_vector(evex: width) {
+    expand avx_require_state(evex);
     let source = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
         let matrix_scalar = read operand 2 : bits<64>;
@@ -217,11 +229,14 @@ template gf_affineinv_vex() {
 }
 
 program GF2P8MULB route "GF2P8MULB" = gf_mulb_sse();
-program VGF2P8MULB route "VGF2P8MULB" = gf_mulb_vex();
+program VGF2P8MULB route "VGF2P8MULB" = gf_mulb_vector(0);
+program VGF2P8MULB_EVEX route "VGF2P8MULB.evex" = gf_mulb_vector(1);
 program GF2P8AFFINEQB route "GF2P8AFFINEQB" = gf_affine_sse();
-program VGF2P8AFFINEQB route "VGF2P8AFFINEQB" = gf_affine_vex();
+program VGF2P8AFFINEQB route "VGF2P8AFFINEQB" = gf_affine_vector(0);
+program VGF2P8AFFINEQB_EVEX route "VGF2P8AFFINEQB.evex" = gf_affine_vector(1);
 program GF2P8AFFINEINVQB route "GF2P8AFFINEINVQB" = gf_affineinv_sse();
-program VGF2P8AFFINEINVQB route "VGF2P8AFFINEINVQB" = gf_affineinv_vex();
+program VGF2P8AFFINEINVQB route "VGF2P8AFFINEINVQB" = gf_affineinv_vector(0);
+program VGF2P8AFFINEINVQB_EVEX route "VGF2P8AFFINEINVQB.evex" = gf_affineinv_vector(1);
 
 form GF2P8MULB_XMM_XMMM128 for GF2P8MULB {
     decoder "Gf2p8mulb_xmm_xmmm128";
@@ -317,7 +332,7 @@ form VGF2P8AFFINEINVQB_YMM_YMM_YMMM256_IMM8 for VGF2P8AFFINEINVQB {
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
 }
-form EVEX_VGF2P8MULB_XMM_K1Z_XMM_XMMM128 for VGF2P8MULB {
+form EVEX_VGF2P8MULB_XMM_K1Z_XMM_XMMM128 for VGF2P8MULB_EVEX {
     decoder "EVEX_Vgf2p8mulb_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -330,7 +345,7 @@ form EVEX_VGF2P8MULB_XMM_K1Z_XMM_XMMM128 for VGF2P8MULB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8MULB_YMM_K1Z_YMM_YMMM256 for VGF2P8MULB {
+form EVEX_VGF2P8MULB_YMM_K1Z_YMM_YMMM256 for VGF2P8MULB_EVEX {
     decoder "EVEX_Vgf2p8mulb_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -343,7 +358,7 @@ form EVEX_VGF2P8MULB_YMM_K1Z_YMM_YMMM256 for VGF2P8MULB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8MULB_ZMM_K1Z_ZMM_ZMMM512 for VGF2P8MULB {
+form EVEX_VGF2P8MULB_ZMM_K1Z_ZMM_ZMMM512 for VGF2P8MULB_EVEX {
     decoder "EVEX_Vgf2p8mulb_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
@@ -356,7 +371,7 @@ form EVEX_VGF2P8MULB_ZMM_K1Z_ZMM_ZMMM512 for VGF2P8MULB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8AFFINEQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEQB {
+form EVEX_VGF2P8AFFINEQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEQB_EVEX {
     decoder "EVEX_Vgf2p8affineqb_xmm_k1z_xmm_xmmm128b64_imm8";
     family evex;
     modes(32, 64);
@@ -371,7 +386,7 @@ form EVEX_VGF2P8AFFINEQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEQB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8AFFINEQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEQB {
+form EVEX_VGF2P8AFFINEQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEQB_EVEX {
     decoder "EVEX_Vgf2p8affineqb_ymm_k1z_ymm_ymmm256b64_imm8";
     family evex;
     modes(32, 64);
@@ -386,7 +401,7 @@ form EVEX_VGF2P8AFFINEQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEQB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8AFFINEQB_ZMM_K1Z_ZMM_ZMMM512B64_IMM8 for VGF2P8AFFINEQB {
+form EVEX_VGF2P8AFFINEQB_ZMM_K1Z_ZMM_ZMMM512B64_IMM8 for VGF2P8AFFINEQB_EVEX {
     decoder "EVEX_Vgf2p8affineqb_zmm_k1z_zmm_zmmm512b64_imm8";
     family evex;
     modes(32, 64);
@@ -401,7 +416,7 @@ form EVEX_VGF2P8AFFINEQB_ZMM_K1Z_ZMM_ZMMM512B64_IMM8 for VGF2P8AFFINEQB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8AFFINEINVQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEINVQB {
+form EVEX_VGF2P8AFFINEINVQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEINVQB_EVEX {
     decoder "EVEX_Vgf2p8affineinvqb_xmm_k1z_xmm_xmmm128b64_imm8";
     family evex;
     modes(32, 64);
@@ -416,7 +431,7 @@ form EVEX_VGF2P8AFFINEINVQB_XMM_K1Z_XMM_XMMM128B64_IMM8 for VGF2P8AFFINEINVQB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8AFFINEINVQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEINVQB {
+form EVEX_VGF2P8AFFINEINVQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEINVQB_EVEX {
     decoder "EVEX_Vgf2p8affineinvqb_ymm_k1z_ymm_ymmm256b64_imm8";
     family evex;
     modes(32, 64);
@@ -431,7 +446,7 @@ form EVEX_VGF2P8AFFINEINVQB_YMM_K1Z_YMM_YMMM256B64_IMM8 for VGF2P8AFFINEINVQB {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VGF2P8AFFINEINVQB_ZMM_K1Z_ZMM_ZMMM512B64_IMM8 for VGF2P8AFFINEINVQB {
+form EVEX_VGF2P8AFFINEINVQB_ZMM_K1Z_ZMM_ZMMM512B64_IMM8 for VGF2P8AFFINEINVQB_EVEX {
     decoder "EVEX_Vgf2p8affineinvqb_zmm_k1z_zmm_zmmm512b64_imm8";
     family evex;
     modes(32, 64);

@@ -1,0 +1,72 @@
+language asem 1.0;
+module x86.apx_imul;
+import "apx_activation.asem";
+import "integer_arithmetic.asem";
+
+fragment apx_imul_product(lhs: value, rhs: value, zero_upper: const, update_flags: const) {
+    let wide = binop mul_wide_s(lhs, rhs) : bits<dst_width>;
+    let product = snapshot(wide) : bits<dst_width_x2>;
+    let result = trunc(product) : bits<dst_width>;
+    static if zero_upper {
+        expand write_apx_zero_upper(result);
+    } else {
+        write operand 0 <- result;
+    }
+
+    static if update_flags {
+        let round_trip = sext(result) : bits<dst_width_x2>;
+        let overflowed = cmp ne(product, round_trip);
+        flags {
+            carry    <- overflowed;
+            overflow <- overflowed;
+            rest     <- preserve;
+        }
+
+        expand apx_multiply_result_flags(result);
+    }
+}
+
+// Intel APX rev. 9 §6.24. AF uses ND to select a separate destination.
+template apx_imul_rm(ndd: width, update_flags: width) {
+    expand require_apx();
+    let active = const 1 : bits<1>;
+    static if ndd {
+        static if operand_is_memory(2) {
+            expand check_apx_memory_operand(2, active);
+        }
+        let lhs = read operand 1 : bits<dst_width>;
+        let rhs = read operand 2 : bits<dst_width>;
+    } else {
+        static if operand_is_memory(1) {
+            expand check_apx_memory_operand(1, active);
+        }
+        let lhs = read operand 0 : bits<dst_width>;
+        let rhs = read operand 1 : bits<dst_width>;
+    }
+    expand apx_imul_product(lhs, rhs, ndd, update_flags);
+    finish fallthrough;
+}
+
+// 69/6B already have a separate destination. ND selects ZU and the decoder
+// sign-extends the immediate to the arithmetic width.
+template apx_imul_imm(zero_upper: width, update_flags: width) {
+    expand require_apx();
+    static if operand_is_memory(1) {
+        let active = const 1 : bits<1>;
+        expand check_apx_memory_operand(1, active);
+    }
+    let lhs = read operand 1 : bits<dst_width>;
+    let rhs = read operand 2 : bits<dst_width>;
+    expand apx_imul_product(lhs, rhs, zero_upper, update_flags);
+    finish fallthrough;
+}
+
+program APX_IMUL route "APX_IMUL" = apx_imul_rm(0, 1);
+program APX_IMUL_NDD route "APX_IMUL_NDD" = apx_imul_rm(1, 1);
+program APX_IMUL_NF route "APX_IMUL_NF" = apx_imul_rm(0, 0);
+program APX_IMUL_NDD_NF route "APX_IMUL_NDD_NF" = apx_imul_rm(1, 0);
+
+program APX_IMUL_IMM route "APX_IMUL_IMM" = apx_imul_imm(0, 1);
+program APX_IMUL_IMM_ZU route "APX_IMUL_IMM_ZU" = apx_imul_imm(1, 1);
+program APX_IMUL_IMM_NF route "APX_IMUL_IMM_NF" = apx_imul_imm(0, 0);
+program APX_IMUL_IMM_ZU_NF route "APX_IMUL_IMM_ZU_NF" = apx_imul_imm(1, 0);

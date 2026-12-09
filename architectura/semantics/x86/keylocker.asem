@@ -1,167 +1,87 @@
 language asem 1.0;
 module x86.keylocker;
+import "registers.asem";
+import "keylocker_setup.asem";
+import "privilege.asem";
+import "system_misc_remaining.asem";
 
-// Intel Key Locker: LOADIWKEY, ENCODEKEY128/256, and the AES*KL family.
-//
-// Every one of these depends on IWKey -- the internal wrapping key loaded by
-// LOADIWKEY, which software can never read back. It is not neutral machine
-// state and cannot be, which is the point of the feature: the AES round keys
-// exist only inside a wrapped handle, and the hardware refuses to unwrap one
-// whose restrictions do not match the current context. A dataflow model would
-// have to invent the key to produce a result.
-//
-// So each route is a structured opaque boundary. What is *not* opaque is the
-// flag contract, which these instructions specify precisely and which a clobber
-// list cannot express:
-//
-//   * AES*KL and LOADIWKEY put their entire architectural result in ZF --
-//     aesenc128kl.pdf: "ZF is set to 0 if the operation succeeded and set to 1
-//     if the operation failed due to a handle violation" -- and clear the other
-//     five (OF, SF, AF, PF, CF) to 0. A flag left unwritten reads as preserved,
-//     which is the opposite of what these do.
-//   * ENCODEKEY128/256 clear all six: "All arithmetic flags (OF, SF, ZF, AF,
-//     PF, CF) are cleared to 0", so for them ZF is a known 0 rather than a
-//     status bit.
-//
-// The wide forms and ENCODEKEY also write XMM0-7, which the register contract
-// declares rather than leaving to a clobber list.
-//
-// These rows previously resolved through `Pattern::Native`, where the handler
-// emitted a volatile intrinsic with an ad-hoc clobber vector. The behaviour is
-// the same; what changes is that the contract is now declared and checked, and
-// the routes are admitted for lift instead of refused.
+fault KEYLOCKER_NM = "#NM" trigger undefined class fault;
 
-// LOADIWKEY installs IWKey from XMM0 (key metadata) and its two explicit
-// operands. Nothing readable comes back; ZF reports whether it succeeded.
-opaque intrinsic loadiwkey_state {
-    identity: "x86.loadiwkey";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, value);
-    outputs: (value unknown);
-    registers: (all_registers read);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
+// Intel SDM Vol. 2A, LOADIWKEY, ENCODEKEY and AES*KL. Query the same
+// platform CPUID state used by CPUID without executing that instruction.
+fragment keylocker_require_enabled(aeskle: const, wide: const) -> (restrictions, load_options) {
+    let cr4 = read reg CR4 : bits<64>;
+    let cr0 = read reg CR0 : bits<64>;
+    let enabled = binop and(cr4[CR4.KL], cr4[CR4.OSFXSR]) : bits<1>;
+    let disabled = unop not(enabled) : bits<1>;
+    let unavailable = binop or(disabled, cr0[CR0.EM]) : bits<1>;
+    fault UD when unavailable;
+
+    let structured = const 7 : bits<32>;
+    let subleaf = const 0 : bits<32>;
+    opaque (feat_a, feat_b, feat_c, feat_d) = cpuid_state(structured, subleaf) : bits<32>;
+    let no_keylocker = unop not(feat_c[23:23]) : bits<1>;
+    fault UD when no_keylocker;
+    let leaf = const 0x19 : bits<32>;
+    opaque (key_a, key_b, key_c, key_d) = cpuid_state(leaf, subleaf) : bits<32>;
+    static if aeskle {
+        let no_aeskle = unop not(key_b[0:0]) : bits<1>;
+        fault UD when no_aeskle;
+        static if wide {
+            let no_wide = unop not(key_b[2:2]) : bits<1>;
+            fault UD when no_wide;
+        }
+    }
+
+    let task_switched = cr0[CR0.TS];
+    fault KEYLOCKER_NM when task_switched;
+    let restrictions = key_a[2:0];
+    let load_options = key_c[1:0];
 }
 
 template loadiwkey() {
-    let low = read operand 0 : bits<128>;
-    let high = read operand 1 : bits<128>;
-    opaque (status) = loadiwkey_state(low, high) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
+    expand keylocker_require_enabled(0, 0) -> (_restrictions, load_options);
+    expand keylocker_load_iwkey(load_options);
     finish fallthrough;
-}
-// ENCODEKEY128 wraps the key currently in XMM0-1 into a handle written
-// across XMM0-2, and returns the handle's restrictions in the
-// destination GPR. The remaining XMM registers up to 7 are zeroed.
-opaque intrinsic encodekey128_state {
-    identity: "x86.encodekey128";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value);
-    outputs: (value unknown);
-    registers: (all_registers conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
 }
 
-template encodekey128() {
-    let restrictions = read operand 1 : bits<32>;
-    opaque (handle_status) = encodekey128_state(restrictions) : bits<32>;
-    write operand 0 <- handle_status;
-    // "All arithmetic flags (OF, SF, ZF, AF, PF, CF) are cleared to 0."
-    let zero = const 0 : bits<1>;
-    write flag zero <- zero;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
+template encodekey(wide: width) {
+    expand keylocker_require_enabled(1, 0) -> (restrictions, _load_options);
+    expand keylocker_encode_key(wide, restrictions);
     finish fallthrough;
-}
-// ENCODEKEY256 wraps the key currently in XMM0-1 into a handle written
-// across XMM0-3, and returns the handle's restrictions in the
-// destination GPR. The remaining XMM registers up to 7 are zeroed.
-opaque intrinsic encodekey256_state {
-    identity: "x86.encodekey256";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value);
-    outputs: (value unknown);
-    registers: (all_registers conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
 }
 
-template encodekey256() {
-    let restrictions = read operand 1 : bits<32>;
-    opaque (handle_status) = encodekey256_state(restrictions) : bits<32>;
-    write operand 0 <- handle_status;
-    // "All arithmetic flags (OF, SF, ZF, AF, PF, CF) are cleared to 0."
-    let zero = const 0 : bits<1>;
-    write flag zero <- zero;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
+// Intel Key Locker Specification §1.4 and Appendix A.3.1. The memory
+// operand contains the AAD in its first 16 bytes.
+fragment keylocker_handle_rejected(aad: bits<128>, kind: const, direction_bit: const) -> (rejected) {
+    let reserved_hi = cmp ne(aad[127:28], (const 0 : bits<100>));
+    let reserved_lo = cmp ne(aad[23:3], (const 0 : bits<21>));
+    let reserved = binop or(reserved_hi, reserved_lo) : bits<1>;
+    let wrong_keysize = cmp ne(aad[27:24], (const kind : bits<4>));
+    let direction_mask = const direction_bit : bits<3>;
+    let direction = binop and(aad[2:0], direction_mask) : bits<3>;
+    let direction_denied = cmp ne(direction, (const 0 : bits<3>));
+    let (nonprivileged) = outside_ring0();
+    let privilege_denied = binop and(aad[0:0], nonprivileged) : bits<1>;
+    let invalid = binop or(reserved, wrong_keysize) : bits<1>;
+    let denied = binop or(direction_denied, privilege_denied) : bits<1>;
+    let rejected = binop or(invalid, denied) : bits<1>;
 }
-// AESENC128KL decrypts the handle, and on success replaces the
-// destination with the AES result. On a handle violation the destination is
-// left alone and ZF is set.
+
+// The provider receives the loaded handle, its public rejection predicate,
+// and the AES blocks. A rejected handle requires no protected computation.
+// Otherwise the provider authenticates the handle with IWKey and supplies
+// the result blocks and failure bit. On failure the blocks are ignored.
+
 opaque intrinsic aesenc128kl_state {
     identity: "x86.aesenc128kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, address);
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value);
     outputs: (value unknown, value unknown);
-    registers: (all_registers read);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -169,81 +89,22 @@ opaque intrinsic aesenc128kl_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
-template aesenc128kl() {
-    let data = read operand 0 : bits<128>;
-    let handle = effective_address operand 1;
-    opaque (result, status) = aesenc128kl_state(data, handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    write operand 0 <- result;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
-}
-// AESENC256KL decrypts the handle, and on success replaces the
-// destination with the AES result. On a handle violation the destination is
-// left alone and ZF is set.
-opaque intrinsic aesenc256kl_state {
-    identity: "x86.aesenc256kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, address);
-    outputs: (value unknown, value unknown);
-    registers: (all_registers read);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-template aesenc256kl() {
-    let data = read operand 0 : bits<128>;
-    let handle = effective_address operand 1;
-    opaque (result, status) = aesenc256kl_state(data, handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    write operand 0 <- result;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
-}
-// AESDEC128KL decrypts the handle, and on success replaces the
-// destination with the AES result. On a handle violation the destination is
-// left alone and ZF is set.
 opaque intrinsic aesdec128kl_state {
     identity: "x86.aesdec128kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, address);
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value);
     outputs: (value unknown, value unknown);
-    registers: (all_registers read);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -251,40 +112,45 @@ opaque intrinsic aesdec128kl_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
-template aesdec128kl() {
-    let data = read operand 0 : bits<128>;
-    let handle = effective_address operand 1;
-    opaque (result, status) = aesdec128kl_state(data, handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    write operand 0 <- result;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
+opaque intrinsic aesenc256kl_state {
+    identity: "x86.aesenc256kl";
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: (value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
 }
-// AESDEC256KL decrypts the handle, and on success replaces the
-// destination with the AES result. On a handle violation the destination is
-// left alone and ZF is set.
+
 opaque intrinsic aesdec256kl_state {
     identity: "x86.aesdec256kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, address);
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value);
     outputs: (value unknown, value unknown);
-    registers: (all_registers read);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -292,40 +158,22 @@ opaque intrinsic aesdec256kl_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
-template aesdec256kl() {
-    let data = read operand 0 : bits<128>;
-    let handle = effective_address operand 1;
-    opaque (result, status) = aesdec256kl_state(data, handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    write operand 0 <- result;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
-}
-// AESENCWIDE128KL operates on XMM0-7 in place; the handle is its only
-// explicit operand, so the register file update is declared rather than
-// carried by an operand.
 opaque intrinsic aesencwide128kl_state {
     identity: "x86.aesencwide128kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (address);
-    outputs: (value unknown);
-    registers: (all_registers conservative_clobber);
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value, value, value, value, value, value, value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -333,77 +181,22 @@ opaque intrinsic aesencwide128kl_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
-template aesencwide128kl() {
-    let handle = effective_address operand 0;
-    opaque (status) = aesencwide128kl_state(handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
-}
-// AESENCWIDE256KL operates on XMM0-7 in place; the handle is its only
-// explicit operand, so the register file update is declared rather than
-// carried by an operand.
-opaque intrinsic aesencwide256kl_state {
-    identity: "x86.aesencwide256kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (address);
-    outputs: (value unknown);
-    registers: (all_registers conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: true;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-template aesencwide256kl() {
-    let handle = effective_address operand 0;
-    opaque (status) = aesencwide256kl_state(handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
-}
-// AESDECWIDE128KL operates on XMM0-7 in place; the handle is its only
-// explicit operand, so the register file update is declared rather than
-// carried by an operand.
 opaque intrinsic aesdecwide128kl_state {
     identity: "x86.aesdecwide128kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (address);
-    outputs: (value unknown);
-    registers: (all_registers conservative_clobber);
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value, value, value, value, value, value, value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -411,38 +204,45 @@ opaque intrinsic aesdecwide128kl_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
-template aesdecwide128kl() {
-    let handle = effective_address operand 0;
-    opaque (status) = aesdecwide128kl_state(handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
-    finish fallthrough;
+opaque intrinsic aesencwide256kl_state {
+    identity: "x86.aesencwide256kl";
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value, value, value, value, value, value, value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
 }
-// AESDECWIDE256KL operates on XMM0-7 in place; the handle is its only
-// explicit operand, so the register file update is declared rather than
-// carried by an operand.
+
 opaque intrinsic aesdecwide256kl_state {
     identity: "x86.aesdecwide256kl";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (address);
-    outputs: (value unknown);
-    registers: (all_registers conservative_clobber);
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value, value, value, value, value, value, value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -450,52 +250,86 @@ opaque intrinsic aesdecwide256kl_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, registers, flags, faults, ordering);
+        facets: (external, ordering);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
-template aesdecwide256kl() {
-    let handle = effective_address operand 0;
-    opaque (status) = aesdecwide256kl_state(handle) : bits<128>;
-    let failed = trunc(status) : bits<1>;
-    let zero = const 0 : bits<1>;
-    write flag zero <- failed;
-    write flag carry <- zero;
-    write flag overflow <- zero;
-    write flag sign <- zero;
-    write flag aux_carry <- zero;
-    write flag parity <- zero;
+template keylocker_block<CRYPT: opaque>(handle_bits: width, kind: width, direction_bit: width) {
+    expand keylocker_require_enabled(1, 0) -> (_restrictions, _load_options);
+    let handle = read operand 1 : bits<handle_bits>;
+    let aad = trunc(handle) : bits<128>;
+    expand keylocker_handle_rejected(aad, kind, direction_bit) -> (rejected);
+    let block = read operand 0 : bits<128>;
+    opaque (result, status) = CRYPT(handle, rejected, block) : bits<128>;
+    let failed = binop or(rejected, status[0:0]) : bits<1>;
+    let success = unop not(failed) : bits<1>;
+    when success {
+        write decoded operand 0 <- result : bits<128> parent bits<512> preserve;
+    }
+    expand keylocker_setup_flags(failed);
     finish fallthrough;
 }
 
-program LOADIWKEY       route "LOADIWKEY"       = loadiwkey();
-program ENCODEKEY128    route "ENCODEKEY128"    = encodekey128();
-program ENCODEKEY256    route "ENCODEKEY256"    = encodekey256();
-program AESENC128KL     route "AESENC128KL"     = aesenc128kl();
-program AESDEC128KL     route "AESDEC128KL"     = aesdec128kl();
-program AESENC256KL     route "AESENC256KL"     = aesenc256kl();
-program AESDEC256KL     route "AESDEC256KL"     = aesdec256kl();
-program AESENCWIDE128KL route "AESENCWIDE128KL" = aesencwide128kl();
-program AESDECWIDE128KL route "AESDECWIDE128KL" = aesdecwide128kl();
-program AESENCWIDE256KL route "AESENCWIDE256KL" = aesencwide256kl();
-program AESDECWIDE256KL route "AESDECWIDE256KL" = aesdecwide256kl();
+template keylocker_wide<CRYPT: opaque>(handle_bits: width, kind: width, direction_bit: width) {
+    expand keylocker_require_enabled(1, 1) -> (_restrictions, _load_options);
+    let handle = read operand 0 : bits<handle_bits>;
+    let aad = trunc(handle) : bits<128>;
+    expand keylocker_handle_rejected(aad, kind, direction_bit) -> (rejected);
+    let block0 = read reg VEC0 : bits<128>;
+    let block1 = read reg VEC1 : bits<128>;
+    let block2 = read reg VEC2 : bits<128>;
+    let block3 = read reg VEC3 : bits<128>;
+    let block4 = read reg VEC4 : bits<128>;
+    let block5 = read reg VEC5 : bits<128>;
+    let block6 = read reg VEC6 : bits<128>;
+    let block7 = read reg VEC7 : bits<128>;
+    opaque (result0, result1, result2, result3, result4, result5, result6, result7, status) =
+        CRYPT(handle, rejected, block0, block1, block2, block3, block4, block5, block6, block7) : bits<128>;
+    let failed = binop or(rejected, status[0:0]) : bits<1>;
+    let success = unop not(failed) : bits<1>;
+    when success {
+        write reg VEC0 <- result0 : bits<128>;
+        write reg VEC1 <- result1 : bits<128>;
+        write reg VEC2 <- result2 : bits<128>;
+        write reg VEC3 <- result3 : bits<128>;
+        write reg VEC4 <- result4 : bits<128>;
+        write reg VEC5 <- result5 : bits<128>;
+        write reg VEC6 <- result6 : bits<128>;
+        write reg VEC7 <- result7 : bits<128>;
+    }
+    expand keylocker_setup_flags(failed);
+    finish fallthrough;
+}
 
-// LOADIWKEY and ENCODEKEY take register operands; the AES*KL forms take their
-// wrapped handle from memory -- 384 bits for the 128-bit keys, 512 for the
-// 256-bit ones. The wide forms have no explicit destination: XMM0-7 are the
-// destination, declared as implicit state.
+program LOADIWKEY route "LOADIWKEY" = loadiwkey();
+program ENCODEKEY128 route "ENCODEKEY128" = encodekey(0);
+program ENCODEKEY256 route "ENCODEKEY256" = encodekey(1);
+program AESENC128KL route "AESENC128KL" = keylocker_block<aesenc128kl_state>(384, 0, 2);
+program AESDEC128KL route "AESDEC128KL" = keylocker_block<aesdec128kl_state>(384, 0, 4);
+program AESENC256KL route "AESENC256KL" = keylocker_block<aesenc256kl_state>(512, 1, 2);
+program AESDEC256KL route "AESDEC256KL" = keylocker_block<aesdec256kl_state>(512, 1, 4);
+program AESENCWIDE128KL route "AESENCWIDE128KL" = keylocker_wide<aesencwide128kl_state>(384, 0, 2);
+program AESDECWIDE128KL route "AESDECWIDE128KL" = keylocker_wide<aesdecwide128kl_state>(384, 0, 4);
+program AESENCWIDE256KL route "AESENCWIDE256KL" = keylocker_wide<aesencwide256kl_state>(512, 1, 2);
+program AESDECWIDE256KL route "AESDECWIDE256KL" = keylocker_wide<aesdecwide256kl_state>(512, 1, 4);
+
 form LOADIWKEY_XMM_XMM for LOADIWKEY {
     decoder "Loadiwkey_xmm_xmm";
     family legacy;
     modes(16, 32, 64);
     features(kl);
     lowering crypto;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     operand 0 read reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
-    implicit "XMM0" reg read vector : bits<128>;
+    implicit "RAX" reg read gpr : bits<32>;
+    implicit "VEC0" reg read vector : bits<128>;
     implicit "IWKEY" state write;
     implicit "ZF" flag write : bits<1>;
     implicit "CF" flag write : bits<1>;
@@ -508,12 +342,19 @@ form ENCODEKEY128_R32_R32 for ENCODEKEY128 {
     decoder "Encodekey128_r32_r32";
     family legacy;
     modes(16, 32, 64);
-    features(kl);
+    features(kl, aeskle);
     lowering crypto;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg gpr : bits<32>;
     implicit "IWKEY" state read;
-    implicit "XMM0_7" reg read_write vector : bits<128>;
+    implicit "VEC0" reg read_write vector : bits<128>;
+    implicit "VEC1" reg write vector : bits<128>;
+    implicit "VEC2" reg write vector : bits<128>;
+    implicit "VEC4" reg write vector : bits<128>;
+    implicit "VEC5" reg write vector : bits<128>;
+    implicit "VEC6" reg write vector : bits<128>;
     implicit "ZF" flag write : bits<1>;
     implicit "CF" flag write : bits<1>;
     implicit "OF" flag write : bits<1>;
@@ -525,12 +366,20 @@ form ENCODEKEY256_R32_R32 for ENCODEKEY256 {
     decoder "Encodekey256_r32_r32";
     family legacy;
     modes(16, 32, 64);
-    features(kl);
+    features(kl, aeskle);
     lowering crypto;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg gpr : bits<32>;
     implicit "IWKEY" state read;
-    implicit "XMM0_7" reg read_write vector : bits<128>;
+    implicit "VEC0" reg read_write vector : bits<128>;
+    implicit "VEC1" reg read_write vector : bits<128>;
+    implicit "VEC2" reg write vector : bits<128>;
+    implicit "VEC3" reg write vector : bits<128>;
+    implicit "VEC4" reg write vector : bits<128>;
+    implicit "VEC5" reg write vector : bits<128>;
+    implicit "VEC6" reg write vector : bits<128>;
     implicit "ZF" flag write : bits<1>;
     implicit "CF" flag write : bits<1>;
     implicit "OF" flag write : bits<1>;
@@ -542,9 +391,13 @@ form AESENC128KL_XMM_M384 for AESENC128KL {
     decoder "Aesenc128kl_xmm_m384";
     family legacy;
     modes(16, 32, 64);
-    features(kl);
+    features(kl, aeskle);
     lowering crypto;
-    operand 0 read_write reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    operand 0 read_write reg vector : bits<128> parent bits<512> preserve;
     operand 1 read mem any : bits<384>;
     implicit "IWKEY" state read;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -559,9 +412,13 @@ form AESENC256KL_XMM_M512 for AESENC256KL {
     decoder "Aesenc256kl_xmm_m512";
     family legacy;
     modes(16, 32, 64);
-    features(kl);
+    features(kl, aeskle);
     lowering crypto;
-    operand 0 read_write reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    operand 0 read_write reg vector : bits<128> parent bits<512> preserve;
     operand 1 read mem any : bits<512>;
     implicit "IWKEY" state read;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -576,9 +433,13 @@ form AESDEC128KL_XMM_M384 for AESDEC128KL {
     decoder "Aesdec128kl_xmm_m384";
     family legacy;
     modes(16, 32, 64);
-    features(kl);
+    features(kl, aeskle);
     lowering crypto;
-    operand 0 read_write reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    operand 0 read_write reg vector : bits<128> parent bits<512> preserve;
     operand 1 read mem any : bits<384>;
     implicit "IWKEY" state read;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -593,9 +454,13 @@ form AESDEC256KL_XMM_M512 for AESDEC256KL {
     decoder "Aesdec256kl_xmm_m512";
     family legacy;
     modes(16, 32, 64);
-    features(kl);
+    features(kl, aeskle);
     lowering crypto;
-    operand 0 read_write reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    operand 0 read_write reg vector : bits<128> parent bits<512> preserve;
     operand 1 read mem any : bits<512>;
     implicit "IWKEY" state read;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -610,11 +475,22 @@ form AESENCWIDE128KL_M384 for AESENCWIDE128KL {
     decoder "Aesencwide128kl_m384";
     family legacy;
     modes(16, 32, 64);
-    features(kl_wide);
+    features(kl, aeskle, kl_wide);
     lowering crypto;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     operand 0 read mem any : bits<384>;
     implicit "IWKEY" state read;
-    implicit "XMM0_7" reg read_write vector : bits<128>;
+    implicit "VEC0" reg read_write vector : bits<128>;
+    implicit "VEC1" reg read_write vector : bits<128>;
+    implicit "VEC2" reg read_write vector : bits<128>;
+    implicit "VEC3" reg read_write vector : bits<128>;
+    implicit "VEC4" reg read_write vector : bits<128>;
+    implicit "VEC5" reg read_write vector : bits<128>;
+    implicit "VEC6" reg read_write vector : bits<128>;
+    implicit "VEC7" reg read_write vector : bits<128>;
     memory operand 0 read may_fault may_alias nonatomic;
     implicit "ZF" flag write : bits<1>;
     implicit "CF" flag write : bits<1>;
@@ -627,11 +503,22 @@ form AESENCWIDE256KL_M512 for AESENCWIDE256KL {
     decoder "Aesencwide256kl_m512";
     family legacy;
     modes(16, 32, 64);
-    features(kl_wide);
+    features(kl, aeskle, kl_wide);
     lowering crypto;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     operand 0 read mem any : bits<512>;
     implicit "IWKEY" state read;
-    implicit "XMM0_7" reg read_write vector : bits<128>;
+    implicit "VEC0" reg read_write vector : bits<128>;
+    implicit "VEC1" reg read_write vector : bits<128>;
+    implicit "VEC2" reg read_write vector : bits<128>;
+    implicit "VEC3" reg read_write vector : bits<128>;
+    implicit "VEC4" reg read_write vector : bits<128>;
+    implicit "VEC5" reg read_write vector : bits<128>;
+    implicit "VEC6" reg read_write vector : bits<128>;
+    implicit "VEC7" reg read_write vector : bits<128>;
     memory operand 0 read may_fault may_alias nonatomic;
     implicit "ZF" flag write : bits<1>;
     implicit "CF" flag write : bits<1>;
@@ -644,11 +531,22 @@ form AESDECWIDE128KL_M384 for AESDECWIDE128KL {
     decoder "Aesdecwide128kl_m384";
     family legacy;
     modes(16, 32, 64);
-    features(kl_wide);
+    features(kl, aeskle, kl_wide);
     lowering crypto;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     operand 0 read mem any : bits<384>;
     implicit "IWKEY" state read;
-    implicit "XMM0_7" reg read_write vector : bits<128>;
+    implicit "VEC0" reg read_write vector : bits<128>;
+    implicit "VEC1" reg read_write vector : bits<128>;
+    implicit "VEC2" reg read_write vector : bits<128>;
+    implicit "VEC3" reg read_write vector : bits<128>;
+    implicit "VEC4" reg read_write vector : bits<128>;
+    implicit "VEC5" reg read_write vector : bits<128>;
+    implicit "VEC6" reg read_write vector : bits<128>;
+    implicit "VEC7" reg read_write vector : bits<128>;
     memory operand 0 read may_fault may_alias nonatomic;
     implicit "ZF" flag write : bits<1>;
     implicit "CF" flag write : bits<1>;
@@ -661,11 +559,22 @@ form AESDECWIDE256KL_M512 for AESDECWIDE256KL {
     decoder "Aesdecwide256kl_m512";
     family legacy;
     modes(16, 32, 64);
-    features(kl_wide);
+    features(kl, aeskle, kl_wide);
     lowering crypto;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     operand 0 read mem any : bits<512>;
     implicit "IWKEY" state read;
-    implicit "XMM0_7" reg read_write vector : bits<128>;
+    implicit "VEC0" reg read_write vector : bits<128>;
+    implicit "VEC1" reg read_write vector : bits<128>;
+    implicit "VEC2" reg read_write vector : bits<128>;
+    implicit "VEC3" reg read_write vector : bits<128>;
+    implicit "VEC4" reg read_write vector : bits<128>;
+    implicit "VEC5" reg read_write vector : bits<128>;
+    implicit "VEC6" reg read_write vector : bits<128>;
+    implicit "VEC7" reg read_write vector : bits<128>;
     memory operand 0 read may_fault may_alias nonatomic;
     implicit "ZF" flag write : bits<1>;
     implicit "CF" flag write : bits<1>;

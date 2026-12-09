@@ -176,7 +176,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn masked_blends_match_handwritten_streams() {
-    let unit = load_unit();
+    let path = repo_root().join("architectura/semantics/x86/avx512_blend_broadcast.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx512_blend_broadcast.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
     let expected = [
         ("VBLENDMPS", 32, 5),
         ("VBLENDMPD", 64, 6),

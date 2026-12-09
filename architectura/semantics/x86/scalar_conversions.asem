@@ -1,10 +1,14 @@
 language asem 1.0;
 module x86.scalar_conversions;
+import "avx_activation.asem";
 import "mxcsr.asem";
+import "packed_conversions.asem";
 
 // Scalar FP/integer conversions. Explicit rounding operands retain the x86
 // distinction between MXCSR, truncation, and EVEX embedded rounding.
 
+// Complete precision status before writing the destination. Embedded rounding
+// suppresses exceptions, and converting a 32-bit integer to double is exact.
 template sse_int_to_fp_32() {
     let old = read operand 0 : bits<128>;
     let integer = read operand 1 : bits<operand_width(1)>;
@@ -18,13 +22,8 @@ template sse_int_to_fp_32() {
         let raised = binop or(raised, step) : bits<32>;
     }
     let result = vec_insert(old, converted, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -45,12 +44,7 @@ template sse_int_to_fp_64() {
             let converted = int_to_fp_ex signed(integer) : bits<64> round(control_reg MXCSR) status(step);
             let raised = binop or(raised, step) : bits<32>;
         }
-        static if suppresses_all_exceptions {
-            // `{sae}` — and `{er}`, which implies it — raise no exception
-            // and leave the sticky flags alone.
-        } else {
-            expand accumulate_mxcsr_status(raised);
-        }
+        expand complete_mxcsr_status(raised);
     } else {
         let converted = int_to_fp signed(integer) : bits<64>;
     }
@@ -72,13 +66,8 @@ template vex_int_to_fp_32() {
         let raised = binop or(raised, step) : bits<32>;
     }
     let result = vec_insert(upper, converted, 0);
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(128, 1);
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -99,12 +88,7 @@ template vex_int_to_fp_64() {
             let converted = int_to_fp_ex signed(integer) : bits<64> round(control_reg MXCSR) status(step);
             let raised = binop or(raised, step) : bits<32>;
         }
-        static if suppresses_all_exceptions {
-            // `{sae}` — and `{er}`, which implies it — raise no exception
-            // and leave the sticky flags alone.
-        } else {
-            expand accumulate_mxcsr_status(raised);
-        }
+        expand complete_mxcsr_status(raised);
     } else {
         let converted = int_to_fp signed(integer) : bits<64>;
     }
@@ -126,13 +110,8 @@ template vex_unsigned_int_to_fp_32() {
         let raised = binop or(raised, step) : bits<32>;
     }
     let result = vec_insert(upper, converted, 0);
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(128, 1);
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -153,12 +132,7 @@ template vex_unsigned_int_to_fp_64() {
             let converted = int_to_fp_ex unsigned(integer) : bits<64> round(control_reg MXCSR) status(step);
             let raised = binop or(raised, step) : bits<32>;
         }
-        static if suppresses_all_exceptions {
-            // `{sae}` — and `{er}`, which implies it — raise no exception
-            // and leave the sticky flags alone.
-        } else {
-            expand accumulate_mxcsr_status(raised);
-        }
+        expand complete_mxcsr_status(raised);
     } else {
         let converted = int_to_fp unsigned(integer) : bits<64>;
     }
@@ -171,6 +145,9 @@ template vex_unsigned_int_to_fp_64() {
 // (Intel SDM Vol. 2, CVTSS2SI, CVTTSS2SI and their other-width counterparts).
 // A subnormal source with DAZ clear can raise precision without raising DE.
 template fp_to_signed_mxcsr(from: width, flushes: width) {
+    static if eq(from, 16) {
+        expand avx_require_state(1);
+    }
     let source = read operand 1 : bits<128>;
     let scalar = vec_extract(source, 0) : bits<from>;
     let raised = const 0 : bits<32>;
@@ -208,6 +185,9 @@ template fp_to_signed_mxcsr(from: width, flushes: width) {
 // so there is no `{er}` arm. Every encoding converts toward zero; `{sae}`
 // only suppresses the exception fold below.
 template fp_to_signed_zero(from: width, mant_bits: width, flushes: width) {
+    static if eq(from, 16) {
+        expand avx_require_state(1);
+    }
     let source = read operand 1 : bits<128>;
     let scalar = vec_extract(source, 0) : bits<from>;
     static if flushes {
@@ -221,6 +201,9 @@ template fp_to_signed_zero(from: width, mant_bits: width, flushes: width) {
 }
 
 template fp_to_unsigned_mxcsr(from: width, flushes: width) {
+    static if eq(from, 16) {
+        expand avx_require_state(1);
+    }
     let source = read operand 1 : bits<128>;
     let scalar = vec_extract(source, 0) : bits<from>;
     let raised = const 0 : bits<32>;
@@ -248,6 +231,9 @@ template fp_to_unsigned_mxcsr(from: width, flushes: width) {
 // DAZ is flushed explicitly here too, and EVEX.b is `{sae}` only; see
 // `fp_to_signed_zero`.
 template fp_to_unsigned_zero(from: width, mant_bits: width, flushes: width) {
+    static if eq(from, 16) {
+        expand avx_require_state(1);
+    }
     let source = read operand 1 : bits<128>;
     let scalar = vec_extract(source, 0) : bits<from>;
     static if flushes {
@@ -272,33 +258,20 @@ template sse_fp_to_fp_exact(from: width, to: width, mant_bits: width) {
     // SIMD Floating-Point Exceptions: Invalid, Denormal).
     let converted = fp_convert(scalar) from bits<from> to bits<to> daz(MXCSR) status(raised);
     let result = vec_insert(old, converted, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
-template sse_fp_to_fp_round(from: width, to: width) {
+template sse_fp_to_fp_round(from: width) {
     let old = read operand 0 : bits<128>;
     let source = read operand 1 : bits<128>;
     let scalar = vec_extract(source, 0) : bits<from>;
-    let raised = const 0 : bits<32>;
-    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
-    // exception and leaves MXCSR sticky flags alone, while still honoring
-    // MXCSR.DAZ and MXCSR.FTZ.
-    static if has_embedded_rounding {
-        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(embedded, control_reg MXCSR);
-    } else {
-        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-    }
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    let (converted, raised) = narrow_binary64_to_binary32(scalar, underflow_masked, flush_subnormals);
     let result = vec_insert(old, converted, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
@@ -325,11 +298,7 @@ template vex_fp_to_fp_exact(from: width, to: width, mant_bits: width) {
     let converted = fp_convert(scalar) from bits<from> to bits<to> daz(MXCSR) status(step);
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
-    static if suppresses_all_exceptions {
-        // VCVTSS2SD carries `{sae}`.
-    } else {
-        expand accumulate_mxcsr_status(raised);
-    }
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<to>;
@@ -360,16 +329,8 @@ template vex_fp_to_fp_round(from: width, to: width) {
         let source = read operand 2 : bits<128>;
         let scalar = vec_extract(source, 0) : bits<from>;
     }
-    let raised = const 0 : bits<32>;
-    // EVEX.b static rounding implies SAE, so the `{er}` arm raises no
-    // exception and leaves MXCSR sticky flags alone, while still honoring
-    // MXCSR.DAZ and MXCSR.FTZ.
-    static if has_embedded_rounding {
-        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(embedded, control_reg MXCSR);
-    } else {
-        let converted = fp_convert_ex(scalar) from bits<from> to bits<to> round(control_reg MXCSR) status(step);
-        let raised = binop or(raised, step) : bits<32>;
-    }
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    let (converted, step) = narrow_binary64_to_binary32(scalar, underflow_masked, flush_subnormals);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<to>;
@@ -382,21 +343,15 @@ template vex_fp_to_fp_round(from: width, to: width) {
         let selected = snapshot(converted) : bits<to>;
     }
     let result = vec_insert(upper, selected, 0);
+    let quiet = const 0 : bits<32>;
+    let raised = select(active, step, quiet);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    static if suppresses_all_exceptions {
-        // `{sae}` — and `{er}`, which implies it — raise no exception
-        // and leave the sticky flags alone.
-    } else {
-        // A masked-off lane 0 is not converted, so it raises nothing.
-        let quiet = const 0 : bits<32>;
-        let raised = select(active, raised, quiet);
-        expand accumulate_mxcsr_status(raised);
-    }
     finish fallthrough;
 }
 
 program CVTSS2SD route "CVTSS2SD" = sse_fp_to_fp_exact(32, 64, 23);
-program CVTSD2SS route "CVTSD2SS" = sse_fp_to_fp_round(64, 32);
+program CVTSD2SS route "CVTSD2SS" = sse_fp_to_fp_round(64);
 program VCVTSS2SD route "VCVTSS2SD" = vex_fp_to_fp_exact(32, 64, 23);
 program VCVTSD2SS route "VCVTSD2SS" = vex_fp_to_fp_round(64, 32);
 
@@ -441,6 +396,7 @@ form CVTSS2SD_XMM_XMMM32 for CVTSS2SD {
     // MXCSR: the conversion is exact so it reads no rounding control, but an
     // sNaN or subnormal operand still accumulates into the sticky flags.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CVTSD2SS_XMM_XMMM64 for CVTSD2SS {
     decoder "Cvtsd2ss_xmm_xmmm64";
@@ -453,6 +409,7 @@ form CVTSD2SS_XMM_XMMM64 for CVTSD2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CVTSI2SS_XMM_RM32 for CVTSI2SS {
     decoder "Cvtsi2ss_xmm_rm32";
@@ -465,6 +422,7 @@ form CVTSI2SS_XMM_RM32 for CVTSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CVTSI2SS_XMM_RM64 for CVTSI2SS {
     decoder "Cvtsi2ss_xmm_rm64";
@@ -477,6 +435,7 @@ form CVTSI2SS_XMM_RM64 for CVTSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CVTSI2SD_XMM_RM32 for CVTSI2SD {
     decoder "Cvtsi2sd_xmm_rm32";
@@ -498,6 +457,7 @@ form CVTSI2SD_XMM_RM64 for CVTSI2SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTSS2SD_XMM_XMM_XMMM32 for VCVTSS2SD {
     decoder "VEX_Vcvtss2sd_xmm_xmm_xmmm32";
@@ -511,6 +471,7 @@ form VCVTSS2SD_XMM_XMM_XMMM32 for VCVTSS2SD {
     // MXCSR: the conversion is exact so it reads no rounding control, but an
     // sNaN or subnormal operand still accumulates into the sticky flags.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTSD2SS_XMM_XMM_XMMM64 for VCVTSD2SS {
     decoder "VEX_Vcvtsd2ss_xmm_xmm_xmmm64";
@@ -524,6 +485,7 @@ form VCVTSD2SS_XMM_XMM_XMMM64 for VCVTSD2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTSI2SS_XMM_XMM_RM32 for VCVTSI2SS {
     decoder "VEX_Vcvtsi2ss_xmm_xmm_rm32";
@@ -537,6 +499,7 @@ form VCVTSI2SS_XMM_XMM_RM32 for VCVTSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTSI2SS_XMM_XMM_RM64 for VCVTSI2SS {
     decoder "VEX_Vcvtsi2ss_xmm_xmm_rm64";
@@ -550,6 +513,7 @@ form VCVTSI2SS_XMM_XMM_RM64 for VCVTSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCVTSI2SD_XMM_XMM_RM32 for VCVTSI2SD {
     decoder "VEX_Vcvtsi2sd_xmm_xmm_rm32";
@@ -573,6 +537,7 @@ form VCVTSI2SD_XMM_XMM_RM64 for VCVTSI2SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CVTSS2SI_R32_XMMM32 for CVTSS2SI {
     decoder "Cvtss2si_r32_xmmm32";
@@ -797,6 +762,7 @@ form EVEX_VCVTSI2SS_XMM_XMM_RM32_ER for VCVTSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EVEX_VCVTSI2SS_XMM_XMM_RM64_ER for VCVTSI2SS {
     decoder "EVEX_Vcvtsi2ss_xmm_xmm_rm64_er";
@@ -813,6 +779,7 @@ form EVEX_VCVTSI2SS_XMM_XMM_RM64_ER for VCVTSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EVEX_VCVTUSI2SS_XMM_XMM_RM32_ER for VCVTUSI2SS {
     decoder "EVEX_Vcvtusi2ss_xmm_xmm_rm32_er";
@@ -829,6 +796,7 @@ form EVEX_VCVTUSI2SS_XMM_XMM_RM32_ER for VCVTUSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EVEX_VCVTUSI2SS_XMM_XMM_RM64_ER for VCVTUSI2SS {
     decoder "EVEX_Vcvtusi2ss_xmm_xmm_rm64_er";
@@ -845,6 +813,7 @@ form EVEX_VCVTUSI2SS_XMM_XMM_RM64_ER for VCVTUSI2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EVEX_VCVTSI2SD_XMM_XMM_RM32_ER for VCVTSI2SD {
     decoder "EVEX_Vcvtsi2sd_xmm_xmm_rm32_er";
@@ -873,6 +842,7 @@ form EVEX_VCVTSI2SD_XMM_XMM_RM64_ER for VCVTSI2SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EVEX_VCVTUSI2SD_XMM_XMM_RM32_ER for VCVTUSI2SD {
     decoder "EVEX_Vcvtusi2sd_xmm_xmm_rm32_er";
@@ -901,6 +871,7 @@ form EVEX_VCVTUSI2SD_XMM_XMM_RM64_ER for VCVTUSI2SD {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EVEX_VCVTSS2SI_R32_XMMM32_ER for VCVTSS2SI {
     decoder "EVEX_Vcvtss2si_r32_xmmm32_er";
@@ -1278,6 +1249,7 @@ form EVEX_VCVTSS2SD_XMM_K1Z_XMM_XMMM32_SAE for VCVTSS2SD {
     // MXCSR: the conversion is exact so it reads no rounding control, but an
     // sNaN or subnormal operand still accumulates into the sticky flags.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EVEX_VCVTSD2SS_XMM_K1Z_XMM_XMMM64_ER for VCVTSD2SS {
     decoder "EVEX_Vcvtsd2ss_xmm_k1z_xmm_xmmm64_er";
@@ -1295,4 +1267,5 @@ form EVEX_VCVTSD2SS_XMM_K1Z_XMM_XMMM64_ER for VCVTSD2SS {
     // MXCSR.RC is this program's rounding source; a form catalog that omits it
     // describes an instruction with no architectural-state dependency.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }

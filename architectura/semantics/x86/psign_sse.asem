@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.psign_sse;
+import "avx_activation.asem";
 
 // PSIGN{B,W,D} and VPSIGN{B,W,D}: apply the sign of the second source to
 // the corresponding lane of the first source. This mirrors the handwritten
@@ -7,6 +8,8 @@ module x86.psign_sse;
 // eleven-slot allocation and plain writeback for both SSE and VEX routes.
 
 template psign_sse(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src_a = read operand 0 : bits<128>;
     let src_b = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -26,6 +29,7 @@ template psign_sse(elem_bits: width, lane_count: width) {
 }
 
 template psign_avx(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(0);
     let src_a = read operand 1 : bits<operand_width(0)>;
     let src_b = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -60,6 +64,11 @@ form PSIGNB_XMM_XMMM128 for PSIGNB {
     lowering signed_scale;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form PSIGNW_XMM_XMMM128 for PSIGNW {
     decoder "Psignw_xmm_xmmm128";
@@ -69,6 +78,11 @@ form PSIGNW_XMM_XMMM128 for PSIGNW {
     lowering signed_scale;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form PSIGND_XMM_XMMM128 for PSIGND {
     decoder "Psignd_xmm_xmmm128";
@@ -78,6 +92,11 @@ form PSIGND_XMM_XMMM128 for PSIGND {
     lowering signed_scale;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VPSIGNB_XMM_XMM_XMMM128 for VPSIGNB {
     decoder "VEX_Vpsignb_xmm_xmm_xmmm128";
@@ -88,6 +107,12 @@ form VPSIGNB_XMM_XMM_XMMM128 for VPSIGNB {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSIGNW_XMM_XMM_XMMM128 for VPSIGNW {
     decoder "VEX_Vpsignw_xmm_xmm_xmmm128";
@@ -98,6 +123,12 @@ form VPSIGNW_XMM_XMM_XMMM128 for VPSIGNW {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSIGND_XMM_XMM_XMMM128 for VPSIGND {
     decoder "VEX_Vpsignd_xmm_xmm_xmmm128";
@@ -108,6 +139,12 @@ form VPSIGND_XMM_XMM_XMMM128 for VPSIGND {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSIGNB_YMM_YMM_YMMM256 for VPSIGNB {
     decoder "VEX_Vpsignb_ymm_ymm_ymmm256";
@@ -118,6 +155,12 @@ form VPSIGNB_YMM_YMM_YMMM256 for VPSIGNB {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSIGNW_YMM_YMM_YMMM256 for VPSIGNW {
     decoder "VEX_Vpsignw_ymm_ymm_ymmm256";
@@ -128,6 +171,12 @@ form VPSIGNW_YMM_YMM_YMMM256 for VPSIGNW {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSIGND_YMM_YMM_YMMM256 for VPSIGND {
     decoder "VEX_Vpsignd_ymm_ymm_ymmm256";
@@ -138,4 +187,10 @@ form VPSIGND_YMM_YMM_YMMM256 for VPSIGND {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

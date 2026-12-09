@@ -63,7 +63,7 @@ fn vsqrtp_binds_ieee_status_into_mxcsr() {
         ),
     )
     .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
-    assert_eq!(unit.programs.len(), 2);
+    assert_eq!(unit.programs.len(), 4);
     for program in &unit.programs {
         let mut bound = false;
         let mut writes = false;

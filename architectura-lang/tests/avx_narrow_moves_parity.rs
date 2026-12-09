@@ -12,6 +12,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -559,12 +561,12 @@ fn assert_route(
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_narrow_moves.asem"))
-            .expect("read avx_narrow_moves.asem");
-    let generated = architectura_lang::compile_to_rust("avx_narrow_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_narrow_moves.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_narrow_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_narrow_moves.asem");
+    let loader = architectura_lang::FileLoader::new("avx_narrow_moves.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_narrow_moves.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_narrow_moves.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -573,12 +575,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn every_route_matches_the_handwritten_narrowing_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_narrow_moves.asem"))
-            .expect("read avx_narrow_moves.asem");
-    let unit = architectura_lang::compile("avx_narrow_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_narrow_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_narrow_moves.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, src_eb, dst_eb, log2_src, dst_bytes) in [
         ("VPMOVWB", 16, 8, 4, 1),

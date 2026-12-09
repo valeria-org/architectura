@@ -145,13 +145,19 @@ impl LlvmEmitter {
         request: &MemoryAccessRequest,
         error: MemoryLoweringError,
         args: &[LLVMValueRef],
+        writeback_on_failure: bool,
     ) -> (LLVMValueRef, LLVMValueRef) {
         unsafe {
             let tag = self.diagnose_memory(MemoryOperation::AtomicCompareExchange, request, error);
+            let operation = if writeback_on_failure {
+                "atomic.cmpxchg.writeback"
+            } else {
+                "atomic.cmpxchg"
+            };
             // Low `data_width_bits` are the old value and the high bit is success.
             let bits = request.data_width_bits;
             let packed = self.guest_service_call(
-                &format!("atomic.cmpxchg.{tag}"),
+                &format!("{operation}.{tag}"),
                 args,
                 Some(bits.saturating_add(1)),
             );

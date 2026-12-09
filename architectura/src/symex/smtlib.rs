@@ -2205,8 +2205,10 @@ mod tests {
     fn x86_instruction_equivalence_and_smtlib2_export() {
         use crate::ir::{BasicBlock, BlockId, Function, Terminator};
         use crate::lifter::Lifter;
-        use crate::symex::{build_symbolic_program, execute, ExecutionConfig};
-        use architectura_core::RegisterRole;
+        use crate::symex::{build_symbolic_program, execute, ExecutionConfig, PathExit};
+        use architectura_core::{ChoiceId, ChoiceKey, ChoiceScope, RegisterRole};
+
+        const LOGIC_CLEARS_AUXILIARY_CARRY: ChoiceKey = ChoiceKey(8733);
 
         let lifter = Lifter::x86_64().unwrap();
         let build_obligation = |bytes: &[u8]| -> ProofObligation {
@@ -2221,8 +2223,31 @@ mod tests {
             func.mark_complete().unwrap();
 
             let mut prog = build_symbolic_program(&func, lifter.manifest()).unwrap();
-            let report = execute(&mut prog, &ExecutionConfig::default(), &HashMap::new());
+            let arena = prog.arena();
+            let clears_auxiliary_carry = (0..arena.choice_count())
+                .filter_map(|index| arena.choice_expr(ChoiceId(u32::try_from(index).unwrap())))
+                .find(|&choice| {
+                    let request = arena.choice_spec(choice).unwrap().unwrap().request;
+                    request.scope == ChoiceScope::MachineProfile
+                        && request.correlation == Some(LOGIC_CLEARS_AUXILIARY_CARRY)
+                });
+            let mut bindings = HashMap::new();
+            if let Some(choice) = clears_auxiliary_carry {
+                // Leave the selected machine profile symbolic so the RAX
+                // proof covers both values of the logical AF policy.
+                let selected = prog
+                    .arena_mut()
+                    .named_symbol("x86.logic_clears_auxiliary_carry", 1)
+                    .unwrap();
+                bindings.insert(choice, selected);
+            }
+            let report = execute(&mut prog, &ExecutionConfig::default(), &bindings);
             assert_eq!(report.paths.len(), 1);
+            assert!(
+                matches!(report.paths[0].exit, PathExit::Return { target: None }),
+                "{bytes:02x?}: {:?}",
+                report.paths[0].exit
+            );
             ProofObligation::from_program_path(
                 &prog,
                 &report.paths[0],
@@ -2268,8 +2293,8 @@ mod tests {
             ObligationEquivOutcome::Inequivalent { .. }
         ));
 
-        // xor eax, eax (31 c0) vs sub eax, eax (29 c0): equivalent on RAX,
-        // inequivalent on AF (unspecified vs 0).
+        // xor eax, eax (31 c0) vs sub eax, eax (29 c0): equivalent on RAX
+        // for every profile. AF can differ on the unspecified profile.
         let xor_obl = build_obligation(&[0x31, 0xc0]);
         let sub_obl = build_obligation(&[0x29, 0xc0]);
         let rax_only = vec![ProofOutputKind::Register {

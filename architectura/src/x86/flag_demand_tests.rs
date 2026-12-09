@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 
 use crate::record::{ActionRecorder, SemanticAction, ValueRef};
 use architectura_core::{
-    infer_flag_effects_for_insn, lookup, BinaryMode, DecodeContext, Decoder, EnabledFeatures, Flag,
-    FlagDemand, FlagEffects, InsnView, LiftCtx, NoDecodeState, NoState, ResourceLimits, SemEntry,
-    SemProgram,
+    infer_flag_effects_for_insn, lookup, BinaryMode, ChoiceKind, DecodeContext, Decoder,
+    EnabledFeatures, Flag, FlagDemand, FlagEffects, InsnView, LiftCtx, NoDecodeState, NoState,
+    ResourceLimits, SemEntry, SemProgram,
 };
 
 use crate::x86::decode::{sem_index, IcedX86Decoder};
@@ -163,7 +163,9 @@ fn written_flags(actions: &[SemanticAction]) -> Vec<Flag> {
     actions
         .iter()
         .filter_map(|action| match action {
-            SemanticAction::WriteReg { reg, .. } => X86_MANIFEST.flag_model.flag_of(*reg),
+            SemanticAction::WriteReg { reg, .. } | SemanticAction::WriteRegCond { reg, .. } => {
+                X86_MANIFEST.flag_model.flag_of(*reg)
+            }
             _ => None,
         })
         .collect()
@@ -218,6 +220,7 @@ fn writes_register(actions: &[SemanticAction], cid: u32) -> bool {
 fn flag_value(actions: &[SemanticAction], flag: Flag) -> Option<ValueRef> {
     actions.iter().rev().find_map(|action| match action {
         SemanticAction::WriteReg { reg, value, .. }
+        | SemanticAction::WriteRegCond { reg, value, .. }
             if X86_MANIFEST.flag_model.flag_of(*reg) == Some(flag) =>
         {
             Some(value.clone())
@@ -522,40 +525,42 @@ fn undefined_flags_choose_a_value_only_when_demanded() {
     let choices = |actions: &[SemanticAction]| {
         actions
             .iter()
-            .filter(|action| matches!(action, SemanticAction::Choice { .. }))
-            .count()
+            .filter_map(|action| match action {
+                SemanticAction::Choice { spec } => Some(spec.request.kind),
+                _ => None,
+            })
+            .fold((0, 0), |(unspecified, profiles), kind| match kind {
+                ChoiceKind::Unspecified => (unspecified + 1, profiles),
+                ChoiceKind::ImplementationDefined => (unspecified, profiles + 1),
+                other => panic!("unexpected flag choice: {other:?}"),
+            })
     };
-    // AND leaves AF undefined: the shared engine gives it an `unspecified`
-    // choice, and that choice exists only when AF is demanded.
+    // AND uses an unspecified AF and a machine-profile guard for the
+    // optional AF clear. Skipping AF removes both writes and both choices.
     let full = lift(AND_RAX_RBX, FlagDemand::ALL);
-    assert_eq!(choices(&full), 1);
+    assert_eq!(choices(&full), (1, 1));
     let without_aux = lift(AND_RAX_RBX, FlagDemand::ALL.without(Flag::AuxCarry));
-    assert_eq!(choices(&without_aux), 0);
+    assert_eq!(choices(&without_aux), (0, 0));
     assert!(!written_flags(&without_aux).contains(&Flag::AuxCarry));
     let only_aux = lift(AND_RAX_RBX, FlagDemand::only(Flag::AuxCarry));
-    assert_eq!(choices(&only_aux), 1);
-    assert_eq!(written_flags(&only_aux), vec![Flag::AuxCarry]);
+    assert_eq!(choices(&only_aux), (1, 1));
     assert_eq!(
-        expr(&only_aux, &flag_value(&only_aux, Flag::AuxCarry).unwrap()),
-        expr(&full, &flag_value(&full, Flag::AuxCarry).unwrap())
+        written_flags(&only_aux),
+        vec![Flag::AuxCarry, Flag::AuxCarry]
     );
+    assert_subsequence_modulo_renaming(&only_aux, &full);
 
-    // DIV leaves all six status flags undefined through an authored program
-    // (`Choice` then `WriteFlag` per flag). Demand suppresses the writes, and
-    // the interpreter's dead-slot elimination skips the `Choice` micro-ops
-    // that fed only the suppressed writes; the divide's fault stays.
+    // DIV has two profile choices and one unspecified value per demanded flag.
+    // Demand narrows both the generic writes and Zen-specific writes. The
+    // remaining writes share the profile choices, and the divide's fault stays.
     let full = lift(DIV_RBX, FlagDemand::ALL);
-    assert_eq!(choices(&full), 6);
-    assert_eq!(written_flags(&full).len(), 6);
+    assert_eq!(choices(&full), (6, 2));
+    assert_eq!(written_flags(&full).len(), 10);
     let only_zero = lift(DIV_RBX, FlagDemand::only(Flag::Zero));
-    assert_eq!(choices(&only_zero), 1);
-    assert_eq!(written_flags(&only_zero), vec![Flag::Zero]);
+    assert_eq!(choices(&only_zero), (1, 2));
+    assert_eq!(written_flags(&only_zero), vec![Flag::Zero, Flag::Zero]);
     assert!(faults(&only_zero) >= 1);
     assert_eq!(faults(&only_zero), faults(&full));
-    assert_eq!(
-        expr(&only_zero, &flag_value(&only_zero, Flag::Zero).unwrap()),
-        expr(&full, &flag_value(&full, Flag::Zero).unwrap())
-    );
     assert_subsequence_modulo_renaming(&only_zero, &full);
 }
 
@@ -786,7 +791,12 @@ fn dead_slot_elimination_never_drops_effects() {
     let stores = |actions: &[SemanticAction]| {
         actions
             .iter()
-            .filter(|action| matches!(action, SemanticAction::Store { .. }))
+            .filter(|action| {
+                matches!(
+                    action,
+                    SemanticAction::Store { .. } | SemanticAction::StoreCond { .. }
+                )
+            })
             .count()
     };
     // The memory form's load and store are effects whatever the flags.
@@ -835,8 +845,6 @@ fn a_shift_by_a_non_zero_immediate_reads_no_flag() {
         SHR_MEM_RAX_3,
         SHL_EAX_3,
         SAR_EAX_3,
-        ROL_EAX_3,
-        ROR_EAX_3,
         SHLD_EAX_EBX_3,
         SHRD_EAX_EBX_3,
     ] {
@@ -847,6 +855,16 @@ fn a_shift_by_a_non_zero_immediate_reads_no_flag() {
     }
     assert_eq!(flag_effects(SHR_EAX_3).writes, by_cl.writes);
     assert_eq!(flag_effects(SHR_EAX_3).always_defined, by_cl.always_defined);
+
+    // The Intel first-step profile preserves OF for multi-bit immediate
+    // rotates. The other available profiles can write it.
+    for bytes in [ROL_EAX_3, ROR_EAX_3] {
+        let effects = flag_effects(bytes);
+        assert!(!effects.unbounded, "{bytes:02x?}: {effects:?}");
+        assert_eq!(effects.reads, FlagDemand::only(Flag::Overflow));
+        assert!(effects.writes.contains(Flag::Carry));
+        assert!(effects.writes.contains(Flag::Overflow));
+    }
 }
 
 #[test]

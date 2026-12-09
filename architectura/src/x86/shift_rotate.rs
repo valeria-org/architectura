@@ -159,7 +159,8 @@ mod tests {
             }
             ValueRef::Choice(spec) => {
                 let bits = spec.request.bits;
-                (if high_choices { mask(bits) } else { 0 }, bits)
+                let vary = high_choices && spec.request.kind == ChoiceKind::Unspecified;
+                (if vary { mask(bits) } else { 0 }, bits)
             }
         }
     }
@@ -241,6 +242,7 @@ mod tests {
                 SemanticAction::UnOp { dst, op, a, bits } => {
                     let (input, _) = value_of(a, &temps, &inputs, high_choices);
                     let result = match op {
+                        architectura_core::UnOp::Not => !input,
                         architectura_core::UnOp::Popcnt => {
                             u128::from((input & mask(*bits)).count_ones())
                         }
@@ -295,6 +297,15 @@ mod tests {
                 SemanticAction::WriteReg { reg, value, .. } => {
                     let (value, _) = value_of(value, &temps, &inputs, high_choices);
                     outputs.insert(reg.id, (value & mask(reg.bits), reg.bits));
+                }
+                SemanticAction::WriteRegCond {
+                    reg, value, cond, ..
+                } => {
+                    let (cond, _) = value_of(cond, &temps, &inputs, high_choices);
+                    if cond != 0 {
+                        let (value, _) = value_of(value, &temps, &inputs, high_choices);
+                        outputs.insert(reg.id, (value & mask(reg.bits), reg.bits));
+                    }
                 }
                 other => panic!("unexpected shift-test action: {other:?}"),
             }
@@ -769,15 +780,35 @@ mod tests {
                     _ => None,
                 })
                 .collect();
+            let (unspecified, profiles): (Vec<_>, Vec<_>) = choices
+                .into_iter()
+                .partition(|request| request.kind == ChoiceKind::Unspecified);
             assert!(
-                !choices.is_empty(),
+                !unspecified.is_empty(),
                 "{mnemonic} must expose undefined outputs as choices"
             );
-            assert!(choices.iter().all(|request| {
+            assert!(unspecified.iter().all(|request| {
                 request.kind == ChoiceKind::Unspecified
                     && request.scope == ChoiceScope::ProducedValue
                     && request.correlation.is_none()
             }));
+            let expected_keys: &[u64] = match mnemonic {
+                "SHL" | "SAL" | "SHR" | "SAR" => &[8715, 8726],
+                "SHLD" | "SHRD" => &[8723],
+                "ROL" | "ROR" => &[8722],
+                "RCL" | "RCR" => &[8725],
+                _ => unreachable!(),
+            };
+            let mut keys: Vec<_> = profiles
+                .into_iter()
+                .map(|request| {
+                    assert_eq!(request.kind, ChoiceKind::ImplementationDefined);
+                    assert_eq!(request.scope, ChoiceScope::MachineProfile);
+                    request.correlation.expect("profile choice key").0
+                })
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys.as_slice(), expected_keys, "{mnemonic}");
             assert!(crate::x86::programs::program_for(mnemonic).is_some());
         }
     }

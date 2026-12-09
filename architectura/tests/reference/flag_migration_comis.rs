@@ -12,8 +12,8 @@
 //! it would have forced the bug to stay. It is replaced here by an oracle that
 //! pins the *current* program directly to Intel's documented EFLAGS results.
 //!
-//! These read 128-bit XMM operands and compare the scalar element, so
-//! `VectorShape` drives them. They also need `HostFpEnvironment` (supplied by
+//! These compare scalar elements from XMM operands, so `VectorShape` drives
+//! them. They also need `HostFpEnvironment` (supplied by
 //! `execute_vector`): `archsem-ref` deliberately refuses to evaluate FP, and
 //! without a host hook every input produced the same non-result — an earlier
 //! attempt had eight green tests that proved nothing, caught only by the

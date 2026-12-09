@@ -1,29 +1,33 @@
 language asem 1.0;
 module x86.plain_moves;
+import "avx_activation.asem";
 
-// Plain whole-register moves: the source is read from operand 1 at the
-// instruction's operand width and written unchanged to operand 0.
-//
-// The MOVNT*/VMOVNT* routes used to share this template. They are not plain
-// moves: a non-temporal access is weakly ordered, and a typed load/store
-// micro-op asserts the ordering guarantee they lack. They now live in
-// `non_temporal.asem` as structured opaque boundaries.
-template plain_move() {
+// Whole-register moves use the encoding's state checks before touching
+// either operand. For aligned forms the decoder supplies the alignment
+// requirement, applied on first use of the memory operand.
+// LDDQU/VLDDQU describe the bytes copied to the destination. Intel allows
+// implementations to fetch up to twice that width internally (SDM Vol. 2A).
+template plain_move(vex: width) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+    }
     let src = read operand 1 : bits<operand_width(0)>;
     write operand 0 <- src;
     finish fallthrough;
 }
 
-program MOVAPS route "MOVAPS" = plain_move();
-program VMOVDQA route "VMOVDQA" = plain_move();
-program MOVUPS route "MOVUPS" = plain_move();
-program MOVUPD route "MOVUPD" = plain_move();
-program MOVAPD route "MOVAPD" = plain_move();
-program MOVDQA route "MOVDQA" = plain_move();
-program MOVDQU route "MOVDQU" = plain_move();
-program LDDQU route "LDDQU" = plain_move();
-program VMOVDQU route "VMOVDQU" = plain_move();
-program VLDDQU route "VLDDQU" = plain_move();
+program MOVAPS route "MOVAPS" = plain_move(0);
+program MOVUPS route "MOVUPS" = plain_move(0);
+program MOVUPD route "MOVUPD" = plain_move(0);
+program MOVAPD route "MOVAPD" = plain_move(0);
+program MOVDQA route "MOVDQA" = plain_move(0);
+program MOVDQU route "MOVDQU" = plain_move(0);
+program LDDQU route "LDDQU" = plain_move(0);
+program VMOVDQA route "VMOVDQA" = plain_move(1);
+program VMOVDQU route "VMOVDQU" = plain_move(1);
+program VLDDQU route "VLDDQU" = plain_move(1);
 
 // Legacy 128-bit MOVAPS forms.  The load and store encodings are distinct
 // machine forms and retain their decoded operand orientation here.
@@ -31,18 +35,28 @@ form MOVAPS_XMM_XMMM128 for MOVAPS {
     decoder "Movaps_xmm_xmmm128";
     family legacy;
     modes(16, 32, 64);
+    features(sse);
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form MOVAPS_XMMM128_XMM for MOVAPS {
     decoder "Movaps_xmmm128_xmm";
     family legacy;
     modes(16, 32, 64);
+    features(sse);
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 // EVEX/legacy/VEX realizations completing decoder-identity coverage.
@@ -54,6 +68,10 @@ form MOVUPS_XMM_XMMM128 for MOVUPS {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVUPD_XMM_XMMM128 for MOVUPD {
     decoder "Movupd_xmm_xmmm128";
@@ -63,6 +81,10 @@ form MOVUPD_XMM_XMMM128 for MOVUPD {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVUPS_XMMM128_XMM for MOVUPS {
     decoder "Movups_xmmm128_xmm";
@@ -72,6 +94,10 @@ form MOVUPS_XMMM128_XMM for MOVUPS {
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVUPD_XMMM128_XMM for MOVUPD {
     decoder "Movupd_xmmm128_xmm";
@@ -81,6 +107,10 @@ form MOVUPD_XMMM128_XMM for MOVUPD {
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVAPD_XMM_XMMM128 for MOVAPD {
     decoder "Movapd_xmm_xmmm128";
@@ -90,6 +120,10 @@ form MOVAPD_XMM_XMMM128 for MOVAPD {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVAPD_XMMM128_XMM for MOVAPD {
     decoder "Movapd_xmmm128_xmm";
@@ -99,6 +133,10 @@ form MOVAPD_XMMM128_XMM for MOVAPD {
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVDQA_XMM_XMMM128 for MOVDQA {
     decoder "Movdqa_xmm_xmmm128";
@@ -108,6 +146,10 @@ form MOVDQA_XMM_XMMM128 for MOVDQA {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMOVDQA_XMM_XMMM128 for VMOVDQA {
     decoder "VEX_Vmovdqa_xmm_xmmm128";
@@ -117,6 +159,12 @@ form VMOVDQA_XMM_XMMM128 for VMOVDQA {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVDQA_YMM_YMMM256 for VMOVDQA {
     decoder "VEX_Vmovdqa_ymm_ymmm256";
@@ -126,6 +174,12 @@ form VMOVDQA_YMM_YMMM256 for VMOVDQA {
     lowering copy;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVDQU_XMM_XMMM128 for MOVDQU {
     decoder "Movdqu_xmm_xmmm128";
@@ -135,6 +189,10 @@ form MOVDQU_XMM_XMMM128 for MOVDQU {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMOVDQU_XMM_XMMM128 for VMOVDQU {
     decoder "VEX_Vmovdqu_xmm_xmmm128";
@@ -144,6 +202,12 @@ form VMOVDQU_XMM_XMMM128 for VMOVDQU {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVDQU_YMM_YMMM256 for VMOVDQU {
     decoder "VEX_Vmovdqu_ymm_ymmm256";
@@ -153,6 +217,12 @@ form VMOVDQU_YMM_YMMM256 for VMOVDQU {
     lowering copy;
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVDQA_XMMM128_XMM for MOVDQA {
     decoder "Movdqa_xmmm128_xmm";
@@ -162,6 +232,10 @@ form MOVDQA_XMMM128_XMM for MOVDQA {
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMOVDQA_XMMM128_XMM for VMOVDQA {
     decoder "VEX_Vmovdqa_xmmm128_xmm";
@@ -171,6 +245,12 @@ form VMOVDQA_XMMM128_XMM for VMOVDQA {
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVDQA_YMMM256_YMM for VMOVDQA {
     decoder "VEX_Vmovdqa_ymmm256_ymm";
@@ -180,6 +260,12 @@ form VMOVDQA_YMMM256_YMM for VMOVDQA {
     lowering copy;
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVDQU_XMMM128_XMM for MOVDQU {
     decoder "Movdqu_xmmm128_xmm";
@@ -189,6 +275,10 @@ form MOVDQU_XMMM128_XMM for MOVDQU {
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMOVDQU_XMMM128_XMM for VMOVDQU {
     decoder "VEX_Vmovdqu_xmmm128_xmm";
@@ -198,6 +288,12 @@ form VMOVDQU_XMMM128_XMM for VMOVDQU {
     lowering copy;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVDQU_YMMM256_YMM for VMOVDQU {
     decoder "VEX_Vmovdqu_ymmm256_ymm";
@@ -207,6 +303,12 @@ form VMOVDQU_YMMM256_YMM for VMOVDQU {
     lowering copy;
     operand 0 write rm vector : bits<256>;
     operand 1 read reg vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form LDDQU_XMM_M128 for LDDQU {
     decoder "Lddqu_xmm_m128";
@@ -216,6 +318,10 @@ form LDDQU_XMM_M128 for LDDQU {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read mem any : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VLDDQU_XMM_M128 for VLDDQU {
     decoder "VEX_Vlddqu_xmm_m128";
@@ -225,6 +331,12 @@ form VLDDQU_XMM_M128 for VLDDQU {
     lowering copy;
     operand 0 write reg vector : bits<128>;
     operand 1 read mem any : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VLDDQU_YMM_M256 for VLDDQU {
     decoder "VEX_Vlddqu_ymm_m256";
@@ -234,4 +346,10 @@ form VLDDQU_YMM_M256 for VLDDQU {
     lowering copy;
     operand 0 write reg vector : bits<256>;
     operand 1 read mem any : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

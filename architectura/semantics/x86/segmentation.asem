@@ -33,10 +33,9 @@ import "choices.asem";
 
 // ── LAR / LSL: load access rights or segment limit ───────────────────────────
 //
-// Both produce two results: the descriptor field, and ZF as the accessibility
-// bit. ZF is set when the descriptor is visible and its privilege check passes,
-// and the destination is architecturally unmodified when it is not -- which the
-// opaque destination output covers, since an unknown value subsumes "unchanged".
+// The lookup reports a descriptor field and whether the descriptor is
+// accessible. Only a successful query writes the destination. In 64-bit mode
+// a failed query with a 32-bit destination preserves the upper half too.
 opaque intrinsic lar_descriptor {
     identity: "x86.lar";
     revision: 0;
@@ -83,21 +82,46 @@ opaque intrinsic lsl_descriptor {
     };
 }
 
-template lar() {
-    let selector = read operand 1 : bits<16>;
-    opaque (rights, status) = lar_descriptor(selector) : bits<operand_width(0)>;
+// Selectors 0 through 3 are null. Index zero with TI set still names an
+// LDT descriptor. The source operand is read before this check.
+fragment descriptor_query_status(selector: bits<16>, status: value) -> (ok) {
+    let selector_mask = const 0xfffc : bits<16>;
+    let descriptor = binop and(selector, selector_mask) : bits<16>;
+    let nonnull = cmp ne(descriptor, (const 0 : bits<16>));
     let accessible = trunc(status) : bits<1>;
-    write operand 0 <- rights;
-    write flag zero <- accessible;
-    finish fallthrough;
+    let ok = binop and(nonnull, accessible) : bits<1>;
 }
 
-template lsl() {
+template load_descriptor_result(access_rights: width) {
     let selector = read operand 1 : bits<16>;
-    opaque (limit, status) = lsl_descriptor(selector) : bits<operand_width(0)>;
-    let accessible = trunc(status) : bits<1>;
-    write operand 0 <- limit;
-    write flag zero <- accessible;
+    static if access_rights {
+        opaque (rights, status) = lar_descriptor(selector) : bits<operand_width(0)>;
+        static if operand_width(0) >= 32 {
+            // Leave bits 19:16 to the lookup. AMD returns descriptor bits
+            // there, and Intel leaves them undefined.
+            let mask = const 0x00ff_ff00 : bits<operand_width(0)>;
+        } else {
+            let mask = const 0xff00 : bits<operand_width(0)>;
+        }
+        let value = binop and(rights, mask) : bits<operand_width(0)>;
+    } else {
+        opaque (limit, status) = lsl_descriptor(selector) : bits<operand_width(0)>;
+        static if operand_width(0) >= 64 {
+            let low = trunc(limit) : bits<32>;
+            let value = zext(low) : bits<operand_width(0)>;
+        } else {
+            let value = snapshot(limit) : bits<operand_width(0)>;
+        }
+    }
+    expand descriptor_query_status(selector, status) -> (ok);
+    when ok {
+        static if dst_width_eq(32) {
+            write decoded operand 0 <- value : bits<operand_width(0)> parent bits<64> zero_extend;
+        } else {
+            write decoded operand 0 <- value : bits<operand_width(0)> parent bits<64> preserve;
+        }
+    }
+    write flag zero <- ok;
     finish fallthrough;
 }
 
@@ -156,7 +180,7 @@ opaque intrinsic verw_descriptor {
 template verr() {
     let selector = read operand 0 : bits<16>;
     opaque (status) = verr_descriptor(selector) : bits<16>;
-    let readable = trunc(status) : bits<1>;
+    expand descriptor_query_status(selector, status) -> (readable);
     write flag zero <- readable;
     finish fallthrough;
 }
@@ -164,7 +188,7 @@ template verr() {
 template verw() {
     let selector = read operand 0 : bits<16>;
     opaque (status) = verw_descriptor(selector) : bits<16>;
-    let writable = trunc(status) : bits<1>;
+    expand descriptor_query_status(selector, status) -> (writable);
     write flag zero <- writable;
     finish fallthrough;
 }
@@ -386,8 +410,8 @@ template pop_segment() {
     finish fallthrough;
 }
 
-program LAR      route "LAR"      = lar();
-program LSL      route "LSL"      = lsl();
+program LAR      route "LAR"      = load_descriptor_result(1);
+program LSL      route "LSL"      = load_descriptor_result(0);
 program VERR     route "VERR"     = verr();
 program VERW     route "VERW"     = verw();
 program LFS      route "LFS"      = load_far_pointer_fs();
@@ -408,7 +432,7 @@ form LAR_R16 for LAR {
     family legacy;
     modes(32, 64);
     lowering privileged_system;
-    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
     operand 1 read rm gpr : bits<16>;
     implicit "ZF" flag write : bits<1>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -418,7 +442,7 @@ form LAR_R32 for LAR {
     family legacy;
     modes(32, 64);
     lowering privileged_system;
-    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read rm gpr : bits<32> value truncate to bits<16>;
     alternative operand 1 mem any : bits<16>;
     implicit "ZF" flag write : bits<1>;
@@ -429,7 +453,7 @@ form LAR_R64 for LAR {
     family legacy;
     modes(64);
     lowering privileged_system;
-    operand 0 write reg gpr : bits<64>;
+    operand 0 read_write reg gpr : bits<64>;
     operand 1 read rm gpr : bits<64> value truncate to bits<16>;
     alternative operand 1 mem any : bits<16>;
     implicit "ZF" flag write : bits<1>;
@@ -440,7 +464,7 @@ form LSL_R16 for LSL {
     family legacy;
     modes(32, 64);
     lowering privileged_system;
-    operand 0 write reg gpr : bits<16> parent bits<64> preserve;
+    operand 0 read_write reg gpr : bits<16> parent bits<64> preserve;
     operand 1 read rm gpr : bits<16>;
     implicit "ZF" flag write : bits<1>;
     memory operand 1 read may_fault may_alias nonatomic;
@@ -450,7 +474,7 @@ form LSL_R32 for LSL {
     family legacy;
     modes(32, 64);
     lowering privileged_system;
-    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 0 read_write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read rm gpr : bits<32> value truncate to bits<16>;
     alternative operand 1 mem any : bits<16>;
     implicit "ZF" flag write : bits<1>;
@@ -461,7 +485,7 @@ form LSL_R64 for LSL {
     family legacy;
     modes(64);
     lowering privileged_system;
-    operand 0 write reg gpr : bits<64>;
+    operand 0 read_write reg gpr : bits<64>;
     operand 1 read rm gpr : bits<64> value truncate to bits<16>;
     alternative operand 1 mem any : bits<16>;
     implicit "ZF" flag write : bits<1>;

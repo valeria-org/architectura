@@ -13,14 +13,11 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn opmask_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source_path = root.join("architectura/semantics/x86/opmask.asem");
-
-    let source = std::fs::read_to_string(&source_path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", source_path.display()));
-
-    let generated =
-        architectura_lang::compile_to_rust("opmask.asem", &source).unwrap_or_else(|diagnostics| {
+    let path = repo_root().join("architectura/semantics/x86/opmask.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask.asem");
+    let loader = architectura_lang::FileLoader::new("opmask.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader("opmask.asem", &source, &loader)
+        .unwrap_or_else(|diagnostics| {
             panic!("opmask.asem must compile:\n{}", diagnostics.render())
         });
 
@@ -32,10 +29,16 @@ fn opmask_asem_reproduces_checked_in_module() {
 
 #[test]
 fn every_checked_in_route_is_present_in_source() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/opmask.asem")).unwrap();
-    let unit = architectura_lang::compile("opmask.asem", &source).expect("compiles");
+    let path = repo_root().join("architectura/semantics/x86/opmask.asem");
+    let source = std::fs::read_to_string(&path).expect("read opmask.asem");
+    let loader = architectura_lang::FileLoader::new("opmask.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "opmask.asem",
+        &source,
+        &architectura_lang::RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| panic!("opmask.asem must compile:\n{}", diagnostics.render()));
     let routes: Vec<&str> = unit.programs.iter().map(|p| p.route.as_str()).collect();
     for expected in [
         "KANDB", "KANDW", "KANDD", "KANDNB", "KANDNW", "KANDND", "KORB", "KORW", "KORD", "KXORB",

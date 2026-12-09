@@ -1,0 +1,21 @@
+language asem 1.0;
+module x86.apx_mul_div;
+import "integer_arithmetic.asem";
+
+// Intel APX rev. 9 §3.1.2.3.1 and Table 4.12. These group 3 forms keep
+// their implicit accumulator pair and reserve ND=1. The byte forms use
+// AX for the result, including AH. NF suppresses status changes without
+// affecting the accumulator writes or divide-error checks.
+template apx_imul_one(write_flags: width) {
+    expand imul_one(1, write_flags);
+    finish fallthrough;
+}
+
+program APX_MUL route "APX_MUL" = mul(1, 1);
+program APX_MUL_NF route "APX_MUL_NF" = mul(1, 0);
+program APX_IMUL_ONE route "APX_IMUL_ONE" = apx_imul_one(1);
+program APX_IMUL_ONE_NF route "APX_IMUL_ONE_NF" = apx_imul_one(0);
+program APX_DIV route "APX_DIV" = div(1, 1);
+program APX_DIV_NF route "APX_DIV_NF" = div(1, 0);
+program APX_IDIV route "APX_IDIV" = idiv(1, 1);
+program APX_IDIV_NF route "APX_IDIV_NF" = idiv(1, 0);

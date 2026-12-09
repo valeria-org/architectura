@@ -358,9 +358,12 @@ fn x86_modes_and_failures_have_distinct_statuses() {
     assert_eq!(status, abi::STATUS_DECODE_FAILED, "{message}");
     let (status, _) = long.lift(&[], 0).err().unwrap();
     assert_eq!(status, abi::STATUS_INVALID_ARGUMENT);
-    // rdmsrlist has no admitted semantics.
-    let (status, message) = long.lift(&[0xf2, 0x0f, 0x01, 0xc6], 0).err().unwrap();
-    assert_eq!(status, abi::STATUS_UNSUPPORTED, "{message}");
+    let msr_list = long.lift(&[0xf2, 0x0f, 0x01, 0xc6], 0).unwrap();
+    assert_eq!(unsafe { text(msr_list.info().mnemonic) }, "RDMSRLIST");
+    assert_eq!(
+        unsafe { (*archsem_fragment_control(msr_list.0)).kind },
+        abi::CONTROL_REPEAT
+    );
 
     let mut out = ptr::null_mut();
     let status = unsafe { archsem_lifter_new(99, 0, &mut out, ptr::null_mut()) };
@@ -525,15 +528,15 @@ fn x86_function_with_rep_expands_repeat_blocks() {
 
 #[test]
 fn function_discovery_failure_can_keep_the_partial_snapshot() {
-    // nop ; rdmsrlist (no admitted semantics)
-    let image = [0x90, 0xf2, 0x0f, 0x01, 0xc6];
+    // A valid NOP precedes a truncated two-byte opcode.
+    let image = [0x90, 0x0f];
     let (status, function) = lift_function(abi::ARCH_X86_64, &image, 0x8000, 0);
-    assert_eq!(status, abi::STATUS_UNSUPPORTED);
+    assert_eq!(status, abi::STATUS_DECODE_FAILED);
     assert!(function.is_null());
 
     let (status, function) =
         lift_function(abi::ARCH_X86_64, &image, 0x8000, abi::FUNCTION_KEEP_PARTIAL);
-    assert_eq!(status, abi::STATUS_UNSUPPORTED);
+    assert_eq!(status, abi::STATUS_DECODE_FAILED);
     assert!(!function.is_null());
     assert_eq!(unsafe { archsem_function_is_complete(function) }, 0);
     unsafe { archsem_function_free(function) };

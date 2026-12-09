@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -74,12 +76,15 @@ fn pinsr(dst_op: u8, src_op: u8, imm_op: u8, elem_bits: i64, mask: i64) -> Strin
 
 #[test]
 fn lane_extract_insert_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/lane_extract_insert.asem"))
-            .expect("read lane_extract_insert.asem");
-    let generated = architectura_lang::compile_to_rust("lane_extract_insert.asem", &source)
-        .unwrap_or_else(|d| panic!("lane_extract_insert.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/lane_extract_insert.asem");
+    let source = std::fs::read_to_string(&path).expect("read lane_extract_insert.asem");
+    let loader = architectura_lang::FileLoader::new("lane_extract_insert.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "lane_extract_insert.asem",
+        &source,
+        &loader,
+    )
+    .unwrap_or_else(|d| panic!("lane_extract_insert.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -89,12 +94,9 @@ fn lane_extract_insert_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_expected_lane_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/lane_extract_insert.asem"))
-            .expect("read lane_extract_insert.asem");
-    let unit = architectura_lang::compile("lane_extract_insert.asem", &source)
-        .unwrap_or_else(|d| panic!("lane_extract_insert.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/lane_extract_insert.asem");
+    let source = std::fs::read_to_string(&path).expect("read lane_extract_insert.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, mask) in [
         ("PEXTRB", 8, 15),
@@ -105,6 +107,10 @@ fn each_program_is_the_expected_lane_structure() {
         ("VPEXTRW", 16, 7),
         ("VPEXTRD", 32, 3),
         ("VPEXTRQ", 64, 1),
+        ("VPEXTRB.evex", 8, 15),
+        ("VPEXTRW.evex", 16, 7),
+        ("VPEXTRD.evex", 32, 3),
+        ("VPEXTRQ.evex", 64, 1),
     ] {
         let program = unit
             .programs
@@ -135,6 +141,10 @@ fn each_program_is_the_expected_lane_structure() {
         ("VPINSRW", 16, 7),
         ("VPINSRD", 32, 3),
         ("VPINSRQ", 64, 1),
+        ("VPINSRB.evex", 8, 15),
+        ("VPINSRW.evex", 16, 7),
+        ("VPINSRD.evex", 32, 3),
+        ("VPINSRQ.evex", 64, 1),
     ] {
         let program = unit
             .programs
@@ -145,5 +155,5 @@ fn each_program_is_the_expected_lane_structure() {
         assert_eq!(got, pinsr(1, 2, 3, elem_bits, mask), "{route} mismatch");
     }
 
-    assert_eq!(unit.programs.len(), 16);
+    assert_eq!(unit.programs.len(), 24);
 }

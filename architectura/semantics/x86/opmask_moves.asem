@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.opmask_moves;
+import "avx_activation.asem";
 
 // AVX-512 opmask/vector conversion family. These templates preserve the
 // handwritten vpmov2m!/vpmovm2! streams in archsem-x86/src/programs.rs:
@@ -8,6 +9,7 @@ module x86.opmask_moves;
 // sign-extends it to the destination element width, and inserts the element.
 
 template vpmov2m(elem_bits: width, log2_lanes: width, sign_bit: width) {
+    expand avx_require_state(1);
     let source = read operand 1 : bits<operand_width(1)>;
     let result = const 0 : bits<64>;
     let sign_bit = const sign_bit : bits<elem_bits>;
@@ -24,6 +26,7 @@ template vpmov2m(elem_bits: width, log2_lanes: width, sign_bit: width) {
 }
 
 template vpmovm2(elem_bits: width, log2_lanes: width) {
+    expand avx_require_state(1);
     let mask = read operand 1 : bits<64>;
     let result = const 0 : bits<operand_width(0)>;
     static for lane in 0 .. shr(operand_width(0), log2_lanes) {

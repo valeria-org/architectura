@@ -2,7 +2,7 @@
 
 `archsem-capi` exposes Architectura's lifting, CFG discovery, SSA analysis, concrete execution, and symbolic execution to C and C++ consumers via:
 
-- **C ABI header:** `archsem-capi/include/archsem.h` (ABI version 4, minor version 9)
+- **C ABI header:** `archsem-capi/include/archsem.h` (ABI version 4, minor version 12)
 - **Header-only C++17 wrapper:** `archsem-capi/include/archsem.hpp`
 - **CMake target:** `archsem::archsem`
 
@@ -159,5 +159,5 @@ int main(void) {
 
 - **Ownership:** Top-level handles (`archsem_lifter`, `archsem_fragment`, `archsem_function`, `archsem_machine`, `archsem_register_ssa`, `archsem_memory_ssa`, `archsem_symbolic_report`, `archsem_*_module`, `archsem_error`) are caller-owned and must be freed via `*_free`. All returned node/string/slice pointers are borrowed from the owning object.
 - **Thread Safety:** `Lifter`, `Fragment`, `Function`, `SymbolicReport`, and bytecode module handles are immutable after creation and safe to read concurrently from multiple threads; one `Lifter` can lift across multiple threads simultaneously. `Machine` is single-threaded.
-- **ABI Stability:** `archsem_abi_version()` returns the major ABI revision (`4`) and `archsem_abi_minor_version()` returns the compatible minor revision (`9`). Options structs begin with `uint32_t struct_size` for forward/backward compatibility. Unknown node, control, terminator, or exit constants added in future minor releases should be treated as unknown rather than fatal errors.
+- **ABI Stability:** `archsem_abi_version()` returns the major ABI revision (`4`) and `archsem_abi_minor_version()` returns the compatible minor revision (`12`). Options structs begin with `uint32_t struct_size` for forward/backward compatibility. Unknown node, control, terminator, or exit constants added in future minor releases should be treated as unknown rather than fatal errors.
 - **Panic Safety:** No Rust panic crosses the FFI boundary; panics are caught and surfaced as `ARCHSEM_STATUS_INTERNAL`.

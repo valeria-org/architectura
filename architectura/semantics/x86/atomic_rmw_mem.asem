@@ -1,5 +1,7 @@
 language asem 1.0;
 module x86.atomic_rmw_mem;
+import "registers.asem";
+import "apx_activation.asem";
 
 // AADD/AAND/AOR/AXOR (RAO-INT) are *weakly ordered*: the ISE specifies that
 // they are not ordered with respect to older or younger loads and stores, so
@@ -17,29 +19,51 @@ atomic event x86_atomic_event {
     reservation: none;
 }
 
-template aadd() {
-    let addr = effective_address operand 0;
+// Intel ISE 319433 requires natural alignment and write-back memory for
+// every RAO-INT instruction. Bochs checks the segmented linear address for
+// alignment before checking canonicality and translating the address. The
+// memory event contract does not currently expose the effective memory type.
+fragment rao_destination(apx: const) -> (address) {
+    static if apx {
+        expand require_apx();
+        expand long_linear_operand(0) -> (address);
+    } else {
+        let address = operand_guest_base operand 0 bytes(div(dst_width, 8)) write : bits<guest_addr_width>;
+    }
+    let mask = const sub(div(dst_width, 8), 1) : bits<8>;
+    let low = trunc(address) : bits<8>;
+    let alignment_bits = binop and(low, mask) : bits<8>;
+    let misaligned = cmp ne(alignment_bits, (const 0 : bits<8>));
+    fault GP_UNALIGNED when misaligned code (const 0 : bits<32>);
+    static if apx {
+        let active = const 1 : bits<1>;
+        expand require_canonical_operand(0, address, active, 0);
+    }
+}
+
+template aadd(apx: width) {
+    expand rao_destination(apx) -> (addr);
     let value = read operand 1 : bits<dst_width>;
     let old = atomic_rmw add(addr, value) using x86_atomic_event : bits<dst_width>;
     finish fallthrough;
 }
 
-template aand() {
-    let addr = effective_address operand 0;
+template aand(apx: width) {
+    expand rao_destination(apx) -> (addr);
     let value = read operand 1 : bits<dst_width>;
     let old = atomic_rmw and(addr, value) using x86_atomic_event : bits<dst_width>;
     finish fallthrough;
 }
 
-template aor() {
-    let addr = effective_address operand 0;
+template aor(apx: width) {
+    expand rao_destination(apx) -> (addr);
     let value = read operand 1 : bits<dst_width>;
     let old = atomic_rmw or(addr, value) using x86_atomic_event : bits<dst_width>;
     finish fallthrough;
 }
 
-template axor() {
-    let addr = effective_address operand 0;
+template axor(apx: width) {
+    expand rao_destination(apx) -> (addr);
     let value = read operand 1 : bits<dst_width>;
     let old = atomic_rmw xor(addr, value) using x86_atomic_event : bits<dst_width>;
     finish fallthrough;
@@ -54,10 +78,16 @@ template axor() {
 // semantics at all. The atomicity is not lost by moving them: it lives in the
 // `AtomicRmw` event in the body, which is where it belongs for an instruction
 // whose indivisibility is not prefix-conditional.
-program AADD route "AADD" = aadd();
-program AAND route "AAND" = aand();
-program AOR route "AOR"  = aor();
-program AXOR route "AXOR" = axor();
+program AADD route "AADD" = aadd(0);
+program AAND route "AAND" = aand(0);
+program AOR route "AOR"  = aor(0);
+program AXOR route "AXOR" = axor(0);
+
+// Intel APX rev. 9 §§6.1, 6.2, 6.9, 6.10 and Table 4.19.
+program APX_AADD route "APX_AADD" = aadd(1);
+program APX_AAND route "APX_AAND" = aand(1);
+program APX_AOR route "APX_AOR" = aor(1);
+program APX_AXOR route "APX_AXOR" = axor(1);
 
 // RAO-INT ships two widths per operation. The memory operand is the
 // destination and is contracted `atomic`, which is what separates these from

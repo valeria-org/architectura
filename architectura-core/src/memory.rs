@@ -974,7 +974,7 @@ pub enum FalseStatusValue {
     Unknown,
 }
 
-/// Ordering of the memory read performed by a failed compare-exchange.
+/// Ordering of the memory access performed by a failed compare-exchange.
 ///
 /// `SameAsEvent` is an explicit guest contract; it is never inferred from an
 /// absent value. `Explicit` also remains guest ordering and is not normalized to
@@ -1001,6 +1001,10 @@ pub struct MemoryEventDescriptor {
     pub bindings: MemoryEventBindings,
     pub false_status: FalseStatusValue,
     pub compare_exchange_failure_ordering: CompareExchangeFailureOrdering,
+    /// Require write permission before reading and write back the old value
+    /// on a failed compare, within the same indivisible event.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub writeback_on_failure: bool,
 }
 
 #[cfg(feature = "serde")]
@@ -1016,6 +1020,7 @@ impl MemoryEventDescriptor {
             bindings: MemoryEventBindings::UNKNOWN,
             false_status: FalseStatusValue::Unknown,
             compare_exchange_failure_ordering: CompareExchangeFailureOrdering::Unknown,
+            writeback_on_failure: false,
         }
     }
 
@@ -1034,6 +1039,11 @@ impl MemoryEventDescriptor {
         ordering: CompareExchangeFailureOrdering,
     ) -> Self {
         self.compare_exchange_failure_ordering = ordering;
+        self
+    }
+
+    pub const fn with_writeback_on_failure(mut self, writeback: bool) -> Self {
+        self.writeback_on_failure = writeback;
         self
     }
 }
@@ -2019,6 +2029,9 @@ fn validate_request_for_event(
     };
 
     if let Some(event) = event {
+        if event.writeback_on_failure && kind != MemoryEventKind::CompareExchange {
+            return Err(MemoryValidationError::CompareExchangeFailureWritebackUnexpected { kind });
+        }
         validate_event_bindings(&mut report, event.bindings)?;
     }
 
@@ -2399,6 +2412,9 @@ pub enum MemoryValidationError {
     CompareExchangeFailureOrderingUnexpected {
         kind: MemoryEventKind,
     },
+    CompareExchangeFailureWritebackUnexpected {
+        kind: MemoryEventKind,
+    },
     InvalidCompareExchangeFailureOrdering {
         ordering: MemoryOrdering,
     },
@@ -2557,6 +2573,10 @@ impl fmt::Display for MemoryValidationError {
             Self::CompareExchangeFailureOrderingUnexpected { kind } => write!(
                 f,
                 "memory event kind {kind:?} has no compare-exchange failure path"
+            ),
+            Self::CompareExchangeFailureWritebackUnexpected { kind } => write!(
+                f,
+                "memory event kind {kind:?} cannot write back a failed compare-exchange"
             ),
             Self::InvalidCompareExchangeFailureOrdering { ordering } => write!(
                 f,

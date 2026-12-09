@@ -1,0 +1,56 @@
+language asem 1.0;
+module x86.near_target;
+import "segmentation_arch.asem";
+
+// Intel SDM Vol. 2, CALL, Jcc, JMP, LOOP and RET. In 64-bit mode a
+// noncanonical near target raises #GP(0). For conditional transfers, a
+// noncanonical target is harmless when the branch is not taken.
+fault NEAR_TARGET_NONCANONICAL = "#GP" trigger undefined class fault;
+fault NEAR_TARGET_OUT_OF_SEGMENT = "#GP" trigger privileged class fault;
+
+fragment check_near_target(target: bits<64>, taken: bits<1>) {
+    static if long_mode {
+        expand non_canonical(target) -> (noncanonical);
+        let bad = binop and(taken, noncanonical) : bits<1>;
+        let code = const 0 : bits<32>;
+        fault NEAR_TARGET_NONCANONICAL when bad code code;
+    }
+}
+
+fragment check_unconditional_near_target(target: bits<64>) {
+    let taken = const 1 : bits<1>;
+    expand check_near_target(target, taken);
+}
+
+fragment check_direct_near_target(taken: bits<1>) {
+    let target = const imm_of_operand(0) : bits<64>;
+    expand check_near_target(target, taken);
+}
+
+// CET routes carry the control check explicitly because its position
+// relative to the shadow-stack access depends on the processor and form.
+fragment check_cet_near_target(target: value, width: const) {
+    static if long_mode {
+        let target64 = vec_resize unsigned(target) from(width) lanes(64, 1);
+        expand check_unconditional_near_target(target64);
+    } else {
+        let offset = vec_resize unsigned(target) from(width) lanes(32, 1);
+        let limit = read reg CS_LIMIT : bits<32>;
+        let beyond = cmp ugt(offset, limit);
+        let code = const 0 : bits<32>;
+        fault NEAR_TARGET_OUT_OF_SEGMENT when beyond code code;
+    }
+}
+
+fragment check_cet_call_target(target: value) {
+    static if operand_is_immediate(0) {
+        let dest = const imm_of_operand(0) : bits<64>;
+        expand check_cet_near_target(dest, 64);
+    } else {
+        static if operand_width(0) >= 32 {
+            expand check_cet_near_target(target, operand_width(0));
+        } else {
+            expand check_cet_near_target(target, addr_width);
+        }
+    }
+}

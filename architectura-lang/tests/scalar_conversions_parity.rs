@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
-use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef};
+use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{BinOp, CmpOp, RegisterId, RoundMode, RoundSrc};
 
 mod common;
@@ -550,6 +550,30 @@ fn decoded_results_match_the_handwritten_programs() {
     }
 }
 
+fn fp_integer_source_extract(ops: &[MicroOpRef<'_>], route: &str) -> (usize, i64) {
+    let (read_index, source) = ops
+        .iter()
+        .enumerate()
+        .find_map(|(index, op)| match op {
+            MicroOpRef::ReadOp { op: 1, dst, .. } => Some((index, *dst)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{route} must read operand 1"));
+    ops.iter()
+        .enumerate()
+        .skip(read_index + 1)
+        .find_map(|(index, op)| match op {
+            MicroOpRef::VExtract {
+                vec,
+                lane: ImmExprRef::Lit(0),
+                elem_bits: ImmExprRef::Lit(bits),
+                ..
+            } if *vec == source => Some((index, *bits)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{route} must extract lane zero from operand 1"))
+}
+
 #[test]
 fn every_supported_scalar_route_has_the_expected_shape() {
     let (_, _, unit) = source_and_unit();
@@ -672,14 +696,7 @@ fn every_supported_scalar_route_has_the_expected_shape() {
             // encoding (EVEX.b is `{sae}`) and always truncate, the binary32/64
             // ones after their explicit MXCSR.DAZ flush.
             let truncating = program.route.contains("TT");
-            assert!(matches!(ops[0], MicroOpRef::ReadOp { op: 1, .. }));
-            assert!(matches!(
-                ops[1],
-                MicroOpRef::VExtract {
-                    lane: ImmExprRef::Lit(0),
-                    ..
-                }
-            ));
+            fp_integer_source_extract(ops, &program.route);
             assert_eq!(
                 ops.iter().any(|op| matches!(
                     op,
@@ -954,12 +971,7 @@ fn scalar_integer_destinations_preserve_source_width_and_rounding_kind() {
             continue;
         }
         let ops = program.program.ops();
-        let ImmExprRef::Lit(element_bits) = (match ops[1] {
-            MicroOpRef::VExtract { elem_bits, .. } => elem_bits,
-            other => panic!("{} has unexpected extract: {other:?}", program.route),
-        }) else {
-            panic!("{} has a nonliteral scalar width", program.route);
-        };
+        let (extract, element_bits) = fp_integer_source_extract(ops, &program.route);
         let expected_bits = if program.route.contains("SH") {
             16
         } else if program.route.contains("SS") {
@@ -999,8 +1011,17 @@ fn scalar_integer_destinations_preserve_source_width_and_rounding_kind() {
                 "{} must truncate under every encoding: {found:?}",
                 program.route
             );
+            let reads_daz = ops[extract + 1..]
+                .iter()
+                .take_while(|op| !matches!(op, MicroOpRef::FpToIntEx { .. }))
+                .any(|op| {
+                    matches!(
+                        op,
+                        MicroOpRef::ReadReg { reg: RegRef::Named(id), .. } if *id == MXCSR
+                    )
+                });
             assert_eq!(
-                matches!(ops[2], MicroOpRef::ReadReg { .. }),
+                reads_daz,
                 expected_bits != 16,
                 "{}: the source is flushed under MXCSR.DAZ exactly when it is binary32/64",
                 program.route

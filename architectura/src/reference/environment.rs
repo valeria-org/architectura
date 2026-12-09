@@ -2306,7 +2306,7 @@ impl MemoryEnvironment for ConcreteEnvironment {
         &mut self,
         address: &BitVector,
         request: &MemoryAccessRequest,
-        _descriptor: MemoryEventDescriptor,
+        descriptor: MemoryEventDescriptor,
         operation: AtomicMemoryOperation<&BitVector>,
     ) -> Result<AtomicMemoryEffect, EnvironmentError> {
         use architectura_core::{
@@ -2394,7 +2394,7 @@ impl MemoryEnvironment for ConcreteEnvironment {
                 if *expected == observed {
                     Some(desired.clone())
                 } else {
-                    self.arm64_failed_cas_writes_old_value
+                    (descriptor.writeback_on_failure || self.arm64_failed_cas_writes_old_value)
                         .then(|| observed.clone())
                 }
             }

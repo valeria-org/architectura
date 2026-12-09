@@ -1,6 +1,13 @@
 language asem 1.0;
 module x86.virtualization;
 import "registers.asem";
+import "choices.asem";
+import "segmentation_arch.asem";
+import "apx_activation.asem";
+
+fault SVM_UD = "#UD" trigger undefined class fault;
+fault SVM_GP = "#GP" trigger privileged class fault;
+fault SVM_VC = "#VC" trigger software class fault;
 
 // VMX instructions report VM-instruction success/failure through RFLAGS.
 // The VMCS/VMCB contents, privilege transitions, and VM exits remain opaque;
@@ -29,6 +36,85 @@ opaque intrinsic vmxon_state {
         approximation: unknown;
         evidence: (none);
         reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+    };
+}
+
+// First output bits 0–4 are CPU VMX support, VMX operation, non-root
+// operation, SMX operation, and whether a current VMCS exists. The other
+// outputs are IA32_FEATURE_CONTROL, the effective VMXON physical-address
+// width, the supported VMCS revision identifier, and the CR0/CR4 fixed
+// masks in MSR order (FIXED0 then FIXED1 for each register).
+opaque intrinsic vmxon_context {
+    identity: "x86.vmx.vmxon_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Read the first dword of a physical VMX region using the VMCS memory type
+// if the predicate holds. Otherwise return zero without accessing it.
+opaque intrinsic vmx_region_revision {
+    identity: "x86.vmx.region_revision";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// When requested, enter root operation using the physical VMXON pointer,
+// invalidate the current VMCS, block INIT and A20M, and clear MONITOR state.
+// Also clear TraceEn if VMX and Intel PT cannot be used together.
+opaque intrinsic vmxon_enter {
+    identity: "x86.vmx.vmxon_enter";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, address);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
 
@@ -109,6 +195,59 @@ opaque intrinsic vmxoff_state {
     };
 }
 
+// Bits 0 through 7 are VMX operation, VMX non-root, SEAM root, active SMM
+// dual-monitor treatment, a valid current VMCS, IA32_SMM_MONITOR_CTL[2],
+// SMX operation, and SEAM support. An unsupported SMM monitor has bit 5 clear.
+opaque intrinsic vmxoff_context {
+    identity: "x86.vmx.vmxoff_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The first predicate requests leaving VMX operation, unblocking INIT and
+// clearing MONITOR state. The other predicates request unblocking SMIs,
+// unblocking and enabling A20M, and ensuring active SEAM VMCS data is in
+// memory. A false first predicate has no effects.
+opaque intrinsic vmxoff_leave {
+    identity: "x86.vmx.vmxoff_leave";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, predicate, predicate);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 opaque intrinsic vmlaunch_state {
     identity: "x86.vmlaunch";
     revision: 0;
@@ -155,14 +294,49 @@ opaque intrinsic vmresume_state {
     };
 }
 
-opaque intrinsic vmptrst_state {
-    identity: "x86.vmptrst";
+// For the supplied current VMCS, bits 0–3 are shadow VMCS, effective
+// MOV/POP-SS blocking, clear launch state, and launched state. Return zero
+// without consulting the VMCS if the probe predicate is clear.
+// Launch state need only be read for an ordinary VMCS with no SS blocking.
+opaque intrinsic vmx_entry_state {
+    identity: "x86.vmx.entry_state";
     revision: 0;
     reason: external_environment;
-    inputs: ();
-    outputs: ();
-    registers: (all_flags conservative_clobber);
-    memory: none;
+    inputs: (address, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Selector 20 attempts VMLAUNCH and selector 24 attempts VMRESUME when
+// the predicate is set. Check the VM-entry controls and host state first.
+// An early failure returns its VM-instruction error for the caller to
+// record. After those checks, attempt guest-state and MSR loading. A late
+// failure records the VM-entry failure exit reason and restores host state.
+// A successful VMLAUNCH commits the clear-to-launched transition. Both a
+// successful entry and a late failure return their destination IP and a
+// zero VM-instruction error. A false predicate performs no entry attempt.
+opaque intrinsic vmx_entry_attempt {
+    identity: "x86.vmx.entry_attempt";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate);
+    outputs: (control_target unknown, status unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
     faults: unknown;
     control: fall_through;
     choices: none;
@@ -171,10 +345,89 @@ opaque intrinsic vmptrst_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, flags, faults);
+        facets: (external, ordering, registers, flags, memory, faults);
         approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_architectural_state, missing_flag_detail, missing_fault_detail);
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmptrst_state {
+    identity: "x86.vmptrst";
+    revision: 1;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, faults, control);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Bits 0–2 are VMX operation, VMX non-root, and support for setting the
+// VMCS-shadowing control. The remaining outputs are the current VMCS
+// pointer (all ones if absent), VMXON pointer, effective VMX physical
+// address width, and supported VMCS revision identifier. The width accounts
+// for IA32_VMX_BASIC[48] and applicable TME/TDX key bits.
+opaque intrinsic vmx_pointer_context {
+    identity: "x86.vmx.pointer_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Inputs: operation, physical VMCS pointer, success predicate, and current
+// pointer invalidation predicate. On success VMCLEAR saves and clears the
+// region and marks it inactive, or VMPTRLD makes the region current.
+// VMCLEAR also invalidates the current pointer when the last input is set.
+// A false success predicate has no effects.
+opaque intrinsic vmx_pointer_update {
+    identity: "x86.vmx.pointer_update";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, address, predicate, predicate);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
 
@@ -225,6 +478,138 @@ opaque intrinsic vmwrite_state {
         approximation: unknown;
         evidence: (none);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Bits 0–5 are VMX operation, non-root operation, VMCS shadowing, a valid
+// current VMCS pointer, a valid VMCS link pointer, and IA32_VMX_MISC[29].
+opaque intrinsic vmx_field_context {
+    identity: "x86.vmx.field_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Inputs: VMREAD/VMWRITE exit reason, field bits 14:0, probe predicate.
+// Read the corresponding bit from the current VMCS's physical bitmap only
+// when the predicate is set. Otherwise return zero without accessing memory.
+opaque intrinsic vmx_field_bitmap {
+    identity: "x86.vmx.field_bitmap";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Report whether the processor implements the requested field encoding.
+// A false predicate returns zero without accessing VMCS state.
+opaque intrinsic vmx_field_supported {
+    identity: "x86.vmx.field_supported";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Inputs: operation, field encoding, write value, non-root, and access
+// predicate. Access a field of the current VMCS in root operation or of
+// the linked shadow VMCS in non-root operation. A false predicate skips
+// both. For VMREAD, return the selected field part in the low bits.
+opaque intrinsic vmx_field_transfer {
+    identity: "x86.vmx.field_transfer";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, state_selector, value, predicate, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Inputs: VM-exit reason, exit predicate, instruction address and length.
+// On exit, save guest state and applicable instruction information in the
+// current VMCS, restore host state, and return host IP. The exit does not
+// access a guest memory operand. A false predicate has no effects.
+// For APX invalidation the provider also records the extended instruction
+// information (VMCS 2406H) from the decoded instruction at the guest IP.
+opaque intrinsic vmx_instruction_exit {
+    identity: "x86.vmx.instruction_exit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
@@ -282,6 +667,85 @@ opaque intrinsic invvpid_state {
     };
 }
 
+// Outputs: VMX operation bits (active at bit 0 and non-root at bit 1),
+// current VMCS pointer (all ones if absent), IA32_VMX_PROCBASED_CTLS2,
+// IA32_VMX_EPT_VPID_CAP, and the effective EPTP physical-address width for
+// VM-entry checks. Reading this context has no guest memory effect.
+opaque intrinsic vmx_invalidation_context {
+    identity: "x86.vmx.invalidation_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// For INVEPT, the selected platform supplies the remaining validation of
+// EPTP bit 7 and the reserved upper descriptor qword. The final input gates
+// the query. A false predicate returns zero, and this query has no effects.
+opaque intrinsic vmx_invept_extra_invalid {
+    identity: "x86.vmx.invept_extra_invalid";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, value, value, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Inputs: operation, invalidation type, low and high descriptor qwords,
+// and success predicate. Invalidate the selected cached translations when
+// successful. A false predicate leaves the translation caches unchanged.
+opaque intrinsic vmx_invalidation_apply {
+    identity: "x86.vmx.invalidation_apply";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value, predicate);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
 opaque intrinsic vmcall_state {
     identity: "x86.vmcall";
     revision: 1;
@@ -311,6 +775,112 @@ opaque intrinsic vmcall_state {
     };
 }
 
+// Bits 0–6 describe VMX operation, VMX non-root, SMM, dual-monitor support,
+// IA32_SMM_MONITOR_CTL.Valid, active dual-monitor treatment, and whether the
+// current VMCS pointer is valid. This query does not read VMCS fields.
+opaque intrinsic vmcall_context {
+    identity: "x86.vmx.vmcall_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Check the current VMCS launch state only when requested. A false predicate
+// returns zero with no VMCS access.
+opaque intrinsic vmcall_launch_clear {
+    identity: "x86.vmx.vmcall_launch_clear";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The predicates request a fault-like guest exit (basic reason 18, zero
+// qualification), an SMM VM exit with dual-monitor treatment active, or
+// activation of that treatment. Activation checks VM-exit controls before
+// entering SMM and validating MSEG. On failure it leaves SMM if entered,
+// then returns error 20, 22, or 24 without transferring. The outputs are
+// the destination IP and the activation error, which is zero after a
+// successful activation. With all predicates false this has no effects.
+opaque intrinsic vmcall_effect {
+    identity: "x86.vmx.vmcall_effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, predicate, address, value);
+    outputs: (control_target unknown, status unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Commit the VM-instruction error to the current VMCS after setting RFLAGS
+// for VMfailValid. A false predicate performs no VMCS access.
+opaque intrinsic vmx_write_instruction_error {
+    identity: "x86.vmx.write_instruction_error";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
 opaque intrinsic vmfunc_state {
     identity: "x86.vmfunc";
     revision: 0;
@@ -334,15 +904,106 @@ opaque intrinsic vmfunc_state {
     };
 }
 
-opaque intrinsic vmrun_state {
-    identity: "x86.vmrun";
+// Bits 0–5 of the first output are VMX non-root operation, effective VMFUNC
+// enablement after primary and secondary controls, EPTP switching enabled,
+// Intel PT enabled with guest-physical output addresses, support for
+// EPT-violation #VE, and effective VPID enablement. The remaining outputs
+// are current EPTP, IA32_VMX_EPT_VPID_CAP, and the effective VMX physical
+// address width. No EPTP-list access is made by this query.
+opaque intrinsic vmfunc_context {
+    identity: "x86.vmx.vmfunc_context";
     revision: 0;
     reason: external_environment;
-    inputs: (value);
-    outputs: ();
+    inputs: ();
+    outputs: (value unknown, value unknown, value unknown, value unknown);
     registers: ();
     memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// When requested, read the 64-bit entry at 8 * ECX within the host-physical
+// EPTP list of the current VMCS. A false predicate performs no access and
+// returns zero. This read does not use guest linear or guest physical paging.
+opaque intrinsic vmfunc_eptp_read {
+    identity: "x86.vmx.vmfunc_eptp_read";
+    revision: 0;
+    reason: external_environment;
+    inputs: (value, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The first predicate requests the fault-like VM exit with basic reason 59.
+// Use the last two inputs for the address and length of VMFUNC and return
+// the restored host IP. The second predicate instead installs the supplied
+// EPTP in the current VMCS and for subsequent address translations. The next
+// two predicates after the EPTP and ECX inputs request recording ECX[15:0]
+// as the EPTP index and invalidating all combined mappings for VPID 0.
+// Successful switching leaves guest registers, flags and PDPTEs intact.
+// Without either the exit or install predicate there are no effects.
+opaque intrinsic vmfunc_effect {
+    identity: "x86.vmx.vmfunc_effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, value, value, predicate, predicate, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
     faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic vmrun_state {
+    identity: "x86.vmrun";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    // Guest execution and VMEXIT can leave registers live across the
+    // transition. The service describes the guest and host state together.
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+    };
     control: unknown;
     choices: none;
     volatile: true;
@@ -350,9 +1011,125 @@ opaque intrinsic vmrun_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, control, faults);
+        facets: (external, ordering, control, registers, flags, memory, faults);
         approximation: unknown;
-        evidence: (none);
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Bits 0–3 describe SVM support, the effective guest VMRUN intercept,
+// SEV-ES guest state, and effective SEV-SNP ReflectVC. The second output is
+// the effective physical-address width for the pre-intercept rAX checks.
+opaque intrinsic vmrun_context {
+    identity: "x86.svm.vmrun_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// With the predicate set, begin a local VMRUN: perform prerequisite platform
+// checks, including access to the effective save area, save host state with
+// its next IP, and read VMCB entry controls. The first output's bits 0–4 are
+// the incoming VMCB's VMRUN intercept, early platform exit, incoming SEV-ES,
+// effective Restricted Injection, and CPU CET support. The second output is
+// the VMCB's guest ASID. The third is VMCB.EVENTINJ, or zero when that field
+// is ignored under Alternate Injection or Secure AVIC. The last output is
+// the target IP of an early exit. A false predicate performs no work and
+// returns zero outputs.
+opaque intrinsic vmrun_prepare {
+    identity: "x86.svm.vmrun_prepare";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate, address, value);
+    outputs: (value unknown, value unknown, value unknown, control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Sample the prepared guest's CR0, CR4, EFER, DR6, DR7 and packed CS
+// attributes as six qwords in that order. The platform resolves the active
+// VMCB cache or protected VMSA. A false predicate returns zero without
+// sampling guest state.
+opaque intrinsic vmrun_guest_state {
+    identity: "x86.svm.vmrun_guest_state";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Continue the prepared entry if the reason is zero, including remaining
+// VMCB state validation, TLB actions and event injection. Use the sampled
+// guest fields and VMCB.EVENTINJ supplied as inputs. A reason of -1 requests
+// VMEXIT_INVALID. With the last predicate set, report it at event injection
+// after earlier entry work, without delivering the event. Reason 0x80 exits
+// the current guest without accessing its operand VMCB. The ReflectVC
+// predicate selects VMEXIT_VC while saving 0x80 in the VMSA. When disabled,
+// do nothing. Return the destination IP after a guest entry or host restore.
+opaque intrinsic vmrun_effect {
+    identity: "x86.svm.vmrun_effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate, state_selector, predicate, address, value, value, value, predicate);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
@@ -384,15 +1161,19 @@ opaque intrinsic vmmcall_state {
     };
 }
 
-opaque intrinsic vmload_state {
-    identity: "x86.vmload";
+// Bits 0–5 are CPU SVM support, guest execution, the VMMCALL intercept,
+// effective SEV-ES, effective VMGEXIT Parameter enable, and effective SEV-SNP
+// ReflectVC. The parameter enable combines CPUID Fn8000_001F_EAX[17] and
+// VMSA SEV_FEATURES[10].
+opaque intrinsic svm_call_context {
+    identity: "x86.svm.call_context";
     revision: 0;
     reason: external_environment;
-    inputs: (value);
-    outputs: ();
+    inputs: ();
+    outputs: (value unknown);
     registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: true;
@@ -400,21 +1181,171 @@ opaque intrinsic vmload_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, faults);
+        facets: (external, ordering);
         approximation: unknown;
-        evidence: (none);
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Inputs are the SVM exit code, encoded instruction length, whether to
+// advance the saved guest RIP, and whether to publish RAX/CPL at VMCB
+// offsets 0x110/0x118. The next two inputs supply those parameter values.
+// The final predicates request the exit and select VMEXIT_VC, which saves
+// the supplied reason in the VMSA. The service owns the guest code width,
+// VMCB/GHCB, and host state restoration, and returns the restored host IP.
+// A cleared exit-request predicate has no effect.
+opaque intrinsic svm_call_exit {
+    identity: "x86.svm.call_exit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, value, predicate, predicate, value, value, predicate, predicate);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic vmload_state {
+    identity: "x86.vmload";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: (
+        register(FS) : bits<16> conservative_clobber,
+        register(FS_BASE) : bits<64> conservative_clobber,
+        register(FS_LIMIT) : bits<32> conservative_clobber,
+        register(FS_ATTR) : bits<32> conservative_clobber,
+        register(GS) : bits<16> conservative_clobber,
+        register(GS_BASE) : bits<64> conservative_clobber,
+        register(GS_LIMIT) : bits<32> conservative_clobber,
+        register(GS_ATTR) : bits<32> conservative_clobber,
+        register(TR) : bits<16> conservative_clobber,
+        register(TR_BASE) : bits<64> conservative_clobber,
+        register(TR_LIMIT) : bits<32> conservative_clobber,
+        register(TR_ATTR) : bits<32> conservative_clobber,
+        register(LDTR) : bits<16> conservative_clobber,
+        register(LDTR_BASE) : bits<64> conservative_clobber,
+        register(LDTR_LIMIT) : bits<32> conservative_clobber,
+        register(LDTR_ATTR) : bits<32> conservative_clobber,
+        register(KERNEL_GS_BASE) : bits<64> conservative_clobber
+    );
+    memory: unknown;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+    };
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, registers, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
     };
 }
 
 opaque intrinsic vmsave_state {
     identity: "x86.vmsave";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: (
+        register(FS) : bits<16> read,
+        register(FS_BASE) : bits<64> read,
+        register(FS_LIMIT) : bits<32> read,
+        register(FS_ATTR) : bits<32> read,
+        register(GS) : bits<16> read,
+        register(GS_BASE) : bits<64> read,
+        register(GS_LIMIT) : bits<32> read,
+        register(GS_ATTR) : bits<32> read,
+        register(TR) : bits<16> read,
+        register(TR_BASE) : bits<64> read,
+        register(TR_LIMIT) : bits<32> read,
+        register(TR_ATTR) : bits<32> read,
+        register(LDTR) : bits<16> read,
+        register(LDTR_BASE) : bits<64> read,
+        register(LDTR_LIMIT) : bits<32> read,
+        register(LDTR_ATTR) : bits<32> read,
+        register(KERNEL_GS_BASE) : bits<64> read
+    );
+    memory: unknown;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+    };
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, registers, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Bits 0–8 describe SVM support, guest execution, VMLOAD intercept, VMSAVE
+// intercept, CPUID VMLOAD/VMSAVE virtualization support, its VMCB enable,
+// host 64-bit mode, nested paging, and SEV. The other result is the effective
+// physical-address width for the instruction's pre-intercept rAX checks.
+opaque intrinsic svm_vmcb_transfer_context {
+    identity: "x86.svm.vmcb_transfer_context";
     revision: 0;
     reason: external_environment;
-    inputs: (value);
-    outputs: ();
+    inputs: ();
+    outputs: (value unknown, value unknown);
     registers: ();
     memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// For VMLOAD (0x82) or VMSAVE (0x83), take a requested instruction exit
+// without accessing the operand VMCB. Otherwise, when requested, translate
+// the VMCB page for a read or a write through nested paging. A translation
+// fault exits with NPF before state transfer. Outputs are the restored host
+// IP, translated physical page, and whether nested translation caused an exit.
+opaque intrinsic svm_vmcb_transfer_resolve {
+    identity: "x86.svm.vmcb_transfer_resolve";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, address, predicate, predicate, address, value);
+    outputs: (control_target unknown, value unknown, status unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
     faults: unknown;
     control: fall_through;
     choices: none;
@@ -423,10 +1354,84 @@ opaque intrinsic vmsave_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, faults);
+        facets: (external, ordering, registers, flags, memory, faults);
         approximation: unknown;
-        evidence: (none);
+        evidence: (specification_review);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Access already resolved system-physical VMCB fields in little-endian
+// order. A false predicate performs no access and a skipped read returns zero.
+opaque intrinsic svm_vmcb_state_read {
+    identity: "x86.svm.vmcb_state_read";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic svm_vmcb_state_write {
+    identity: "x86.svm.vmcb_state_write";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value, predicate);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// Transfer STAR, LSTAR, CSTAR, SFMASK and the three SYSENTER MSRs in the
+// selected direction. Segment caches and KernelGsBase are transferred by
+// the caller. A false predicate performs no access or state change.
+opaque intrinsic svm_vmcb_transfer_msrs {
+    identity: "x86.svm.vmcb_transfer_msrs";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, address, predicate);
+    outputs: ();
+    registers: ();
+    memory: unknown;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
@@ -476,6 +1481,61 @@ opaque intrinsic stgi_state {
     };
 }
 
+// Physical capability bits SVM, SVML, and SKINIT are packed into bits 0–2.
+// Bits 3–8 are guest mode, effective VGIF enable, STGI intercept, CLGI
+// intercept, effective SEV-ES, and effective SEV-SNP ReflectVC. The execution
+// environment owns the current VMCB and CPU model.
+opaque intrinsic svm_gif_controls {
+    identity: "x86.svm.gif_controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// For an intercepted CLGI or STGI, save guest state, clear physical GIF,
+// restore host state and return host IP. The second predicate selects
+// VMEXIT_VC, which saves the supplied reason in the VMSA. The address and
+// length identify the intercepted instruction for nRIP. A cleared first
+// predicate does not change processor or VMCB state.
+opaque intrinsic svm_gif_vmexit {
+    identity: "x86.svm.gif_vmexit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, predicate, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, control, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
 opaque intrinsic skinit_state {
     identity: "x86.skinit";
     revision: 0;
@@ -499,14 +1559,50 @@ opaque intrinsic skinit_state {
     };
 }
 
-opaque intrinsic invlpga_state {
-    identity: "x86.invlpga";
+// Bits 0–5 are CPUID SKINIT support, SVM-Lock support, guest execution,
+// the SKINIT intercept, SEV-ES guest state, and effective SEV-SNP ReflectVC.
+opaque intrinsic skinit_context {
+    identity: "x86.svm.skinit_context";
     revision: 0;
     reason: external_environment;
-    inputs: (value, value);
-    outputs: ();
+    inputs: ();
+    outputs: (value unknown);
     registers: ();
     memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The first predicate requests the secure launch with the supplied physical
+// loader-block base and initial ESP. The service performs the INIT-like CPU
+// reset, establishes 32-bit protected mode without paging, initializes
+// registers, protects the loader block, coordinates other processors, and
+// measures the image. The second output is the unsigned 16-bit entry offset
+// read from the start of the physical loader block.
+// Otherwise the second predicate requests VM exit for the supplied code,
+// saving the faulting guest IP and nRIP where supported from the last two
+// inputs. The third predicate requests VMEXIT_VC with that code in the VMSA.
+// The first output is the restored host IP on either exit path.
+// Without either launch or exit requested, there are no architectural effects.
+opaque intrinsic skinit_effect {
+    identity: "x86.svm.skinit_effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, predicate, address, address, state_selector, address, value);
+    outputs: (control_target unknown, value unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
     faults: unknown;
     control: fall_through;
     choices: none;
@@ -515,10 +1611,121 @@ opaque intrinsic invlpga_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: (none);
-        facets: (external, ordering, faults);
+        facets: (external, ordering, registers, flags, memory, faults);
         approximation: unknown;
-        evidence: (none);
+        evidence: (specification_review);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+opaque intrinsic invlpga_state {
+    identity: "x86.invlpga";
+    revision: 1;
+    reason: external_environment;
+    inputs: (address, value);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: may {
+        fault "#UD" trigger undefined class fault condition none;
+        fault "#GP" trigger privileged class fault condition none;
+    };
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Bits 0–4 are CPUID SVM support, guest execution, the INVLPGA intercept,
+// SEV-ES guest state, and effective SEV-SNP ReflectVC. The last three bits
+// describe the current guest and are ignored outside guest execution.
+opaque intrinsic invlpga_context {
+    identity: "x86.svm.invlpga_context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// For an intercepted instruction, save the faulting guest IP and, where
+// supported, nRIP using the instruction address and length. The linear
+// address is available from saved rAX. EXITINFO1 does not carry the address.
+// A reflected #VC uses VMEXIT_VC and records the original intercept code
+// in the VMSA. Return the restored host IP on exit. A false exit predicate
+// has no effects.
+opaque intrinsic invlpga_exit {
+    identity: "x86.svm.invlpga_exit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, predicate, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+// Inputs: linear address, full ECX ASID, execute predicate, and target
+// predicate. An executed INVLPGA serializes instruction execution. With a
+// target, invalidate translations for that virtual page in the given ASID,
+// including global pages and cached subentries for a larger page. The CPU
+// may invalidate additional translations and paging-structure cache entries.
+// An executed instruction without a target leaves the caches unchanged.
+// A false execute predicate has no effects.
+opaque intrinsic invlpga_invalidate {
+    identity: "x86.svm.invlpga_invalidate";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, value, predicate, predicate);
+    outputs: ();
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
     };
 }
 
@@ -566,6 +1773,13 @@ template vmptrld() {
 template vmptrst() {
     opaque (value) = vmptrst_state() : bits<operand_width(0)>;
     write operand 0 <- value;
+    let clear = const 0 : bits<1>;
+    write flag carry <- clear;
+    write flag zero <- clear;
+    write flag parity <- clear;
+    write flag aux_carry <- clear;
+    write flag sign <- clear;
+    write flag overflow <- clear;
     finish fallthrough;
 }
 
@@ -587,6 +1801,61 @@ template vmresume() {
 template vmcall() {
     opaque () = vmcall_state() : bits<1>;
     finish fallthrough;
+}
+
+template vmcall_arch() {
+    opaque (state) = vmcall_context() : bits<8>;
+    expand bit(8, 0, state) -> (vmx);
+    expand bit(8, 1, state) -> (nonroot);
+    let outside = unop not(vmx) : bits<1>;
+    let root = unop not(nonroot) : bits<1>;
+    // VMCALL exits non-root even in modes that reject the root instruction.
+    static if long_mode {
+        let illegal = snapshot(outside) : bits<1>;
+    } else {
+        expand vm86() -> (virtual_8086);
+        expand lma() -> (compatibility);
+        let restricted_mode = binop or(virtual_8086, compatibility) : bits<1>;
+        let bad_root_mode = binop and(root, restricted_mode) : bits<1>;
+        let illegal = binop or(outside, bad_root_mode) : bits<1>;
+    }
+    fault UD when illegal;
+    expand vmx_require_cpl(root);
+
+    expand bit(8, 2, state) -> (in_smm);
+    expand bit(8, 3, state) -> (supported);
+    expand bit(8, 4, state) -> (monitor_valid);
+    expand bit(8, 5, state) -> (dual_monitor);
+    expand bit(8, 6, state) -> (has_current);
+    let monitor_ready = binop and(supported, monitor_valid) : bits<1>;
+    let monitor_ready = binop andnot(monitor_ready, in_smm) : bits<1>;
+    let root_monitor = binop and(root, monitor_ready) : bits<1>;
+    let smm_exit = binop and(root_monitor, dual_monitor) : bits<1>;
+    let can_check = binop andnot(root_monitor, dual_monitor) : bits<1>;
+    let check_launch = binop and(can_check, has_current) : bits<1>;
+    opaque (launch_clear) = vmcall_launch_clear(check_launch) : bits<1>;
+    let activate = binop and(check_launch, launch_clear) : bits<1>;
+    let wrong_launch = binop andnot(check_launch, launch_clear) : bits<1>;
+
+    let root_failure = binop andnot(root, monitor_ready) : bits<1>;
+    let report_root_failure = binop and(root_failure, has_current) : bits<1>;
+    let error = select(wrong_launch, (const 19 : bits<8>), (const 0 : bits<8>));
+    let error = select(report_root_failure, (const 1 : bits<8>), error);
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (target, activation_error) = vmcall_effect(nonroot, smm_exit, activate, instruction_address, instruction_length) : bits<64>;
+    let activation_succeeded = cmp eq(activation_error, (const 0 : bits<64>));
+    let activated = binop and(activate, activation_succeeded) : bits<1>;
+    let known_exit = binop or(nonroot, smm_exit) : bits<1>;
+    let transfer = binop or(known_exit, activated) : bits<1>;
+    let returned = binop andnot(root, transfer) : bits<1>;
+    let status = select(has_current, (const 2 : bits<2>), (const 1 : bits<2>));
+    expand vmx_status_flags_guarded(status, returned);
+    let late_error = trunc(activation_error) : bits<8>;
+    let error = select(activate, late_error, error);
+    let report_error = binop and(returned, has_current) : bits<1>;
+    opaque () = vmx_write_instruction_error(error, report_error) : bits<1>;
+    branch transfer to indirect(target) mode dynamic;
 }
 
 template vmmcall() {
@@ -614,7 +1883,7 @@ template stgi() {
 // clearing the other five. PF, AF, SF and OF are therefore zero in every
 // outcome. `status` bit 0 reports VMfailInvalid and bit 1 VMfailValid; the two
 // failures are exclusive, so a status naming both is VMfailInvalid.
-fragment vmx_status_flags(status: value) {
+fragment vmx_status_bits(status: value) -> (vmx_fail_invalid, vmx_fail_valid) {
     let vmx_status = trunc(status) : bits<2>;
     let vmx_fail_invalid = trunc(vmx_status) : bits<1>;
     let vmx_one = const 1 : bits<2>;
@@ -622,6 +1891,10 @@ fragment vmx_status_flags(status: value) {
     let vmx_valid_bit = trunc(vmx_valid_bits) : bits<1>;
     let vmx_not_invalid = unop not(vmx_fail_invalid) : bits<1>;
     let vmx_fail_valid = binop and(vmx_valid_bit, vmx_not_invalid) : bits<1>;
+}
+
+fragment vmx_status_flags(status: value) {
+    expand vmx_status_bits(status) -> (vmx_fail_invalid, vmx_fail_valid);
     let vmx_clear = const 0 : bits<1>;
     write flag carry <- vmx_fail_invalid;
     write flag zero <- vmx_fail_valid;
@@ -629,6 +1902,286 @@ fragment vmx_status_flags(status: value) {
     write flag aux_carry <- vmx_clear;
     write flag sign <- vmx_clear;
     write flag overflow <- vmx_clear;
+}
+
+fragment vmx_status_flags_guarded(status: value, completed: bits<1>) {
+    expand vmx_status_bits(status) -> (invalid, failed);
+    let clear = const 0 : bits<1>;
+    when completed {
+        write reg CF <- invalid : bits<1>;
+        write reg ZF <- failed : bits<1>;
+        write reg PF <- clear : bits<1>;
+        write reg AF <- clear : bits<1>;
+        write reg SF <- clear : bits<1>;
+        write reg OF <- clear : bits<1>;
+    }
+}
+
+fragment vmx_require_mode(vmx: bits<1>) {
+    static if long_mode {
+        let valid_mode = snapshot(vmx) : bits<1>;
+    } else {
+        expand pe() -> (protected);
+        expand vm86() -> (virtual_8086);
+        expand lma() -> (compatibility);
+        let legacy_protected = binop andnot(protected, virtual_8086) : bits<1>;
+        let legacy_protected = binop andnot(legacy_protected, compatibility) : bits<1>;
+        let valid_mode = binop and(vmx, legacy_protected) : bits<1>;
+    }
+    let invalid = unop not(valid_mode) : bits<1>;
+    fault UD when invalid;
+}
+
+fragment vmx_require_cpl(active: bits<1>) {
+    expand cpl() -> (level);
+    let ring0 = const 0 : bits<8>;
+    let unprivileged = cmp ne(level, ring0);
+    let privilege_fault = binop and(active, unprivileged) : bits<1>;
+    let error = const 0 : bits<32>;
+    fault GP when privilege_fault code error;
+}
+
+// Pointer instructions exit unconditionally in VMX non-root operation.
+fragment vmx_pointer_access(control: bits<64>) -> (nonroot, root) {
+    expand bit(64, 0, control) -> (vmx);
+    expand vmx_require_mode(vmx);
+    expand bit(64, 1, control) -> (nonroot);
+    let root = unop not(nonroot) : bits<1>;
+    expand vmx_require_cpl(root);
+}
+
+fragment vmx_memory_address(operand: const, bytes: const, active: bits<1>) -> (address) {
+    let address = effective_address operand operand;
+    static if long_mode {
+        let linear = snapshot(address) : bits<64>;
+        let last_offset = const sub(bytes, 1) : bits<64>;
+        let last = binop add(linear, last_offset) : bits<64>;
+        expand non_canonical(linear) -> (bad_first);
+        let bad_first = snapshot(bad_first) : bits<1>;
+        expand non_canonical(last) -> (bad_last);
+        let noncanonical = binop or(bad_first, bad_last) : bits<1>;
+        let invalid = binop and(active, noncanonical) : bits<1>;
+        let segment = const mem_segment(operand) : bits<3>;
+        let stack_segment = const 2 : bits<3>;
+        let stack = cmp eq(segment, stack_segment);
+        let stack_fault = binop and(invalid, stack) : bits<1>;
+        let general_fault = binop andnot(invalid, stack) : bits<1>;
+        let error = const 0 : bits<32>;
+        fault SS_FAULT when stack_fault code error;
+        fault GP when general_fault code error;
+    }
+}
+
+fragment vmx_fixed_bits_invalid(value: bits<64>, fixed0: bits<64>, fixed1: bits<64>) -> (invalid) {
+    let missing = binop andnot(fixed0, value) : bits<64>;
+    let disallowed = binop andnot(value, fixed1) : bits<64>;
+    let invalid_bits = binop or(missing, disallowed) : bits<64>;
+    let invalid = cmp ne(invalid_bits, (const 0 : bits<64>));
+}
+
+template vmxon_arch() {
+    opaque (state, feature_control, physical_width, expected_revision, cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1) = vmxon_context() : bits<64>;
+    let cr4 = read reg CR4 : bits<64>;
+    expand bit(64, 13, cr4) -> (vmxe);
+    expand bit(64, 0, state) -> (supported);
+    let enabled = binop and(vmxe, supported) : bits<1>;
+    expand vmx_require_mode(enabled);
+
+    // Intel SDM Vol. 3C, Ch. 33: a non-root exit precedes CPL checking
+    // and both VMX operation paths skip the memory-operand read.
+    expand bit(64, 1, state) -> (in_vmx);
+    expand bit(64, 2, state) -> (nonroot);
+    let local = unop not(nonroot) : bits<1>;
+    let outside = binop andnot(local, in_vmx) : bits<1>;
+    expand vmx_require_cpl(local);
+    let exit_reason = const 27 : bits<8>;
+    expand vmx_instruction_exit_target(exit_reason, nonroot) -> (host_ip);
+
+    let cr0 = read reg CR0 : bits<64>;
+    expand vmx_fixed_bits_invalid(cr0, cr0_fixed0, cr0_fixed1) -> (bad_cr0);
+    expand vmx_fixed_bits_invalid(cr4, cr4_fixed0, cr4_fixed1) -> (bad_cr4);
+    let bad_cr = binop or(bad_cr0, bad_cr4) : bits<1>;
+    let a20m = read reg A20M : bits<1>;
+    expand bit(64, 3, state) -> (in_smx);
+    expand bit(64, 0, feature_control) -> (locked);
+    expand bit(64, 1, feature_control) -> (allow_smx);
+    expand bit(64, 2, feature_control) -> (allow_ordinary);
+    let allow_vmx = select(in_smx, allow_smx, allow_ordinary);
+    let policy = binop and(locked, allow_vmx) : bits<1>;
+    let can_enter = binop andnot(policy, a20m) : bits<1>;
+    let can_enter = binop andnot(can_enter, bad_cr) : bits<1>;
+    let rejected_entry = binop andnot(outside, can_enter) : bits<1>;
+    let gp_code = const 0 : bits<32>;
+    fault GP when rejected_entry code gp_code;
+
+    expand vmx_memory_address(0, 8, outside) -> (address);
+    let pointer = load_cond(address, outside) : bits<64>;
+    let low = trunc(pointer) : bits<12>;
+    let unaligned = cmp ne(low, (const 0 : bits<12>));
+    let high = binop lshr(pointer, physical_width) : bits<64>;
+    let beyond_width = cmp ne(high, (const 0 : bits<64>));
+    let bad_pointer = binop or(unaligned, beyond_width) : bits<1>;
+    let probe = binop andnot(outside, bad_pointer) : bits<1>;
+    opaque (revision) = vmx_region_revision(pointer, probe) : bits<32>;
+    // The full dword must compare equal to the advertised 31-bit revision.
+    // In particular, bit 31 is set for a shadow VMCS and must be clear here.
+    let supported_revision = binop and(expected_revision, (const 0x7fffffff : bits<64>)) : bits<64>;
+    let expected = trunc(supported_revision) : bits<32>;
+    let revision_matches = cmp eq(revision, expected);
+    let enter = binop and(probe, revision_matches) : bits<1>;
+    let invalid_entry = binop andnot(outside, enter) : bits<1>;
+
+    let reenter = binop and(in_vmx, local) : bits<1>;
+    expand bit(64, 4, state) -> (has_current);
+    let fail_valid = binop and(reenter, has_current) : bits<1>;
+    let fail_invalid = binop andnot(reenter, has_current) : bits<1>;
+    let fail_invalid = binop or(fail_invalid, invalid_entry) : bits<1>;
+    opaque () = vmxon_enter(enter, pointer) : bits<1>;
+
+    let status = select(fail_valid, (const 2 : bits<2>), (const 0 : bits<2>));
+    let status = select(fail_invalid, (const 1 : bits<2>), status);
+    expand vmx_status_flags_guarded(status, local);
+    opaque () = vmx_write_instruction_error((const 15 : bits<8>), fail_valid) : bits<1>;
+    branch nonroot to indirect(host_ip) mode dynamic;
+}
+
+template vmxoff_arch() {
+    opaque (state) = vmxoff_context() : bits<8>;
+    expand bit(8, 0, state) -> (vmx);
+    expand vmx_require_mode(vmx);
+    expand bit(8, 1, state) -> (nonroot);
+    let root = unop not(nonroot) : bits<1>;
+    expand vmx_require_cpl(root);
+    expand bit(8, 2, state) -> (seam_root);
+    let seam_fault = binop and(root, seam_root) : bits<1>;
+    fault GP when seam_fault code (const 0 : bits<32>);
+    let exit_reason = const 26 : bits<8>;
+    expand vmx_instruction_exit_target(exit_reason, nonroot) -> (host_ip);
+
+    expand bit(8, 3, state) -> (dual_monitor);
+    expand bit(8, 4, state) -> (has_current);
+    let fail = binop and(root, dual_monitor) : bits<1>;
+    let fail_valid = binop and(fail, has_current) : bits<1>;
+    let leave = binop andnot(root, dual_monitor) : bits<1>;
+
+    expand bit(8, 5, state) -> (keep_smis_blocked);
+    expand bit(8, 6, state) -> (smx);
+    expand bit(8, 7, state) -> (supports_seam);
+    let unblock_smis = binop andnot(leave, keep_smis_blocked) : bits<1>;
+    let enable_a20m = binop andnot(leave, smx) : bits<1>;
+    let write_seam_vmcs = binop and(leave, supports_seam) : bits<1>;
+    opaque () = vmxoff_leave(leave, unblock_smis, enable_a20m, write_seam_vmcs) : bits<1>;
+
+    let failure = select(fail_valid, (const 2 : bits<2>), (const 1 : bits<2>));
+    let status = select(fail, failure, (const 0 : bits<2>));
+    expand vmx_status_flags_guarded(status, root);
+    opaque () = vmx_write_instruction_error((const 23 : bits<8>), fail_valid) : bits<1>;
+    branch nonroot to indirect(host_ip) mode dynamic;
+}
+
+template vmx_entry_arch(reason: width, launch_state_bit: width, wrong_state_error: width) {
+    opaque (control, current, vmxon_pointer, physical_width, expected_revision) = vmx_pointer_context() : bits<64>;
+    expand vmx_pointer_access(control) -> (nonroot, root);
+    let operation = const reason : bits<8>;
+    expand vmx_instruction_exit_target(operation, nonroot) -> (host_ip);
+
+    // Intel SDM Vol. 3C §29.1 puts the shadow VMCS check before SS blocking,
+    // and SS blocking before validation of the requested launch state.
+    let has_current = cmp ne(current, (const 0xffffffffffffffff : bits<64>));
+    let probe = binop and(root, has_current) : bits<1>;
+    opaque (entry_state) = vmx_entry_state(current, probe) : bits<8>;
+    expand bit(8, 0, entry_state) -> (shadow);
+    expand bit(8, 1, entry_state) -> (ss_blocked);
+    expand bit(8, launch_state_bit, entry_state) -> (right_launch_state);
+    let usable = binop andnot(probe, shadow) : bits<1>;
+    let invalid_vmcs = binop andnot(root, usable) : bits<1>;
+    let wrong_launch_state = unop not(right_launch_state) : bits<1>;
+    let launch_error = select(wrong_launch_state, (const wrong_state_error : bits<32>), (const 0 : bits<32>));
+    let error = select(ss_blocked, (const 26 : bits<32>), launch_error);
+    let error = select(usable, error, (const 0 : bits<32>));
+    let entry_blocked = binop or(ss_blocked, wrong_launch_state) : bits<1>;
+    let enter = binop andnot(usable, entry_blocked) : bits<1>;
+
+    opaque (entry_ip, entry_error) = vmx_entry_attempt(operation, enter) : bits<64>;
+    let entry_error = trunc(entry_error) : bits<32>;
+    let error = select(enter, entry_error, error);
+    let failed = cmp ne(error, (const 0 : bits<32>));
+    let entry_transfer = binop andnot(enter, failed) : bits<1>;
+    let transfer = binop or(nonroot, entry_transfer) : bits<1>;
+    let target = select(nonroot, host_ip, entry_ip);
+    let returned = binop andnot(root, transfer) : bits<1>;
+    let status = select(invalid_vmcs, (const 1 : bits<2>), (const 2 : bits<2>));
+    expand vmx_status_flags_guarded(status, returned);
+    opaque () = vmx_write_instruction_error(error, failed) : bits<1>;
+    branch transfer to indirect(target) mode dynamic;
+}
+
+template vmx_update_pointer_arch(operation: width, bad_address: width, vmxon_address: width) {
+    opaque (control, current, vmxon_pointer, physical_width, expected_revision) = vmx_pointer_context() : bits<64>;
+    expand vmx_pointer_access(control) -> (nonroot, root);
+    let reason = const operation : bits<8>;
+    expand vmx_instruction_exit_target(reason, nonroot) -> (host_ip);
+    expand vmx_memory_address(0, 8, root) -> (address);
+    let pointer = load_cond(address, root) : bits<64>;
+    let low = trunc(pointer) : bits<12>;
+    let low_zero = const 0 : bits<12>;
+    let unaligned = cmp ne(low, low_zero);
+    let high = binop lshr(pointer, physical_width) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let beyond_width = cmp ne(high, zero);
+    let invalid_address = binop or(unaligned, beyond_width) : bits<1>;
+    let aliases_vmxon = cmp eq(pointer, vmxon_pointer);
+    let vmxon_error = const vmxon_address : bits<8>;
+    let address_error = const bad_address : bits<8>;
+    let no_error = const 0 : bits<8>;
+    let error = select(aliases_vmxon, vmxon_error, no_error);
+    let error = select(invalid_address, address_error, error);
+    let error = select(root, error, no_error);
+
+    static if eq(operation, 21) {
+        let valid_pointer = cmp eq(error, no_error);
+        let probe = binop and(root, valid_pointer) : bits<1>;
+        opaque (revision) = vmx_region_revision(pointer, probe) : bits<32>;
+        let revision_id = trunc(revision) : bits<31>;
+        let expected = trunc(expected_revision) : bits<31>;
+        let wrong_revision = cmp ne(revision_id, expected);
+        expand bit(32, 31, revision) -> (shadow);
+        expand bit(64, 2, control) -> (allow_shadow);
+        let invalid_shadow = binop andnot(shadow, allow_shadow) : bits<1>;
+        let wrong_header = binop or(wrong_revision, invalid_shadow) : bits<1>;
+        let failed_probe = binop and(probe, wrong_header) : bits<1>;
+        let error = select(failed_probe, (const 11 : bits<8>), error);
+        let clear_current = const 0 : bits<1>;
+    } else {
+        let clear_current = cmp eq(pointer, current);
+    }
+    let failed = cmp ne(error, no_error);
+    let succeeded = binop andnot(root, failed) : bits<1>;
+    let clear_current = binop and(succeeded, clear_current) : bits<1>;
+    opaque () = vmx_pointer_update(reason, pointer, succeeded, clear_current) : bits<1>;
+
+    let invalid_pointer = const 0xffffffffffffffff : bits<64>;
+    let no_current = cmp eq(current, invalid_pointer);
+    let fail_invalid = const 1 : bits<8>;
+    let fail_valid = const 2 : bits<8>;
+    let failure_status = select(no_current, fail_invalid, fail_valid);
+    let status = select(failed, failure_status, no_error);
+    expand vmx_status_flags_guarded(status, root);
+    let report_error = binop andnot(failed, no_current) : bits<1>;
+    opaque () = vmx_write_instruction_error(error, report_error) : bits<1>;
+    branch nonroot to indirect(host_ip) mode dynamic;
+}
+
+template vmptrst_arch() {
+    opaque (control, current, vmxon_pointer, physical_width, expected_revision) = vmx_pointer_context() : bits<64>;
+    expand vmx_pointer_access(control) -> (nonroot, root);
+    let reason = const 22 : bits<8>;
+    expand vmx_instruction_exit_target(reason, nonroot) -> (host_ip);
+    expand vmx_memory_address(0, 8, root) -> (address);
+    store_cond(address, current, root);
+    let success = const 0 : bits<2>;
+    expand vmx_status_flags_guarded(success, root);
+    branch nonroot to indirect(host_ip) mode dynamic;
 }
 
 template vmxwrite() {
@@ -653,24 +2206,309 @@ template invvpid() {
     finish fallthrough;
 }
 
-// VMfailInvalid and VMfailValid leave the destination unchanged; only a
-// VMsucceed (status 0) writes the field value.
+// Common EPTP validation from SDM 29.2.1.1. The environment supplies the
+// effective physical width. Each instruction handles bit 7 at its call site.
+fragment vmx_eptp_invalid(eptp: bits<64>, caps: bits<64>, physical_bits: bits<64>) -> (invalid) {
+    let memory_type = trunc(eptp) : bits<3>;
+    let uncacheable = cmp eq(memory_type, (const 0 : bits<3>));
+    let writeback = cmp eq(memory_type, (const 6 : bits<3>));
+    expand bit(64, 8, caps) -> (supports_uc);
+    expand bit(64, 14, caps) -> (supports_wb);
+    let uc_valid = binop and(uncacheable, supports_uc) : bits<1>;
+    let wb_valid = binop and(writeback, supports_wb) : bits<1>;
+    let type_valid = binop or(uc_valid, wb_valid) : bits<1>;
+    let bad_type = unop not(type_valid) : bits<1>;
+
+    let shifted = binop lshr(eptp, (const 3 : bits<64>)) : bits<64>;
+    let walk_length = trunc(shifted) : bits<3>;
+    let walk4 = cmp eq(walk_length, (const 3 : bits<3>));
+    let walk5 = cmp eq(walk_length, (const 4 : bits<3>));
+    expand bit(64, 6, caps) -> (supports_walk4);
+    expand bit(64, 7, caps) -> (supports_walk5);
+    let walk4_valid = binop and(walk4, supports_walk4) : bits<1>;
+    let walk5_valid = binop and(walk5, supports_walk5) : bits<1>;
+    let walk_valid = binop or(walk4_valid, walk5_valid) : bits<1>;
+    let bad_walk = unop not(walk_valid) : bits<1>;
+
+    expand bit(64, 6, eptp) -> (accessed_dirty);
+    expand bit(64, 21, caps) -> (supports_ad);
+    let bad_ad = binop andnot(accessed_dirty, supports_ad) : bits<1>;
+    let zero = const 0 : bits<64>;
+    let reserved = binop and(eptp, (const 0xf00 : bits<64>)) : bits<64>;
+    let beyond_width = binop lshr(eptp, physical_bits) : bits<64>;
+    let forbidden = binop or(reserved, beyond_width) : bits<64>;
+    let bad_bits = cmp ne(forbidden, zero);
+    let invalid = binop or(bad_type, bad_walk) : bits<1>;
+    let invalid = binop or(invalid, bad_ad) : bits<1>;
+    let invalid = binop or(invalid, bad_bits) : bits<1>;
+}
+
+fragment vmx_invvpid_invalid(kind: bits<64>, vpid: bits<64>, linear: bits<64>) -> (invalid) {
+    let zero = const 0 : bits<64>;
+    let reserved = binop lshr(vpid, (const 16 : bits<64>)) : bits<64>;
+    let reserved_set = cmp ne(reserved, zero);
+    let no_vpid = cmp eq(vpid, zero);
+    let all_contexts = cmp eq(kind, (const 2 : bits<64>));
+    let missing_vpid = binop andnot(no_vpid, all_contexts) : bits<1>;
+
+    // Intel SDM Vol. 3A §4.5.4 validates the target at the implemented
+    // linear-address width, independently of the active paging mode. The
+    // same sign extension implements CET's LA_adjust.
+    expand cet_canonicalize_cpuid_ssp(linear) -> (canonical);
+    let noncanonical = cmp ne(linear, canonical);
+    let individual = cmp eq(kind, zero);
+    let bad_target = binop and(individual, noncanonical) : bits<1>;
+    let invalid = binop or(reserved_set, missing_vpid) : bits<1>;
+    let invalid = binop or(invalid, bad_target) : bits<1>;
+}
+
+template vmx_invalidate_arch(vpid: width, reason: width, apx: width) {
+    static if apx {
+        expand require_apx();
+    }
+    opaque (control, current, secondary, caps, physical_bits) = vmx_invalidation_context() : bits<64>;
+    let active = trunc(control) : bits<1>;
+    static if vpid {
+        expand bit(64, 37, secondary) -> (feature);
+        expand bit(64, 32, caps) -> (instruction);
+        let type_bit_base = const 40 : bits<64>;
+    } else {
+        expand bit(64, 33, secondary) -> (feature);
+        expand bit(64, 20, caps) -> (instruction);
+        let type_bit_base = const 24 : bits<64>;
+    }
+    let supported = binop and(feature, instruction) : bits<1>;
+    let enabled = binop and(active, supported) : bits<1>;
+    expand vmx_require_mode(enabled);
+    expand bit(64, 1, control) -> (nonroot);
+    let root = unop not(nonroot) : bits<1>;
+    expand vmx_require_cpl(root);
+    let exit_reason = const reason : bits<8>;
+    expand vmx_instruction_exit_target(exit_reason, nonroot) -> (host_ip);
+
+    let source = read operand 0 : bits<operand_width(0)>;
+    let kind = zext(source) : bits<64>;
+    static if vpid {
+        let defined_type = cmp ult(kind, (const 4 : bits<64>));
+    } else {
+        let single = cmp eq(kind, (const 1 : bits<64>));
+        let global = cmp eq(kind, (const 2 : bits<64>));
+        let defined_type = binop or(single, global) : bits<1>;
+    }
+    let small_kind = binop and(kind, (const 3 : bits<64>)) : bits<64>;
+    let type_bit = binop add(type_bit_base, small_kind) : bits<64>;
+    let supported_bits = binop lshr(caps, type_bit) : bits<64>;
+    let supported_type = trunc(supported_bits) : bits<1>;
+    let valid_type = binop and(defined_type, supported_type) : bits<1>;
+    let read_descriptor = binop and(root, valid_type) : bits<1>;
+    // Keep the segment tag for the guarded load. Canonicality checks the
+    // linear address, including any FS or GS base in architectural mode.
+    let address = effective_address operand 1;
+    static if long_mode {
+        expand long_linear_operand(1) -> (linear);
+        expand require_canonical_operand(1, linear, read_descriptor, 15);
+    }
+    let descriptor = load_cond(address, read_descriptor) : bits<128>;
+    let low = vec_extract(descriptor, 0) : bits<64>;
+    let high = vec_extract(descriptor, 1) : bits<64>;
+
+    static if vpid {
+        expand vmx_invvpid_invalid(kind, low, high) -> (bad_descriptor);
+    } else {
+        expand vmx_eptp_invalid(low, caps, physical_bits) -> (bad_eptp);
+        let bad_single = binop and(single, bad_eptp) : bits<1>;
+        expand bit(64, 7, low) -> (shadow_stack);
+        let shadow_stack = binop and(single, shadow_stack) : bits<1>;
+        let reserved_high = cmp ne(high, (const 0 : bits<64>));
+        let unresolved_eptp = binop or(shadow_stack, reserved_high) : bits<1>;
+        let check_extra = binop andnot(read_descriptor, bad_single) : bits<1>;
+        let check_extra = binop and(check_extra, unresolved_eptp) : bits<1>;
+        opaque (bad_extra) = vmx_invept_extra_invalid(kind, low, high, check_extra) : bits<1>;
+        let bad_extra = binop and(check_extra, bad_extra) : bits<1>;
+        let bad_descriptor = binop or(bad_single, bad_extra) : bits<1>;
+    }
+    let invalid_type = unop not(valid_type) : bits<1>;
+    let invalid = binop or(invalid_type, bad_descriptor) : bits<1>;
+    let failure = binop and(root, invalid) : bits<1>;
+    let invalidate = binop andnot(root, invalid) : bits<1>;
+    opaque () = vmx_invalidation_apply(exit_reason, kind, low, high, invalidate) : bits<1>;
+
+    let invalid_pointer = const 0xffffffffffffffff : bits<64>;
+    let no_current = cmp eq(current, invalid_pointer);
+    let failure_status = select(no_current, (const 1 : bits<8>), (const 2 : bits<8>));
+    let status = select(failure, failure_status, (const 0 : bits<8>));
+    expand vmx_status_flags_guarded(status, root);
+    let report_error = binop andnot(failure, no_current) : bits<1>;
+    opaque () = vmx_write_instruction_error((const 28 : bits<8>), report_error) : bits<1>;
+    branch nonroot to indirect(host_ip) mode dynamic;
+}
+
+fragment vmread_destination(value: value, succeeded: bits<1>, checked: const) {
+    static if operand_is_memory(0) {
+        static if checked {
+            expand vmx_memory_address(0, 8, succeeded) -> (target);
+        } else {
+            let target = effective_address operand 0;
+        }
+        store_cond(target, value, succeeded);
+    } else {
+        when succeeded {
+            static if long_mode {
+                write decoded operand 0 <- value : bits<64> parent bits<64> preserve;
+            } else {
+                write decoded operand 0 <- value : bits<32> parent bits<32> preserve;
+            }
+        }
+    }
+}
+
+// VMfailInvalid and VMfailValid leave the destination unchanged.
 template vmread() {
     let field = read operand 1 : bits<operand_width(1)>;
     opaque (value, status) = vmread_state(field) : bits<operand_width(0)>;
     let read_status = trunc(status) : bits<2>;
     let read_no_failure = const 0 : bits<2>;
     let read_succeeded = cmp eq(read_status, read_no_failure);
-    static if operand_is_memory(0) {
-        let read_target = effective_address operand 0;
-        store_cond(read_target, value, read_succeeded);
-    } else {
-        let read_previous = read operand 0 : bits<operand_width(0)>;
-        let read_result = select(read_succeeded, value, read_previous);
-        write operand 0 <- read_result;
-    }
+    expand vmread_destination(value, read_succeeded, 0);
     expand vmx_status_flags(status);
     finish fallthrough;
+}
+
+// VMREAD and VMWRITE can execute in VMX non-root with VMCS shadowing. A
+// disabled shadow, a high encoding bit or a set bitmap bit causes an exit
+// before CPL and pointer validation. The bitmap lookup short-circuits when
+// the first two conditions already require that exit.
+fragment vmx_field_entry(control: bits<64>, field: bits<64>, reason: bits<8>)
+        -> (guest, intercepted, execute, completed, encoding_valid) {
+    expand bit(64, 1, control) -> (guest);
+    expand bit(64, 2, control) -> (shadowing);
+    let beyond_bitmap = binop lshr(field, (const 15 : bits<64>)) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let high_bits = cmp ne(beyond_bitmap, zero);
+    let shadow_disabled = unop not(shadowing) : bits<1>;
+    let force_exit = binop or(shadow_disabled, high_bits) : bits<1>;
+    let probe = binop andnot(guest, force_exit) : bits<1>;
+    let index = trunc(field) : bits<15>;
+    opaque (bitmap) = vmx_field_bitmap(reason, index, probe) : bits<1>;
+    let bitmap_hit = binop and(probe, bitmap) : bits<1>;
+    let exit_requested = binop or(force_exit, bitmap_hit) : bits<1>;
+    let intercepted = binop and(guest, exit_requested) : bits<1>;
+    let completed = unop not(intercepted) : bits<1>;
+    expand vmx_require_cpl(completed);
+
+    expand bit(64, 3, control) -> (valid_current);
+    expand bit(64, 4, control) -> (valid_link);
+    let valid_pointer = select(guest, valid_link, valid_current);
+    let execute = binop and(completed, valid_pointer) : bits<1>;
+
+    // Intel SDM Table 27-22: bit 12 is reserved, and high access is
+    // available only for encodings of fixed-width 64-bit fields.
+    expand bit(64, 12, field) -> (reserved);
+    let width_bits = binop lshr(field, (const 13 : bits<64>)) : bits<64>;
+    let width = trunc(width_bits) : bits<2>;
+    let width_64 = cmp eq(width, (const 1 : bits<2>));
+    let high_access = trunc(field) : bits<1>;
+    let invalid_high = binop andnot(high_access, width_64) : bits<1>;
+    let invalid_encoding = binop or(high_bits, reserved) : bits<1>;
+    let invalid_encoding = binop or(invalid_encoding, invalid_high) : bits<1>;
+    let encoding_valid = unop not(invalid_encoding) : bits<1>;
+}
+
+fragment vmx_field_access(field: bits<64>, execute: bits<1>, encoding_valid: bits<1>)
+        -> (access, unsupported) {
+    let probe = binop and(execute, encoding_valid) : bits<1>;
+    opaque (supported) = vmx_field_supported(field, probe) : bits<1>;
+    let access = binop and(probe, supported) : bits<1>;
+    let unsupported = binop andnot(execute, access) : bits<1>;
+}
+
+// Carry only the meaningful part between a GPR/memory operand and a VMCS
+// field. On high access the environment maps the low 32 bits to the selected
+// high half of the 64-bit field. Outside IA-32e mode the caller presents the
+// operand at 32 bits and zero-extends for a full write.
+fragment vmx_field_value(field: bits<64>, value: bits<64>) -> (part) {
+    let width_bits = binop lshr(field, (const 13 : bits<64>)) : bits<64>;
+    let width = trunc(width_bits) : bits<2>;
+    let short = cmp eq(width, (const 0 : bits<2>));
+    let dword = cmp eq(width, (const 2 : bits<2>));
+    let high_access = trunc(field) : bits<1>;
+    let low32 = binop or(dword, high_access) : bits<1>;
+    let part32 = binop and(value, (const 0xffffffff : bits<64>)) : bits<64>;
+    let part16 = binop and(value, (const 0xffff : bits<64>)) : bits<64>;
+    let part = select(low32, part32, value);
+    let part = select(short, part16, part);
+}
+
+fragment vmx_field_status(execute: bits<1>, completed: bits<1>, error: bits<8>) {
+    let report_error = cmp ne(error, (const 0 : bits<8>));
+    let vmcs_status = select(report_error, (const 2 : bits<2>), (const 0 : bits<2>));
+    let status = select(execute, vmcs_status, (const 1 : bits<2>));
+    expand vmx_status_flags_guarded(status, completed);
+    opaque () = vmx_write_instruction_error(error, report_error) : bits<1>;
+}
+
+fragment vmx_instruction_exit_target(reason: bits<8>, intercepted: bits<1>) -> (host_ip) {
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = vmx_instruction_exit(reason, intercepted, instruction_address, instruction_length) : bits<64>;
+}
+
+template vmread_arch() {
+    opaque (control) = vmx_field_context() : bits<64>;
+    let vmx = trunc(control) : bits<1>;
+    expand vmx_require_mode(vmx);
+    let encoding = read operand 1 : bits<operand_width(1)>;
+    let field = zext(encoding) : bits<64>;
+    let reason = const 23 : bits<8>;
+    expand vmx_field_entry(control, field, reason) -> (guest, intercepted, execute, completed, encoding_valid);
+    expand vmx_instruction_exit_target(reason, intercepted) -> (host_ip);
+    expand vmx_field_access(field, execute, encoding_valid) -> (access, unsupported);
+    let error = select(unsupported, (const 12 : bits<8>), (const 0 : bits<8>));
+    let unused = const 0 : bits<64>;
+    opaque (value) = vmx_field_transfer(reason, field, unused, guest, access) : bits<64>;
+    expand vmx_field_value(field, value) -> (part);
+    let result = vec_resize unsigned(part) from(64) lanes(operand_width(0), 1);
+    expand vmread_destination(result, access, 1);
+    expand vmx_field_status(execute, completed, error);
+    branch intercepted to indirect(host_ip) mode dynamic;
+}
+
+template vmwrite_arch() {
+    opaque (control) = vmx_field_context() : bits<64>;
+    let vmx = trunc(control) : bits<1>;
+    expand vmx_require_mode(vmx);
+    let encoding = read operand 0 : bits<operand_width(0)>;
+    let field = zext(encoding) : bits<64>;
+    let reason = const 25 : bits<8>;
+    expand vmx_field_entry(control, field, reason) -> (guest, intercepted, execute, completed, encoding_valid);
+    expand vmx_instruction_exit_target(reason, intercepted) -> (host_ip);
+
+    // A valid pointer enables the source load even with an unsupported or
+    // read-only VMCS field. A source fault then precedes the VMfail.
+    static if operand_is_memory(1) {
+        expand vmx_memory_address(1, 8, execute) -> (source_address);
+        let value = load_cond(source_address, execute) : bits<operand_width(1)>;
+    } else {
+        let value = read operand 1 : bits<operand_width(1)>;
+    }
+    let value = zext(value) : bits<64>;
+    expand vmx_field_access(field, execute, encoding_valid) -> (supported, unsupported);
+
+    // Field type 1 is VM-exit information. IA32_VMX_MISC[29] allows
+    // VMWRITE to update these fields on processors that advertise it.
+    let type_bits = binop lshr(field, (const 10 : bits<64>)) : bits<64>;
+    let field_type = trunc(type_bits) : bits<2>;
+    let exit_info = cmp eq(field_type, (const 1 : bits<2>));
+    expand bit(64, 5, control) -> (write_exit_info);
+    let read_only = binop andnot(exit_info, write_exit_info) : bits<1>;
+    let rejected = binop and(supported, read_only) : bits<1>;
+    let access = binop andnot(supported, read_only) : bits<1>;
+    let error = select(rejected, (const 13 : bits<8>), (const 0 : bits<8>));
+    let error = select(unsupported, (const 12 : bits<8>), error);
+    expand vmx_field_value(field, value) -> (part);
+    opaque (unused) = vmx_field_transfer(reason, field, part, guest, access) : bits<64>;
+    expand vmx_field_status(execute, completed, error);
+    branch intercepted to indirect(host_ip) mode dynamic;
 }
 
 template vmfunc() {
@@ -680,22 +2518,487 @@ template vmfunc() {
     finish fallthrough;
 }
 
+template vmfunc_arch() {
+    opaque (state, current_eptp, caps, physical_bits) = vmfunc_context() : bits<64>;
+    expand bit(64, 0, state) -> (nonroot);
+    expand bit(64, 1, state) -> (enabled);
+    let active = binop and(nonroot, enabled) : bits<1>;
+    let function = read reg RAX : bits<32>;
+    let in_range = cmp ult(function, (const 64 : bits<32>));
+    let allowed = binop and(active, in_range) : bits<1>;
+    let undefined = unop not(allowed) : bits<1>;
+    fault UD when undefined;
+
+    // Intel SDM Vol. 3C §27.6.14 reserves all VM functions except function 0.
+    let eptp_function = cmp eq(function, (const 0 : bits<32>));
+    expand bit(64, 2, state) -> (eptp_enabled);
+    let selected = binop and(eptp_function, eptp_enabled) : bits<1>;
+    let index = read reg RCX : bits<32>;
+    let valid_index = cmp ult(index, (const 512 : bits<32>));
+    let eligible = binop and(allowed, selected) : bits<1>;
+    let eligible = binop and(eligible, valid_index) : bits<1>;
+    expand bit(64, 3, state) -> (trace_exit);
+    let read_entry = binop andnot(eligible, trace_exit) : bits<1>;
+    opaque (eptp) = vmfunc_eptp_read(index, read_entry) : bits<64>;
+
+    expand vmx_eptp_invalid(eptp, caps, physical_bits) -> (bad_eptp);
+    expand bit(64, 7, eptp) -> (reserved_bit);
+    let eptp_delta = binop xor(current_eptp, eptp) : bits<64>;
+    let walk_length_delta = binop and(eptp_delta, (const 0x38 : bits<64>)) : bits<64>;
+    let changed_walk_length = cmp ne(walk_length_delta, (const 0 : bits<64>));
+    let invalid_eptp = binop or(bad_eptp, reserved_bit) : bits<1>;
+    let invalid_eptp = binop or(invalid_eptp, changed_walk_length) : bits<1>;
+    let install = binop andnot(read_entry, invalid_eptp) : bits<1>;
+    let exit = binop andnot(allowed, install) : bits<1>;
+
+    expand bit(64, 4, state) -> (supports_ve);
+    expand bit(64, 5, state) -> (vpid_enabled);
+    let write_index = binop and(install, supports_ve) : bits<1>;
+    let invalidate = binop andnot(install, vpid_enabled) : bits<1>;
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = vmfunc_effect(exit, install, eptp, index, write_index, invalidate, instruction_address, instruction_length) : bits<64>;
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
+fragment svm_svme() -> (enabled) {
+    let efer = choose MSR_IA32_EFER;
+    let svme_mask = const 0x1000 : bits<64>;
+    let svme = binop and(efer, svme_mask) : bits<64>;
+    let zero = const 0 : bits<64>;
+    let enabled = cmp ne(svme, zero);
+}
+
+template svm_call_arch(prefixed: width) {
+    opaque (controls) = svm_call_context() : bits<8>;
+    expand svm_svme() -> (svme);
+    expand bit(8, 0, controls) -> (has_svm);
+    let enabled = binop and(has_svm, svme) : bits<1>;
+    let disabled = unop not(enabled) : bits<1>;
+    fault SVM_UD when disabled;
+
+    // Both encodings are valid at every CPL and in every execution mode.
+    // In SEV-ES a prefixed call exits automatically. An intercepted ordinary
+    // call is a non-automatic exit, subject to SEV-SNP ReflectVC.
+    expand bit(8, 1, controls) -> (guest);
+    expand bit(8, 2, controls) -> (intercept);
+    expand bit(8, 3, controls) -> (sev_es);
+    expand bit(8, 5, controls) -> (reflect_vc);
+    let encrypted_guest = binop and(guest, sev_es) : bits<1>;
+    let prefixed_encoding = const prefixed : bits<1>;
+    let automatic = binop and(prefixed_encoding, encrypted_guest) : bits<1>;
+    let ordinary_intercept = binop andnot(intercept, automatic) : bits<1>;
+    let call_code = const 0x81 : bits<32>;
+    expand svm_instruction_intercept(guest, ordinary_intercept, sev_es, reflect_vc, call_code) -> (intercepted, ordinary_exit, reflected);
+    let exit_requested = binop or(automatic, intercepted) : bits<1>;
+    let no_exit = unop not(exit_requested) : bits<1>;
+    fault SVM_UD when no_exit;
+
+    let exit = binop or(automatic, ordinary_exit) : bits<1>;
+    let exit_code = select(automatic, (const 0x403 : bits<32>), call_code);
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    let no_rax = const 0 : bits<64>;
+    let no_cpl = const 0 : bits<8>;
+    static if prefixed {
+        expand bit(8, 4, controls) -> (parameter_enabled);
+        let publish = binop and(automatic, parameter_enabled) : bits<1>;
+        let rax = read reg RAX : bits<64>;
+        expand cpl() -> (level);
+        let parameter = select(publish, rax, no_rax);
+        let parameter_cpl = select(publish, level, no_cpl);
+    } else {
+        let publish = const 0 : bits<1>;
+        let parameter = snapshot(no_rax) : bits<64>;
+        let parameter_cpl = snapshot(no_cpl) : bits<8>;
+    }
+    opaque (host_ip) = svm_call_exit(exit_code, instruction_length, automatic, publish, parameter, parameter_cpl, exit, reflected) : bits<64>;
+    jump indirect(host_ip) mode dynamic;
+}
+
+// AMD APM Vol. 3: activation checks precede any intercept or VMCB access.
+fragment svm_require_enabled(enabled: bits<1>) {
+    let disabled = unop not(enabled) : bits<1>;
+    static if long_mode {
+        let invalid = snapshot(disabled) : bits<1>;
+    } else {
+        let cr0 = read reg CR0 : bits<64>;
+        let protected_mode = trunc(cr0) : bits<1>;
+        let real_mode = unop not(protected_mode) : bits<1>;
+        let flags = read reg RFLAGS_CONTROL : bits<64>;
+        let vm_mask = const 0x20000 : bits<64>;
+        let vm = binop and(flags, vm_mask) : bits<64>;
+        let zero = const 0 : bits<64>;
+        let virtual_8086 = cmp ne(vm, zero);
+        let invalid_mode = binop or(real_mode, virtual_8086) : bits<1>;
+        let invalid = binop or(disabled, invalid_mode) : bits<1>;
+    }
+    fault SVM_UD when invalid;
+
+    let cs = read reg CS : bits<16>;
+    let cpl = trunc(cs) : bits<2>;
+    let ring0 = const 0 : bits<2>;
+    let unprivileged = cmp ne(cpl, ring0);
+    let error = const 0 : bits<32>;
+    fault SVM_GP when unprivileged code error;
+}
+
+template svm_change_gif(set_gif: width) {
+    opaque (controls) = svm_gif_controls() : bits<16>;
+    expand svm_svme() -> (svme);
+    let has_svm = trunc(controls) : bits<1>;
+    let svm_active = binop and(has_svm, svme) : bits<1>;
+    static if set_gif {
+        // AMD also recognizes STGI if SVM Lock or SKINIT/DEV is available.
+        let alternatives_mask = const 6 : bits<16>;
+        let alternatives = binop and(controls, alternatives_mask) : bits<16>;
+        let alternate = cmp ne(alternatives, (const 0 : bits<16>));
+        let enabled = binop or(svm_active, alternate) : bits<1>;
+        expand bit(16, 5, controls) -> (intercept);
+        let exit_code = const 0x84 : bits<32>;
+    } else {
+        let enabled = snapshot(svm_active) : bits<1>;
+        expand bit(16, 6, controls) -> (intercept);
+        let exit_code = const 0x85 : bits<32>;
+    }
+    expand svm_require_enabled(enabled);
+
+    // RFLAGS.IF and the interrupt shadow are separate state. The guest
+    // instruction updates VMCB.VGIF only with virtual GIF enabled.
+    expand bit(16, 3, controls) -> (guest);
+    expand bit(16, 7, controls) -> (encrypted);
+    expand bit(16, 8, controls) -> (reflect_vc);
+    expand svm_instruction_intercept(guest, intercept, encrypted, reflect_vc, exit_code) -> (intercepted, exit, reflected);
+    let address = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = svm_gif_vmexit(exit_code, exit, reflected, address, length) : bits<64>;
+    expand bit(16, 4, controls) -> (virtual_enabled);
+    let virtual_gif = binop and(guest, virtual_enabled) : bits<1>;
+    let physical = unop not(virtual_gif) : bits<1>;
+    let write_physical = binop andnot(physical, intercepted) : bits<1>;
+    let write_virtual = binop andnot(virtual_gif, intercepted) : bits<1>;
+    let gif = const set_gif : bits<1>;
+    when write_physical {
+        write reg SVM_GIF <- gif : bits<1>;
+    }
+    when write_virtual {
+        write reg SVM_VGIF <- gif : bits<1>;
+    }
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
+// Vol. 2, Table 15-7 places address #GP before the VMRUN, VMLOAD and VMSAVE
+// intercepts. The address uses the rAX width selected by the address size.
+fragment svm_vmcb_address(physical_width: bits<64>) -> (vmcb) {
+    let pointer = read reg RAX : bits<addr_width>;
+    let low = trunc(pointer) : bits<12>;
+    let unaligned = cmp ne(low, (const 0 : bits<12>));
+    let vmcb = zext(pointer) : bits<64>;
+    let upper = binop lshr(vmcb, physical_width) : bits<64>;
+    let beyond_width = cmp ne(upper, (const 0 : bits<64>));
+    let invalid = binop or(unaligned, beyond_width) : bits<1>;
+    fault SVM_GP when invalid code (const 0 : bits<32>);
+}
+
 template vmrun() {
-    let vmcb = read reg RAX : bits<64>;
+    let vmcb = read reg RAX : bits<addr_width>;
     opaque () = vmrun_state(vmcb) : bits<1>;
     finish fallthrough;
 }
 
+// AMD APM Vol. 2 §15.5 specifies checks on the raw save-area fields before
+// guest architectural state is loaded. Processor-dependent reserved masks
+// and other guest controls are validated by the entry environment.
+fragment vmrun_invalid_guest(state: bits<384>) -> (invalid) {
+    let cr0 = vec_extract(state, 0) : bits<64>;
+    let cr4 = vec_extract(state, 1) : bits<64>;
+    let efer = vec_extract(state, 2) : bits<64>;
+    let dr6 = vec_extract(state, 3) : bits<64>;
+    let dr7 = vec_extract(state, 4) : bits<64>;
+    let cs_attr = vec_extract(state, 5) : bits<64>;
+
+    let svme = snapshot(efer[12:12]) : bits<1>;
+    let missing_svme = unop not(svme) : bits<1>;
+    let cache_disable = snapshot(cr0[30:30]) : bits<1>;
+    let not_writethrough = snapshot(cr0[29:29]) : bits<1>;
+    let bad_cache = binop andnot(not_writethrough, cache_disable) : bits<1>;
+    let debug_bits = binop or(dr6, dr7) : bits<64>;
+    let register_bits = binop or(cr0, debug_bits) : bits<64>;
+    let high_bits = snapshot(register_bits[63:32]) : bits<32>;
+    let reserved_high = cmp ne(high_bits, (const 0 : bits<32>));
+
+    let lme = snapshot(efer[8:8]) : bits<1>;
+    let paging = snapshot(cr0[31:31]) : bits<1>;
+    let long_guest = binop and(lme, paging) : bits<1>;
+    let protected_mode = snapshot(cr0[0:0]) : bits<1>;
+    let pae = snapshot(cr4[5:5]) : bits<1>;
+    let long_ready = binop and(protected_mode, pae) : bits<1>;
+    let bad_long_controls = binop andnot(long_guest, long_ready) : bits<1>;
+    let long_code = snapshot(cs_attr[9:9]) : bits<1>;
+    let default_big = snapshot(cs_attr[10:10]) : bits<1>;
+    let bad_code = binop and(long_code, default_big) : bits<1>;
+    let bad_long_code = binop and(long_guest, bad_code) : bits<1>;
+
+    let cet = snapshot(cr4[23:23]) : bits<1>;
+    let write_protect = snapshot(cr0[16:16]) : bits<1>;
+    let bad_cet = binop andnot(cet, write_protect) : bits<1>;
+    let invalid = binop or(missing_svme, bad_cache) : bits<1>;
+    let invalid = binop or(invalid, reserved_high) : bits<1>;
+    let invalid = binop or(invalid, bad_long_controls) : bits<1>;
+    let invalid = binop or(invalid, bad_long_code) : bits<1>;
+    let invalid = binop or(invalid, bad_cet) : bits<1>;
+}
+
+// AMD APM §15.20 and §15.36.16 check VMCB.EVENTINJ only when valid. The
+// encrypted-guest restrictions use the incoming guest, not the current one.
+fragment vmrun_invalid_event(controls: bits<64>, event: bits<64>, guest_state: bits<384>) -> (invalid) {
+    let active = snapshot(event[31:31]) : bits<1>;
+    let error_valid = snapshot(event[11:11]) : bits<1>;
+    let nested = snapshot(event[13:13]) : bits<1>;
+    let kind = snapshot(event[10:8]) : bits<3>;
+    let vector = snapshot(event[7:0]) : bits<8>;
+    let external = cmp eq(kind, (const 0 : bits<3>));
+    let nmi = cmp eq(kind, (const 2 : bits<3>));
+    let exception = cmp eq(kind, (const 3 : bits<3>));
+    let software = cmp eq(kind, (const 4 : bits<3>));
+    let int1 = cmp eq(kind, (const 5 : bits<3>));
+    let syscall = cmp eq(kind, (const 7 : bits<3>));
+    let extended = binop or(int1, syscall) : bits<1>;
+    let legacy_type = binop or(external, nmi) : bits<1>;
+    let legacy_type = binop or(legacy_type, exception) : bits<1>;
+    let legacy_type = binop or(legacy_type, software) : bits<1>;
+
+    let cr4 = vec_extract(guest_state, 1) : bits<64>;
+    let fred = snapshot(cr4[32:32]) : bits<1>;
+    let fred_type = binop and(fred, extended) : bits<1>;
+    let type_valid = binop or(legacy_type, fred_type) : bits<1>;
+    let bad_type = unop not(type_valid) : bits<1>;
+    let not_vector1 = cmp ne(vector, (const 1 : bits<8>));
+    let bad_fred_vector = binop and(fred_type, not_vector1) : bits<1>;
+    let exception_only = binop or(error_valid, nested) : bits<1>;
+    let bad_fred_fields = binop andnot(exception_only, exception) : bits<1>;
+    let bad_fred_fields = binop and(fred, bad_fred_fields) : bits<1>;
+
+    // Baseline AMD exception vectors are 0, 1, 3–8, 10–14, 16–19 and 30.
+    // NMI has its own type. #CP requires CPU CET support, and #HV uses the
+    // Restricted Injection path below.
+    let vector_index = trunc(vector) : bits<5>;
+    let vector_index = zext(vector_index) : bits<32>;
+    let baseline_bit = binop lshr((const 0x400f7dfb : bits<32>), vector_index) : bits<32>;
+    let baseline_bit = trunc(baseline_bit) : bits<1>;
+    let in_range = cmp ult(vector, (const 32 : bits<8>));
+    let baseline = binop and(in_range, baseline_bit) : bits<1>;
+    let cp = cmp eq(vector, (const 21 : bits<8>));
+    let cet_supported = snapshot(controls[4:4]) : bits<1>;
+    let cp_valid = binop and(cp, cet_supported) : bits<1>;
+    let vector_valid = binop or(baseline, cp_valid) : bits<1>;
+    let bad_vector = unop not(vector_valid) : bits<1>;
+
+    let cr0 = vec_extract(guest_state, 0) : bits<64>;
+    let efer = vec_extract(guest_state, 2) : bits<64>;
+    let cs_attr = vec_extract(guest_state, 5) : bits<64>;
+    let paging = snapshot(cr0[31:31]) : bits<1>;
+    let lme = snapshot(efer[8:8]) : bits<1>;
+    let cs_long = snapshot(cs_attr[9:9]) : bits<1>;
+    let guest64 = binop and(paging, lme) : bits<1>;
+    let guest64 = binop and(guest64, cs_long) : bits<1>;
+    let overflow = cmp eq(vector, (const 4 : bits<8>));
+    let bounds = cmp eq(vector, (const 5 : bits<8>));
+    let legacy_overflow = binop andnot(overflow, fred) : bits<1>;
+    let unavailable64 = binop or(legacy_overflow, bounds) : bits<1>;
+    let bad_mode = binop and(guest64, unavailable64) : bits<1>;
+    let bad_exception = binop or(bad_vector, bad_mode) : bits<1>;
+    let bad_exception = binop and(exception, bad_exception) : bits<1>;
+
+    let breakpoint = cmp eq(vector, (const 3 : bits<8>));
+    let software_trap = binop or(breakpoint, overflow) : bits<1>;
+    let software_trap = binop and(exception, software_trap) : bits<1>;
+    let software_event = binop or(software, software_trap) : bits<1>;
+    let encrypted = snapshot(controls[2:2]) : bits<1>;
+    let bad_encrypted = binop and(encrypted, software_event) : bits<1>;
+    let bad_standard = binop or(bad_type, bad_exception) : bits<1>;
+    let bad_standard = binop or(bad_standard, bad_encrypted) : bits<1>;
+    let bad_fred = binop or(bad_fred_vector, bad_fred_fields) : bits<1>;
+    let bad_standard = binop or(bad_standard, bad_fred) : bits<1>;
+
+    let hv = cmp eq(vector, (const 28 : bits<8>));
+    let hv_exception = binop and(exception, hv) : bits<1>;
+    let hv_allowed = binop andnot(hv_exception, error_valid) : bits<1>;
+    let bad_restricted = unop not(hv_allowed) : bits<1>;
+    let restricted = snapshot(controls[3:3]) : bits<1>;
+    let bad_event = select(restricted, bad_restricted, bad_standard);
+    let invalid = binop and(active, bad_event) : bits<1>;
+}
+
+template vmrun_arch() {
+    opaque (state, physical_width) = vmrun_context() : bits<64>;
+    expand svm_svme() -> (svme);
+    let supported = snapshot(state[0:0]) : bits<1>;
+    let enabled = binop and(supported, svme) : bits<1>;
+    expand svm_require_enabled(enabled);
+    expand svm_vmcb_address(physical_width) -> (vmcb);
+
+    let intercepted = snapshot(state[1:1]) : bits<1>;
+    let encrypted = snapshot(state[2:2]) : bits<1>;
+    let reflect_vc = snapshot(state[3:3]) : bits<1>;
+    let encrypted_intercept = binop and(intercepted, encrypted) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, reflect_vc) : bits<1>;
+    let reflected = binop and(encrypted_intercept, reflect_vc) : bits<1>;
+    fault SVM_VC when guest_vc code (const 0x80 : bits<32>);
+
+    let prepare = unop not(intercepted) : bits<1>;
+    let address = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (controls, asid, eventinj, early_target) = vmrun_prepare(vmcb, prepare, address, length) : bits<64>;
+
+    // Both checks refer to the incoming VMCB, after the current guest's
+    // instruction intercept and after saving the local host state.
+    let intercept_enabled = snapshot(controls[0:0]) : bits<1>;
+    let platform_exit = snapshot(controls[1:1]) : bits<1>;
+    let early_exit = binop and(prepare, platform_exit) : bits<1>;
+    let missing_intercept = unop not(intercept_enabled) : bits<1>;
+    let zero_asid = cmp eq(asid, (const 0 : bits<64>));
+    let invalid_controls = binop or(missing_intercept, zero_asid) : bits<1>;
+    let local = binop andnot(prepare, early_exit) : bits<1>;
+    let check_guest = binop andnot(local, invalid_controls) : bits<1>;
+    opaque (guest_state) = vmrun_guest_state(vmcb, check_guest) : bits<384>;
+    expand vmrun_invalid_guest(guest_state) -> (invalid_guest);
+    let invalid_guest = binop and(check_guest, invalid_guest) : bits<1>;
+    let check_event = binop andnot(check_guest, invalid_guest) : bits<1>;
+    expand vmrun_invalid_event(controls, eventinj, guest_state) -> (invalid_event);
+    let invalid_event = binop and(check_event, invalid_event) : bits<1>;
+    let invalid_controls = binop and(local, invalid_controls) : bits<1>;
+    let invalid = binop or(invalid_controls, invalid_guest) : bits<1>;
+    let invalid = binop or(invalid, invalid_event) : bits<1>;
+    let reason = select(invalid, (const 0xffffffffffffffff : bits<64>), (const 0 : bits<64>));
+    let reason = select(intercepted, (const 0x80 : bits<64>), reason);
+    let continue_entry = unop not(early_exit) : bits<1>;
+    opaque (target) = vmrun_effect(vmcb, continue_entry, reason, reflected, address, length, guest_state, eventinj, invalid_event) : bits<64>;
+    let target = select(early_exit, early_target, target);
+    jump indirect(target) mode dynamic;
+}
+
 template vmload() {
-    let vmcb = read reg RAX : bits<64>;
+    let vmcb = read reg RAX : bits<addr_width>;
     opaque () = vmload_state(vmcb) : bits<1>;
     finish fallthrough;
 }
 
 template vmsave() {
-    let vmcb = read reg RAX : bits<64>;
+    let vmcb = read reg RAX : bits<addr_width>;
     opaque () = vmsave_state(vmcb) : bits<1>;
     finish fallthrough;
+}
+
+// AMD APM Appendix B packs each VMCB segment as selector, attributes,
+// effective limit and base. The four high attribute bits are adjacent to
+// the access byte in the VMCB and sit at bits 15:12 of the DSL cache.
+fragment svm_vmcb_segment(load: const, vmcb: bits<64>, offset: const, active: bits<1>,
+                          selector_reg: reg, attr_reg: reg, limit_reg: reg, base_reg: reg) {
+    let address = binop add(vmcb, (const offset : bits<64>)) : bits<64>;
+    static if load {
+        opaque (record) = svm_vmcb_state_read(address, active) : bits<128>;
+        let selector = snapshot(record[15:0]) : bits<16>;
+        let packed_attr = snapshot(record[31:16]) : bits<16>;
+        let limit = snapshot(record[63:32]) : bits<32>;
+        let raw_base = snapshot(record[127:64]) : bits<64>;
+        expand cet_canonicalize_cpuid_ssp(raw_base) -> (base);
+
+        let packed_attr = zext(packed_attr) : bits<32>;
+        let access = binop and(packed_attr, (const 0xff : bits<32>)) : bits<32>;
+        let flags = binop and(packed_attr, (const 0xf00 : bits<32>)) : bits<32>;
+        let flags = binop shl(flags, (const 4 : bits<32>)) : bits<32>;
+        let present = snapshot(access[7:7]) : bits<1>;
+        let unusable = select(present, (const 0 : bits<32>), (const 0x10000 : bits<32>));
+        let attribute = binop or(access, flags) : bits<32>;
+        let attribute = binop or(attribute, unusable) : bits<32>;
+        when active {
+            write reg selector_reg <- selector : bits<16>;
+            write reg attr_reg <- attribute : bits<32>;
+            write reg limit_reg <- limit : bits<32>;
+            write reg base_reg <- base : bits<64>;
+        }
+    } else {
+        let selector = read reg selector_reg : bits<16>;
+        let attribute = read reg attr_reg : bits<32>;
+        let limit = read reg limit_reg : bits<32>;
+        let base = read reg base_reg : bits<64>;
+        let unusable = snapshot(attribute[16:16]) : bits<1>;
+        let access_mask = select(unusable, (const 0x7f : bits<32>), (const 0xff : bits<32>));
+        let access = binop and(attribute, access_mask) : bits<32>;
+        let flags = binop lshr(attribute, (const 4 : bits<32>)) : bits<32>;
+        let flags = binop and(flags, (const 0xf00 : bits<32>)) : bits<32>;
+        let packed = binop or(access, flags) : bits<32>;
+        let packed_attr = trunc(packed) : bits<16>;
+
+        let empty = const 0 : bits<128>;
+        let record = vec_insert(empty, selector, 0);
+        let record = vec_insert(record, packed_attr, 1);
+        let record = vec_insert(record, limit, 1);
+        let record = vec_insert(record, base, 1);
+        opaque () = svm_vmcb_state_write(address, record, active) : bits<1>;
+    }
+}
+
+template svm_vmcb_transfer_arch(load: width) {
+    opaque (controls, physical_width) = svm_vmcb_transfer_context() : bits<64>;
+    expand svm_svme() -> (svme);
+    let supported = snapshot(controls[0:0]) : bits<1>;
+    let enabled = binop and(supported, svme) : bits<1>;
+    expand svm_require_enabled(enabled);
+
+    expand svm_vmcb_address(physical_width) -> (vmcb);
+
+    // Vol. 2 §15.33.1: the explicit intercept applies even when VMLOAD and
+    // VMSAVE virtualization is enabled. Its preconditions apply only when
+    // the feature is requested for this guest.
+    let guest = snapshot(controls[1:1]) : bits<1>;
+    static if load {
+        expand bit(64, 2, controls) -> (intercept);
+        let reason = const 0x82 : bits<8>;
+    } else {
+        expand bit(64, 3, controls) -> (intercept);
+        let reason = const 0x83 : bits<8>;
+    }
+    let intercepted = binop and(guest, intercept) : bits<1>;
+    let virtualization_supported = snapshot(controls[4:4]) : bits<1>;
+    let virtualization_enabled = snapshot(controls[5:5]) : bits<1>;
+    let virtualize = binop and(virtualization_supported, virtualization_enabled) : bits<1>;
+    let virtualize = binop and(guest, virtualize) : bits<1>;
+    let host_64_bit = snapshot(controls[6:6]) : bits<1>;
+    let nested_paging = snapshot(controls[7:7]) : bits<1>;
+    let sev = snapshot(controls[8:8]) : bits<1>;
+    let eligible = binop and(host_64_bit, nested_paging) : bits<1>;
+    let eligible = binop andnot(eligible, sev) : bits<1>;
+    let invalid_virtualization = binop andnot(virtualize, eligible) : bits<1>;
+    let instruction_exit = binop or(intercepted, invalid_virtualization) : bits<1>;
+    let nested_address = binop andnot(virtualize, instruction_exit) : bits<1>;
+
+    let address = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip, translated, outcome) = svm_vmcb_transfer_resolve(reason, vmcb, instruction_exit, nested_address, address, length) : bits<64>;
+    let nested_fault = cmp ne(outcome, (const 0 : bits<64>));
+    let nested_exit = binop and(nested_address, nested_fault) : bits<1>;
+    let transferred = binop or(instruction_exit, nested_exit) : bits<1>;
+    let active = unop not(transferred) : bits<1>;
+    let physical = select(nested_address, translated, vmcb);
+    let kernel_gs_address = binop add(physical, (const 0x620 : bits<64>)) : bits<64>;
+
+    expand svm_vmcb_segment(load, physical, 0x440, active, FS, FS_ATTR, FS_LIMIT, FS_BASE);
+    expand svm_vmcb_segment(load, physical, 0x450, active, GS, GS_ATTR, GS_LIMIT, GS_BASE);
+    expand svm_vmcb_segment(load, physical, 0x490, active, TR, TR_ATTR, TR_LIMIT, TR_BASE);
+    expand svm_vmcb_segment(load, physical, 0x470, active, LDTR, LDTR_ATTR, LDTR_LIMIT, LDTR_BASE);
+    static if load {
+        opaque (raw_kernel_gs) = svm_vmcb_state_read(kernel_gs_address, active) : bits<64>;
+        expand cet_canonicalize_cpuid_ssp(raw_kernel_gs) -> (kernel_gs);
+        when active {
+            write reg KERNEL_GS_BASE <- kernel_gs : bits<64>;
+        }
+    } else {
+        let kernel_gs = read reg KERNEL_GS_BASE : bits<64>;
+        opaque () = svm_vmcb_state_write(kernel_gs_address, kernel_gs, active) : bits<1>;
+    }
+    opaque () = svm_vmcb_transfer_msrs(reason, physical, active) : bits<1>;
+    branch transferred to indirect(host_ip) mode dynamic;
 }
 
 template skinit() {
@@ -704,35 +3007,137 @@ template skinit() {
     finish fallthrough;
 }
 
+fragment svm_instruction_intercept(guest: bits<1>, intercept: bits<1>, encrypted: bits<1>, reflect_vc: bits<1>, intercept_code: bits<32>) -> (intercepted, exit, reflected) {
+    let intercepted = binop and(guest, intercept) : bits<1>;
+    let encrypted_intercept = binop and(intercepted, encrypted) : bits<1>;
+    let reflected = binop and(encrypted_intercept, reflect_vc) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, reflect_vc) : bits<1>;
+    fault SVM_VC when guest_vc code intercept_code;
+    let exit = binop andnot(intercepted, guest_vc) : bits<1>;
+}
+
+template skinit_arch() {
+    opaque (state) = skinit_context() : bits<8>;
+    expand bit(8, 0, state) -> (has_skinit);
+    expand bit(8, 1, state) -> (has_svm_lock);
+    expand svm_svme() -> (svme);
+    // AMD APM Vol. 2 documents SKINIT recognition through either feature
+    // independently of EFER.SVME in its Enabling SVM and SVM-Lock sections.
+    let alternate = binop or(has_skinit, has_svm_lock) : bits<1>;
+    let enabled = binop or(svme, alternate) : bits<1>;
+    expand svm_require_enabled(enabled);
+
+    expand bit(8, 2, state) -> (guest);
+    expand bit(8, 3, state) -> (intercept);
+    expand bit(8, 4, state) -> (encrypted);
+    expand bit(8, 5, state) -> (reflect_vc);
+    let intercept_code = const 0x86 : bits<32>;
+    expand svm_instruction_intercept(guest, intercept, encrypted, reflect_vc, intercept_code) -> (intercepted, exit, reflected);
+
+    // SKINIT uses EAX in every mode and rounds down to the 64 KiB block.
+    let eax = read reg RAX : bits<32>;
+    let slb = binop and(eax, (const 0xffff0000 : bits<32>)) : bits<32>;
+    let stack = binop add(slb, (const 0x10000 : bits<32>)) : bits<32>;
+    let launch = unop not(intercepted) : bits<1>;
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip, entry_offset) = skinit_effect(launch, exit, reflected, slb, stack, intercept_code, instruction_address, instruction_length) : bits<64>;
+    let entry_offset = trunc(entry_offset) : bits<16>;
+    let offset = zext(entry_offset) : bits<32>;
+    let entry = binop add(slb, offset) : bits<32>;
+    let entry = zext(entry) : bits<64>;
+    let target = select(exit, host_ip, entry);
+    jump indirect(target) mode dynamic;
+}
+
 template invlpga() {
-    let address = read reg RAX : bits<64>;
+    let address = read reg RAX : bits<addr_width>;
     let asid = read reg RCX : bits<32>;
     opaque () = invlpga_state(address, asid) : bits<1>;
     finish fallthrough;
 }
 
+template invlpga_arch() {
+    opaque (state) = invlpga_context() : bits<8>;
+    expand bit(8, 0, state) -> (has_svm);
+    expand svm_svme() -> (svme);
+    let enabled = binop and(has_svm, svme) : bits<1>;
+    expand svm_require_enabled(enabled);
+
+    // Recognition and privilege checks precede the instruction intercept.
+    expand bit(8, 1, state) -> (guest);
+    expand bit(8, 2, state) -> (intercept);
+    expand bit(8, 3, state) -> (encrypted);
+    expand bit(8, 4, state) -> (reflect_vc);
+    let intercept_code = const 0x7a : bits<32>;
+    expand svm_instruction_intercept(guest, intercept, encrypted, reflect_vc, intercept_code) -> (intercepted, exit, reflected);
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = invlpga_exit(intercept_code, exit, reflected, instruction_address, instruction_length) : bits<64>;
+
+    let execute = unop not(intercepted) : bits<1>;
+    let address = read reg RAX : bits<addr_width>;
+    let address = zext(address) : bits<64>;
+    let asid = read reg RCX : bits<32>;
+    static if long_mode {
+        // The ASID may identify a guest using a different paging depth. Use
+        // the CPU's implemented linear width, as in KVM's invalidation path.
+        expand cet_canonicalize_cpuid_ssp(address) -> (canonical);
+        let valid_address = cmp eq(address, canonical);
+        let target = binop and(execute, valid_address) : bits<1>;
+    } else {
+        let target = snapshot(execute) : bits<1>;
+    }
+    opaque () = invlpga_invalidate(address, asid, execute, target) : bits<1>;
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
 program VMXON route "VMXON" = vmxon();
+program VMXON_ARCH route "VMXON.arch" = vmxon_arch();
 program VMCLEAR route "VMCLEAR" = vmclear();
+program VMCLEAR_ARCH route "VMCLEAR.arch" = vmx_update_pointer_arch(19, 2, 3);
 program VMPTRLD route "VMPTRLD" = vmptrld();
+program VMPTRLD_ARCH route "VMPTRLD.arch" = vmx_update_pointer_arch(21, 9, 10);
 program VMXOFF route "VMXOFF" = vmxoff();
+program VMXOFF_ARCH route "VMXOFF.arch" = vmxoff_arch();
 program VMLAUNCH route "VMLAUNCH" = vmlaunch();
+program VMLAUNCH_ARCH route "VMLAUNCH.arch" = vmx_entry_arch(20, 2, 4);
 program VMRESUME route "VMRESUME" = vmresume();
+program VMRESUME_ARCH route "VMRESUME.arch" = vmx_entry_arch(24, 3, 5);
 program VMPTRST route "VMPTRST" = vmptrst();
+program VMPTRST_ARCH route "VMPTRST.arch" = vmptrst_arch();
 program VMREAD route "VMREAD" = vmread();
+program VMREAD_ARCH route "VMREAD.arch" = vmread_arch();
 program VMWRITE route "VMWRITE" = vmxwrite();
+program VMWRITE_ARCH route "VMWRITE.arch" = vmwrite_arch();
 program INVEPT route "INVEPT" = invept();
+program INVEPT_ARCH route "INVEPT.arch" = vmx_invalidate_arch(0, 50, 0);
+program APX_INVEPT route "APX_INVEPT" = vmx_invalidate_arch(0, 50, 1);
 program INVVPID route "INVVPID" = invvpid();
+program INVVPID_ARCH route "INVVPID.arch" = vmx_invalidate_arch(1, 53, 0);
+program APX_INVVPID route "APX_INVVPID" = vmx_invalidate_arch(1, 53, 1);
 program VMCALL route "VMCALL" = vmcall();
+program VMCALL_ARCH route "VMCALL.arch" = vmcall_arch();
 program VMFUNC route "VMFUNC" = vmfunc();
+program VMFUNC_ARCH route "VMFUNC.arch" = vmfunc_arch();
 program VMRUN route "VMRUN" = vmrun();
+program VMRUN_ARCH route "VMRUN.arch" = vmrun_arch();
 program VMMCALL route "VMMCALL" = vmmcall();
+program VMMCALL_ARCH route "VMMCALL.arch" = svm_call_arch(0);
 program VMLOAD route "VMLOAD" = vmload();
+program VMLOAD_ARCH route "VMLOAD.arch" = svm_vmcb_transfer_arch(1);
 program VMSAVE route "VMSAVE" = vmsave();
+program VMSAVE_ARCH route "VMSAVE.arch" = svm_vmcb_transfer_arch(0);
 program CLGI route "CLGI" = clgi();
+program CLGI_ARCH route "CLGI.arch" = svm_change_gif(0);
 program STGI route "STGI" = stgi();
+program STGI_ARCH route "STGI.arch" = svm_change_gif(1);
 program SKINIT route "SKINIT" = skinit();
+program SKINIT_ARCH route "SKINIT.arch" = skinit_arch();
 program INVLPGA route "INVLPGA" = invlpga();
+program INVLPGA_ARCH route "INVLPGA.arch" = invlpga_arch();
 program VMGEXIT route "VMGEXIT" = vmgexit();
+program VMGEXIT_ARCH route "VMGEXIT.arch" = svm_call_arch(1);
 
 form VMXON_M64 for VMXON {
     decoder "Vmxon_m64";
@@ -895,6 +3300,57 @@ form INVVPID_R64_M128 for INVVPID {
     operand 0 read reg gpr : bits<64>;
     operand 1 read mem any : bits<128>;
 }
+form APX_INVEPT_R64_M128 for APX_INVEPT {
+    decoder "APX_INVEPT_R64_M128";
+    family evex;
+    modes(64);
+    features(apx_f, vmx);
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<128>;
+    address operand 1 memory sizes(32, 64) override optional;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "EFER_LMA" reg read system : bits<1>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
+form APX_INVVPID_R64_M128 for APX_INVVPID {
+    decoder "APX_INVVPID_R64_M128";
+    family evex;
+    modes(64);
+    features(apx_f, vmx);
+    lowering privileged_system;
+    operand 0 read reg gpr : bits<64>;
+    operand 1 read mem any : bits<128>;
+    address operand 1 memory sizes(32, 64) override optional;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "EFER_LMA" reg read system : bits<1>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "MAX_LINEAR_ADDRESS_BITS" reg read system : bits<8>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+    memory operand 1 read may_fault may_alias nonatomic;
+}
 form VMCALL for VMCALL {
     decoder "Vmcall";
     family legacy;
@@ -920,7 +3376,7 @@ form VMRUN_W for VMRUN {
     modes(16, 32);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
 }
 form VMRUN_D for VMRUN {
     decoder "Vmrund";
@@ -930,7 +3386,7 @@ form VMRUN_D for VMRUN {
     modes(16, 32, 64);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
 }
 form VMRUN_Q for VMRUN {
     decoder "Vmrunq";
@@ -955,7 +3411,7 @@ form VMLOAD_W for VMLOAD {
     modes(16, 32);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
 }
 form VMLOAD_D for VMLOAD {
     decoder "Vmloadd";
@@ -965,7 +3421,7 @@ form VMLOAD_D for VMLOAD {
     modes(16, 32, 64);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
 }
 form VMLOAD_Q for VMLOAD {
     decoder "Vmloadq";
@@ -983,7 +3439,7 @@ form VMSAVE_W for VMSAVE {
     modes(16, 32);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
 }
 form VMSAVE_D for VMSAVE {
     decoder "Vmsaved";
@@ -993,7 +3449,7 @@ form VMSAVE_D for VMSAVE {
     modes(16, 32, 64);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
 }
 form VMSAVE_Q for VMSAVE {
     decoder "Vmsaveq";
@@ -1009,6 +3465,8 @@ form CLGI for CLGI {
     modes(16, 32, 64);
     features(svm);
     lowering system;
+    implicit "SVM_GIF" reg write system : bits<1>;
+    implicit "SVM_VGIF" reg write system : bits<1>;
 }
 form STGI for STGI {
     decoder "Stgi";
@@ -1016,6 +3474,8 @@ form STGI for STGI {
     modes(16, 32, 64);
     features(svm);
     lowering system;
+    implicit "SVM_GIF" reg write system : bits<1>;
+    implicit "SVM_VGIF" reg write system : bits<1>;
 }
 form SKINIT for SKINIT {
     decoder "Skinit";
@@ -1033,7 +3493,7 @@ form INVLPGA_W for INVLPGA {
     modes(16, 32);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<16>;
     implicit "RCX" reg read gpr : bits<32>;
 }
 form INVLPGA_D for INVLPGA {
@@ -1044,7 +3504,7 @@ form INVLPGA_D for INVLPGA {
     modes(16, 32, 64);
     features(svm);
     lowering system;
-    implicit "RAX" reg read gpr : bits<64>;
+    implicit "RAX" reg read gpr : bits<32>;
     implicit "RCX" reg read gpr : bits<32>;
 }
 form INVLPGA_Q for INVLPGA {

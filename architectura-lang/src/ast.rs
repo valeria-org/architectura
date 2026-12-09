@@ -825,6 +825,7 @@ pub struct AtomicCmpxchgStmt {
     pub desired: Spanned<String>,
     pub event: Spanned<String>,
     pub failure_ordering: Spanned<architectura_core::vm::CompareExchangeFailureOrderingSource>,
+    pub writeback_on_failure: bool,
     pub width: MetaExpr,
     pub span: Span,
 }

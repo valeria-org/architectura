@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.fp_binary_special;
+import "mxcsr.asem";
 
 fragment classify_binary_nan(lhs: value, rhs: value) -> (lhs_nan, rhs_nan) {
     let magnitude = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
@@ -13,7 +14,7 @@ fragment classify_binary_nan(lhs: value, rhs: value) -> (lhs_nan, rhs_nan) {
 // For SSE and AVX ADD/SUB/MUL/DIV, the first NaN source supplies the result's
 // sign and payload. The quiet bit is set even if that source was signaling.
 // A NaN in this lane takes precedence over a denormal in the other operand.
-// Keep the neutral operation's INVALID bit, which reflects either SNaN.
+// Without a NaN input, invalid arithmetic returns x86's QNaN indefinite.
 // Intel SDM Vol. 1 Table 4-7, AMD APM Vol. 1 Tables 4-5 and 4-14.
 fragment binary_fp_nan_result(lhs: value, rhs: value, computed: value, status: value) -> (result, raised) {
     let (lhs_nan, rhs_nan) = classify_binary_nan(lhs, rhs);
@@ -21,14 +22,46 @@ fragment binary_fp_nan_result(lhs: value, rhs: value, computed: value, status: v
     let has_nan = binop or(lhs_nan, rhs_nan) : bits<1>;
     let first_nan = select(lhs_nan, lhs, rhs);
     let quieted = binop or(first_nan, quiet_bit) : bits<elem_bits>;
-    let result = select(has_nan, quieted, computed);
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let infinity = const xor(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let indefinite = binop or(infinity, quiet_bit) : bits<elem_bits>;
+    let indefinite = binop or(indefinite, sign_bit) : bits<elem_bits>;
+    let invalid = const 1 : bits<32>;
+    let had_invalid = binop and(status, invalid) : bits<32>;
+    let invalid_operation = trunc(had_invalid) : bits<1>;
+    let normalized = select(invalid_operation, indefinite, computed);
+    let result = select(has_nan, quieted, normalized);
     static if suppresses_all_exceptions {
         let raised = snapshot(status) : bits<32>;
     } else {
-        let invalid = const 1 : bits<32>;
-        let nan_status = binop and(status, invalid) : bits<32>;
-        let raised = select(has_nan, nan_status, status);
+        let raised = select(has_nan, had_invalid, status);
     }
+}
+
+// Intel SDM Vol. 1 §11.5 and AMD APM Vol. 4. Every arithmetic lane takes
+// DAZ from MXCSR. Apply the range and masked-underflow response before the
+// caller joins lane status and checks whether the destination can be written.
+fragment simd_arithmetic_lane(op: fp_binop, lhs: value, rhs: value,
+                              underflow_masked: value, flush_subnormals: value,
+                              elem_bits: const, mant_bits: const,
+                              multiply: const, divide: const) -> (result, raised) {
+    static if has_embedded_rounding {
+        let computed = fp_binop_ex op(lhs, rhs) : bits<elem_bits> round(embedded, control_reg MXCSR) daz(MXCSR) status(status);
+    } else {
+        let computed = fp_binop_ex op(lhs, rhs) : bits<elem_bits> round(control_reg MXCSR) daz(MXCSR) status(status);
+    }
+    static if multiply {
+        expand simd_product_range_precision(lhs, rhs, status, elem_bits, mant_bits) -> (status);
+    } else {
+        static if divide {
+            expand simd_division_range_precision(lhs, rhs, status, elem_bits, mant_bits) -> (status);
+        } else {
+            expand simd_sum_overflow_precision(lhs, rhs, status, elem_bits, mant_bits) -> (status);
+        }
+    }
+    expand simd_arithmetic_underflow(computed, status, elem_bits, mant_bits,
+        underflow_masked, flush_subnormals) -> (rounded, rounded_status);
+    let (result, raised) = binary_fp_nan_result(lhs, rhs, rounded, rounded_status);
 }
 
 // For unordered comparisons, a denormal in the same lane as a NaN does not

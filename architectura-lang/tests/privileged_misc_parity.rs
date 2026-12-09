@@ -78,9 +78,7 @@ fn after_checks<'o, 'a>(ops: &'o [MicroOpRef<'a>]) -> &'o [MicroOpRef<'a>] {
     &ops[start..]
 }
 
-/// The shape checks that hold for every system opaque here, minus the register
-/// effects — RDFSBASE/RDGSBASE declare one, everything else declares none.
-fn assert_descriptor_shape_ignoring_registers(
+fn assert_descriptor_shape(
     descriptor: &OpaqueIntrinsic,
     identity: &str,
     input_roles: &[OpaqueInputRole],
@@ -97,14 +95,6 @@ fn assert_descriptor_shape_ignoring_registers(
         input_roles
     );
     assert!(descriptor.volatile);
-}
-
-fn assert_descriptor_shape(
-    descriptor: &OpaqueIntrinsic,
-    identity: &str,
-    input_roles: &[OpaqueInputRole],
-) {
-    assert_descriptor_shape_ignoring_registers(descriptor, identity, input_roles);
     assert!(descriptor.registers.is_empty());
 }
 
@@ -118,12 +108,13 @@ fn assert_system_fidelity(descriptor: &OpaqueIntrinsic) {
         descriptor.fidelity.coverage,
         SemanticCoverage::OpaqueDataflow
     );
-    assert_eq!(
-        descriptor.fidelity.facets,
-        ObservableFacets::EXTERNAL
-            .union(ObservableFacets::ORDERING)
-            .union(ObservableFacets::FAULTS)
-    );
+    let mut facets = ObservableFacets::EXTERNAL
+        .union(ObservableFacets::ORDERING)
+        .union(ObservableFacets::FAULTS);
+    if descriptor.identity.name == "x86.wrmsrns" {
+        facets = facets.union(ObservableFacets::REGISTERS);
+    }
+    assert_eq!(descriptor.fidelity.facets, facets);
     assert_eq!(descriptor.fidelity.evidence, ValidationEvidence::NONE);
     assert_eq!(
         descriptor.fidelity.reasons,
@@ -140,28 +131,6 @@ fn assert_system_descriptor(
 ) {
     assert_descriptor_shape(descriptor, identity, input_roles);
     assert!(descriptor.outputs.is_empty());
-    assert_system_fidelity(descriptor);
-}
-
-fn assert_system_descriptor_with_output(
-    descriptor: &OpaqueIntrinsic,
-    identity: &str,
-    input_roles: &[OpaqueInputRole],
-    output_bits: u16,
-) {
-    assert_descriptor_shape(descriptor, identity, input_roles);
-    assert_eq!(
-        descriptor
-            .outputs
-            .iter()
-            .map(|output| (output.bits, output.role, output.state))
-            .collect::<Vec<_>>(),
-        vec![(
-            output_bits,
-            architectura_core::OpaqueOutputRole::Value,
-            architectura_core::OpaqueOutputState::Unknown,
-        ),]
-    );
     assert_system_fidelity(descriptor);
 }
 
@@ -266,15 +235,33 @@ fn privileged_misc_preserves_native_edges_and_opaque_contracts() {
         "WRFSBASE",
         "WRGSBASE",
         "LKGS",
+        "LKGS.arch",
         "RDPKRU",
         "WRPKRU",
         "WRMSRNS",
+        "WRMSRNS.mpx",
         "INVLPGB",
         "TLBSYNC",
     ];
-    assert_eq!(unit.programs.len(), routes.len());
+    let branch_routes = [
+        "INVLPGB.arch",
+        "INVD.arch",
+        "WBINVD.arch",
+        "WBNOINVD.arch",
+        "LMSW.arch",
+        "SMSW.arch",
+    ];
+    // TLBSYNC.arch also includes two private ordering subprograms.
+    assert_eq!(unit.programs.len(), routes.len() + branch_routes.len() + 3);
+    route(&unit, "TLBSYNC.arch");
     for route_name in routes {
         assert_fallthrough(route(&unit, route_name).program.ops());
+    }
+    for route_name in branch_routes {
+        assert!(matches!(
+            route(&unit, route_name).program.ops().last(),
+            Some(MicroOpRef::Return(EffectSpecRef::Branch { .. }))
+        ));
     }
 
     for route_name in ["INVD", "WBINVD", "WBNOINVD", "TLBSYNC"] {
@@ -384,125 +371,141 @@ fn privileged_misc_preserves_native_edges_and_opaque_contracts() {
     );
     assert!(matches!(ops[1], MicroOpRef::WriteOp { op: 0, src: 0 }));
 
-    // RDFSBASE/RDGSBASE differ from the rest of the family in one respect: the
-    // value they produce *is* FS.base/GS.base, which this module models as a
-    // concrete system register that WRFSBASE/WRGSBASE write. The intrinsic
-    // therefore declares that register read, so a write and a later read of the
-    // same cell are connected rather than passing through an opaque with no
-    // declared register dependency at all.
+    // The full base feeds the destination-width write. The r32 form clears
+    // the upper half of the destination GPR through its subregister policy.
     for (route_name, base_cid) in [("RDFSBASE", 576u32), ("RDGSBASE", 577)] {
         let ops = route(&unit, route_name).program.ops();
-        // The intrinsic, a narrowing to the operand's own width, the write, and
-        // the terminal. `RDFSBASE r32` writes the low 32 bits of the 64-bit base
-        // and the form zero-extends into the parent; without the narrowing the
-        // program wrote all 64 bits at a 32-bit destination. The `r64` form's
-        // narrowing is the identity and the RTL emitter folds it away.
-        assert_eq!(ops.len(), 4, "{route_name} ops");
         assert!(
             matches!(
-                ops[1],
-                architectura_core::vm::MicroOpRef::Trunc {
-                    w: architectura_core::vm::ImmExprRef::OperandWidth(0),
-                    ..
-                }
+                ops[ops.len() - 5..],
+                [
+                    MicroOpRef::TrapIf { kind, .. },
+                    MicroOpRef::ReadReg {
+                        dst: base,
+                        reg: RegRef::Named(register),
+                        w: ImmExprRef::Lit(64),
+                    },
+                    MicroOpRef::Trunc {
+                        dst: narrowed,
+                        a: full,
+                        w: ImmExprRef::OperandWidth(0),
+                    },
+                    MicroOpRef::WriteOp { op: 0, src },
+                    MicroOpRef::Return(EffectSpecRef::FallThrough),
+                ] if kind.name == "#UD"
+                    && register == architectura_core::RegisterId::system(base_cid, 0)
+                    && full == base && src == narrowed
             ),
-            "{route_name} must narrow to its operand, not write 64 bits blindly"
+            "{route_name} must read and narrow the base after checking CR4"
         );
-        let descriptor = opaque(&ops[0], &[0], &[], &[], &[64]);
-        assert_descriptor_shape_ignoring_registers(
-            &descriptor,
-            &format!("x86.{}", route_name.to_lowercase()),
-            &[],
-        );
-        assert_eq!(
-            descriptor
-                .registers
-                .iter()
-                .map(|effect| (effect.target, effect.effect))
-                .collect::<Vec<_>>(),
-            vec![(
-                architectura_core::OpaqueRegisterTarget::Slice(architectura_core::RegisterDesc {
-                    id: architectura_core::RegisterId::system(base_cid, 0),
-                    bits: 64,
-                }),
-                architectura_core::OpaqueRegisterEffectKind::Read,
-            )],
-            "{route_name} must declare the segment-base read"
-        );
-        assert!(descriptor
-            .fidelity
-            .facets
-            .contains(ObservableFacets::REGISTERS));
-        assert!(matches!(ops[2], MicroOpRef::WriteOp { op: 0, src: 1 }));
     }
 
-    let rdpkru = &route(&unit, "RDPKRU").program;
-    assert_eq!(rdpkru.slot_count(), 3);
-    let ops = rdpkru.ops();
-    assert!(matches!(
-        ops[0],
-        MicroOpRef::ReadReg {
-            dst: 0,
-            reg: RegRef::Named(register),
-            w: ImmExprRef::Lit(32)
-        } if register.cid == 1
-    ));
-    let descriptor = opaque(&ops[1], &[1], &[0], &[32], &[32]);
-    assert_system_descriptor_with_output(
-        &descriptor,
-        "x86.rdpkru",
-        &[OpaqueInputRole::StateSelector],
-        32,
-    );
-    assert!(matches!(
-        ops[2],
-        MicroOpRef::Const {
-            dst: 2,
-            val: ImmExprRef::Lit(0),
-            w: ImmExprRef::Lit(32)
-        }
-    ));
-    assert!(matches!(
-        ops[3],
-        MicroOpRef::WriteReg {
-            reg: RegRef::Named(register),
-            src: 1,
-            w: ImmExprRef::Lit(32)
-        } if register.cid == 0
-    ));
-    assert!(matches!(
-        ops[4],
-        MicroOpRef::WriteReg {
-            reg: RegRef::Named(register),
-            src: 2,
-            w: ImmExprRef::Lit(32)
-        } if register.cid == 2
-    ));
-
-    for (route_name, identity) in [("WRPKRU", "x86.wrpkru"), ("WRMSRNS", "x86.wrmsrns")] {
-        let program = &route(&unit, route_name).program;
-        assert_eq!(program.slot_count(), 3, "{route_name} slots");
-        let ops = program.ops();
-        for (index, cid) in [(0, 1), (1, 0), (2, 2)] {
-            assert!(matches!(
-                ops[index],
+    type RegisterEdges<'a> = &'a [(u32, i64)];
+    let pkru_edges: &[(&str, RegisterEdges<'_>, RegisterEdges<'_>)] = &[
+        (
+            "RDPKRU",
+            &[(532, 64), (1, 32), (732, 32)],
+            &[(0, 32), (2, 32)],
+        ),
+        (
+            "WRPKRU",
+            &[(532, 64), (1, 32), (2, 32), (0, 32)],
+            &[(732, 32)],
+        ),
+    ];
+    for &(route_name, expected_reads, expected_writes) in pkru_edges {
+        let ops = route(&unit, route_name).program.ops();
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        let mut traps = Vec::new();
+        for op in ops {
+            match op {
                 MicroOpRef::ReadReg {
-                    dst,
                     reg: RegRef::Named(register),
-                    w: ImmExprRef::Lit(32)
-                } if dst == index as u16 && register.cid == cid
-            ));
+                    w: ImmExprRef::Lit(bits),
+                    ..
+                } => reads.push((register.cid, *bits)),
+                MicroOpRef::WriteReg {
+                    reg: RegRef::Named(register),
+                    w: ImmExprRef::Lit(bits),
+                    ..
+                } => {
+                    assert_eq!(traps, ["#UD", "#GP"], "{route_name}");
+                    writes.push((register.cid, *bits));
+                }
+                MicroOpRef::TrapIf { kind, .. } => traps.push(kind.name),
+                MicroOpRef::TrapIfCode { kind, code, .. } => {
+                    assert!(ops.iter().any(|op| matches!(
+                        op,
+                        MicroOpRef::Const { dst, val: ImmExprRef::Lit(0), w: ImmExprRef::Lit(32) }
+                            if dst == code
+                    )));
+                    traps.push(kind.name);
+                }
+                MicroOpRef::OpaqueIntrinsic { .. } => panic!("{route_name} has an opaque effect"),
+                _ => {}
+            }
         }
-        let descriptor = opaque(&ops[3], &[], &[0, 1, 2], &[32, 32, 32], &[]);
-        assert_system_descriptor(
-            &descriptor,
-            identity,
-            &[
+        assert_eq!(reads.as_slice(), expected_reads, "{route_name}");
+        assert_eq!(writes.as_slice(), expected_writes, "{route_name}");
+        assert_fallthrough(ops);
+    }
+
+    for (name, revision, projection_registers) in
+        [("WRMSRNS", 0, &[][..]), ("WRMSRNS.mpx", 1, &[728, 725][..])]
+    {
+        let wrmsrns = route(&unit, name).program.ops();
+        assert_eq!(
+            wrmsrns.iter().any(|op| matches!(
+                op, MicroOpRef::TrapIf { kind, .. } if kind.name == "#GP"
+            )),
+            revision == 1
+        );
+        let ops = after_checks(wrmsrns);
+        let args: [u16; 3] = std::array::from_fn(|i| {
+            let MicroOpRef::ReadReg {
+                dst,
+                reg: RegRef::Named(register),
+                w: ImmExprRef::Lit(32),
+            } = ops[i]
+            else {
+                panic!("expected a {name} argument, got {:?}", ops[i]);
+            };
+            assert_eq!(register.cid, [1, 0, 2][i]);
+            dst
+        });
+        let descriptor = opaque(&ops[3], &[], &args, &[32, 32, 32], &[]);
+        assert_eq!(descriptor.identity.name, "x86.wrmsrns");
+        assert_eq!(descriptor.identity.revision, revision);
+        super::system_state_parity::assert_msr_registers(&descriptor, true);
+        assert_eq!(
+            descriptor
+                .inputs
+                .iter()
+                .map(|input| input.role)
+                .collect::<Vec<_>>(),
+            [
                 OpaqueInputRole::StateSelector,
                 OpaqueInputRole::Value,
                 OpaqueInputRole::Value,
-            ],
+            ]
         );
+        assert_system_fidelity(&descriptor);
+        let projection: Vec<_> = ops[4..]
+            .iter()
+            .filter_map(|op| match op {
+                MicroOpRef::WriteRegCond {
+                    reg: RegRef::Named(register),
+                    ..
+                } => Some(register.cid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(projection.as_slice(), projection_registers);
+        if projection_registers.is_empty() {
+            assert_eq!(ops.len(), 5, "{name} generic route");
+        }
+        assert_fallthrough(ops);
     }
 
     let invlpgb = &route(&unit, "INVLPGB").program;

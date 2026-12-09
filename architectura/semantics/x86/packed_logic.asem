@@ -1,9 +1,12 @@
 language asem 1.0;
 module x86.packed_logic;
+import "avx_activation.asem";
 
 // Whole-register 128-bit packed bitwise logic. These explicit programs
 // reproduce the hand-written wholereg! streams from archsem-x86/src/programs.rs.
 template whole_register_logic<Op: binop>() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs    = read operand 0 : bits<128>;
     let rhs    = read operand 1 : bits<128>;
     let result = binop Op(lhs, rhs) : bits<128>;
@@ -12,6 +15,8 @@ template whole_register_logic<Op: binop>() {
 }
 
 template whole_register_andnot() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs    = read operand 0 : bits<128>;
     let rhs    = read operand 1 : bits<128>;
     let result = binop andnot(rhs, lhs) : bits<128>;
@@ -40,6 +45,11 @@ form PXOR_XMM_XMMM128 for PXOR {
     lowering alu_xor;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 
 form PAND_XMM_XMMM128 for PAND {
@@ -50,6 +60,11 @@ form PAND_XMM_XMMM128 for PAND {
     lowering alu_and;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 
 form POR_XMM_XMMM128 for POR {
@@ -60,6 +75,11 @@ form POR_XMM_XMMM128 for POR {
     lowering alu_or;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 
 form PANDN_XMM_XMMM128 for PANDN {
@@ -70,6 +90,11 @@ form PANDN_XMM_XMMM128 for PANDN {
     lowering alu_andnot;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form ANDPS_XMM_XMMM128 for ANDPS {
     decoder "Andps_xmm_xmmm128";
@@ -79,6 +104,11 @@ form ANDPS_XMM_XMMM128 for ANDPS {
     lowering alu_and;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form ANDPD_XMM_XMMM128 for ANDPD {
     decoder "Andpd_xmm_xmmm128";
@@ -88,6 +118,11 @@ form ANDPD_XMM_XMMM128 for ANDPD {
     lowering alu_and;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form ANDNPS_XMM_XMMM128 for ANDNPS {
     decoder "Andnps_xmm_xmmm128";
@@ -97,6 +132,11 @@ form ANDNPS_XMM_XMMM128 for ANDNPS {
     lowering alu_andnot;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form ANDNPD_XMM_XMMM128 for ANDNPD {
     decoder "Andnpd_xmm_xmmm128";
@@ -106,6 +146,11 @@ form ANDNPD_XMM_XMMM128 for ANDNPD {
     lowering alu_andnot;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form ORPS_XMM_XMMM128 for ORPS {
     decoder "Orps_xmm_xmmm128";
@@ -115,6 +160,11 @@ form ORPS_XMM_XMMM128 for ORPS {
     lowering alu_or;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form ORPD_XMM_XMMM128 for ORPD {
     decoder "Orpd_xmm_xmmm128";
@@ -124,6 +174,11 @@ form ORPD_XMM_XMMM128 for ORPD {
     lowering alu_or;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form XORPS_XMM_XMMM128 for XORPS {
     decoder "Xorps_xmm_xmmm128";
@@ -133,6 +188,11 @@ form XORPS_XMM_XMMM128 for XORPS {
     lowering alu_xor;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form XORPD_XMM_XMMM128 for XORPD {
     decoder "Xorpd_xmm_xmmm128";
@@ -142,4 +202,9 @@ form XORPD_XMM_XMMM128 for XORPD {
     lowering alu_xor;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }

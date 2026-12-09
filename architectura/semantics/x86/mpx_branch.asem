@@ -1,0 +1,29 @@
+language asem 1.0;
+module x86.mpx_branch;
+import "privilege.asem";
+
+// Intel SDM Vol. 1 Appendix E.5.3, Table E-4. The F2 BND prefix
+// preserves bounds. Otherwise, when MPX is enabled, BNDPRESERVE in
+// the current privilege level's configuration controls initialization.
+fragment init_mpx_bounds() {
+    static if has_repne_prefix {
+    } else {
+        let enabled = read reg MPX_ENABLED : bits<1>;
+        let (cpl) = current_privilege();
+        let ring3 = const 3 : bits<16>;
+        let user = cmp eq(cpl, ring3);
+        let user_cfg = read reg BNDCFGU : bits<64>;
+        let supervisor_cfg = read reg BNDCFGS : bits<64>;
+        let preserve = select(user, user_cfg[1:1], supervisor_cfg[1:1]);
+        let reset = binop andnot(enabled, preserve) : bits<1>;
+        let initial_bounds = const 0 : bits<128>;
+        let initial_use = const 0 : bits<1>;
+        when reset {
+            write reg BND0 <- initial_bounds : bits<128>;
+            write reg BND1 <- initial_bounds : bits<128>;
+            write reg BND2 <- initial_bounds : bits<128>;
+            write reg BND3 <- initial_bounds : bits<128>;
+            write reg BND_IN_USE <- initial_use : bits<1>;
+        }
+    }
+}

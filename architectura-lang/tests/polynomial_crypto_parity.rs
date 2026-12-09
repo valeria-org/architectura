@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, UnOp};
@@ -175,12 +177,12 @@ fn expected(op_width: Expr, lhs_op: u8, rhs_op: u8, imm_op: u8, count: Expr) -> 
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/polynomial_crypto.asem"))
-            .expect("read polynomial_crypto.asem");
-    let generated = architectura_lang::compile_to_rust("polynomial_crypto.asem", &source)
-        .unwrap_or_else(|d| panic!("polynomial_crypto.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/polynomial_crypto.asem");
+    let source = std::fs::read_to_string(&path).expect("read polynomial_crypto.asem");
+    let loader = architectura_lang::FileLoader::new("polynomial_crypto.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("polynomial_crypto.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("polynomial_crypto.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -189,20 +191,18 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn pclmul_routes_preserve_exact_handwritten_streams() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/polynomial_crypto.asem"))
-            .expect("read polynomial_crypto.asem");
-    let unit = architectura_lang::compile("polynomial_crypto.asem", &source).unwrap_or_else(|d| {
-        panic!(
-            "polynomial_crypto.asem must compile and verify:\n{}",
-            d.render()
-        )
-    });
+    let path = repo_root().join("architectura/semantics/x86/polynomial_crypto.asem");
+    let source = std::fs::read_to_string(&path).expect("read polynomial_crypto.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
     for (route, expected_stream, slots) in [
         ("PCLMULQDQ", expected(lit(128), 0, 1, 2, lit(64)), 16),
         (
             "VPCLMULQDQ",
+            expected(width(), 1, 2, 3, shr(width(), lit(1))),
+            16,
+        ),
+        (
+            "VPCLMULQDQ.evex",
             expected(width(), 1, 2, 3, shr(width(), lit(1))),
             16,
         ),
@@ -219,5 +219,5 @@ fn pclmul_routes_preserve_exact_handwritten_streams() {
             "{route} differs from the exact handwritten stream"
         );
     }
-    assert_eq!(unit.programs.len(), 2);
+    assert_eq!(unit.programs.len(), 3);
 }

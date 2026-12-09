@@ -1,0 +1,200 @@
+language asem 1.0;
+module x86.cet_task;
+import "cet_far.asem";
+import "cet_ibt.asem";
+
+fault CET_TASK_TSS = "#TS" trigger privileged class fault;
+
+// The task's SSP field is an ordinary dword in its 32-bit TSS. This
+// implicit supervisor access takes place in the incoming task's context.
+// The false arm performs no access and returns zero.
+opaque intrinsic cet_task_read_ssp_if {
+    identity: "x86.shadow_stack.task_tss_ssp_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(32);
+            data_width: exact(32);
+            endian: little;
+            class: normal_data;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+fragment cet_task_fault(selector: bits<16>, bad: bits<1>, ext: const) {
+    let selector_bits = binop and(selector, (const 0xfffc : bits<16>)) : bits<16>;
+    let selector_code = zext(selector_bits) : bits<32>;
+    let code = binop or(selector_code, (const ext : bits<32>)) : bits<32>;
+    fault CET_TASK_TSS when bad code code;
+}
+
+// Intel SDM Vol. 3A §10.3, step 3. Apply the ordinary TSS descriptor and
+// minimum-limit checks first. A 108-byte TSS has an inclusive limit of 6BH.
+fragment cet_task_check(from_iret: const, old_sel: bits<16>, new_sel: bits<16>,
+                        new_limit: bits<32>, new32: bits<1>, transfer: bits<1>,
+                        ext: const) -> (cet) {
+    let cr4 = read reg CR4 : bits<64>;
+    let cet = binop and(cr4[CR4.CET], transfer) : bits<1>;
+    static if from_iret {
+        let cs = read reg CS : bits<16>;
+        let cpl = zext(cs[1:0]) : bits<8>;
+        let (shadow) = cet_far_shadow_active(cpl, cet);
+        let ssp = read reg SSP : bits<64>;
+        let unaligned = cmp ne(ssp[2:0], (const 0 : bits<3>));
+        let bad_old = binop and(shadow, unaligned) : bits<1>;
+        expand cet_task_fault(old_sel, bad_old, ext);
+    }
+    let small = cmp ult(new_limit, (const 0x6b : bits<32>));
+    let legacy_tss = unop not(new32) : bits<1>;
+    let invalid = binop or(small, legacy_tss) : bits<1>;
+    let bad_new = binop and(cet, invalid) : bits<1>;
+    expand cet_task_fault(new_sel, bad_new, ext);
+}
+
+// Step 8 uses the outgoing shadow-stack context. The TSS SSP field stays
+// intact. A nested switch saves a return record or the user SSP.
+// A task IRET reads the record here and validates it later in the new task.
+fragment cet_task_outgoing(from_call: const, from_iret: const, source_cpl: bits<8>,
+                           source_vm86: bits<1>, destination_cpl: bits<8>,
+                           old_cs: bits<16>, old_lip: bits<64>, cet: bits<1>)
+                           -> (saved_cs, saved_lip, saved_ssp, push_frame,
+                               verify_frame, save_pl3, clear_old) {
+    let enabled_context = binop andnot(cet, source_vm86) : bits<1>;
+    let (active) = cet_far_shadow_active(source_cpl, enabled_context);
+    let ssp = read reg SSP : bits<64>;
+    let ring3 = const 3 : bits<8>;
+    let from_user = cmp eq(source_cpl, ring3);
+    let to_user = cmp eq(destination_cpl, ring3);
+    static if from_iret {
+        let clear_old = snapshot(active) : bits<1>;
+        let came_from_supervisor = unop not(from_user) : bits<1>;
+        let supervisor_to_user = binop and(came_from_supervisor, to_user) : bits<1>;
+        let verify_frame = binop andnot(active, supervisor_to_user) : bits<1>;
+        let stack = trunc(ssp) : bits<32>;
+        let cs_at = binop add(stack, (const 16 : bits<32>)) : bits<32>;
+        let lip_at = binop add(stack, (const 8 : bits<32>)) : bits<32>;
+        let after = binop add(stack, (const 24 : bits<32>)) : bits<32>;
+        opaque (saved_cs) = cet_far_shadow_read64_legacy_if(cs_at, verify_frame) : bits<64>;
+        opaque (saved_lip) = cet_far_shadow_read64_legacy_if(lip_at, verify_frame) : bits<64>;
+        opaque (saved_ssp) = cet_far_shadow_read64_legacy_if(stack, verify_frame) : bits<64>;
+        let token_low = select(verify_frame, after, stack);
+        let token = zext(token_low) : bits<64>;
+        let busy = binop or(token, (const 1 : bits<64>)) : bits<64>;
+        let legacy = const 0 : bits<1>;
+        opaque (observed) = cet_far_shadow_token_exchange_if(token, busy, token, source_cpl, legacy, active) : bits<64>;
+        let push_frame = const 0 : bits<1>;
+        let save_pl3 = const 0 : bits<1>;
+    } else {
+        let is_nested = const from_call : bits<1>;
+        let nested = binop and(active, is_nested) : bits<1>;
+        let user_to_supervisor = binop andnot(from_user, to_user) : bits<1>;
+        let push_frame = binop andnot(nested, user_to_supervisor) : bits<1>;
+        let save_pl3 = binop and(nested, user_to_supervisor) : bits<1>;
+        let saved_cs = zext(old_cs) : bits<64>;
+        let saved_lip = snapshot(old_lip) : bits<64>;
+        let saved_ssp = snapshot(ssp) : bits<64>;
+        let verify_frame = const 0 : bits<1>;
+        let clear_old = const 0 : bits<1>;
+    }
+}
+
+fragment cet_task_commit_outgoing(saved_ssp: bits<64>, save_pl3: bits<1>, clear_old: bits<1>) {
+    when save_pl3 {
+        write reg IA32_PL3_SSP <- saved_ssp : bits<64>;
+    }
+    let zero = const 0 : bits<64>;
+    expand cet_far_commit_ssp(zero, clear_old);
+}
+
+// Step 15 runs after the task commit and segment checks. A failed
+// token exchange delivers #TS with the new task installed. Successful
+// token acquisition survives a later fault in the three shadow writes.
+fragment cet_task_incoming(from_iret: const, ibt: const, new_sel: bits<16>,
+                           new_base: bits<32>, destination_cpl: bits<8>,
+                           new_vm86: bits<1>, new_cs: bits<16>, new_lip: bits<64>,
+                           saved_cs: bits<64>, saved_lip: bits<64>, saved_ssp: bits<64>,
+                           push_frame: bits<1>, verify_frame: bits<1>, cet: bits<1>,
+                           ext: const) {
+    // The raw CPL3 controls determine whether incoming VM86 is permitted.
+    let user = read reg IA32_U_CET : bits<64>;
+    let uses_cet = binop or(user[IA32_U_CET.SH_STK_EN], user[IA32_U_CET.ENDBR_EN]) : bits<1>;
+    let vm86 = binop and(cet, new_vm86) : bits<1>;
+    let bad_vm86 = binop and(uses_cet, vm86) : bits<1>;
+    expand cet_task_fault(new_sel, bad_vm86, ext);
+    let protected_task = binop andnot(cet, new_vm86) : bits<1>;
+    let (active) = cet_far_shadow_active(destination_cpl, protected_task);
+    static if from_iret {
+        let checked_cs = zext(new_cs) : bits<64>;
+        let bad_cs = cmp ne(checked_cs, saved_cs);
+        let bad_lip = cmp ne(new_lip, saved_lip);
+        let mismatch = binop or(bad_cs, bad_lip) : bits<1>;
+        let bad_return = binop and(verify_frame, mismatch) : bits<1>;
+        let error = const 2 : bits<32>;
+        fault CET_FAR_RETURN_MISMATCH when bad_return code error;
+        let pl3_ssp = read reg IA32_PL3_SSP : bits<64>;
+        let next_ssp = select(verify_frame, saved_ssp, pl3_ssp);
+        let not_aligned = cmp ne(next_ssp[1:0], (const 0 : bits<2>));
+        let beyond_4g = cmp ne(next_ssp[63:32], (const 0 : bits<32>));
+        let invalid = binop or(not_aligned, beyond_4g) : bits<1>;
+        let bad_ssp = binop and(active, invalid) : bits<1>;
+        fault CET_FAR_RETURN_MISMATCH when bad_ssp code error;
+        expand cet_far_commit_ssp(next_ssp, active);
+    } else {
+        let at = binop add(new_base, (const 0x68 : bits<32>)) : bits<32>;
+        opaque (new_ssp) = cet_task_read_ssp_if(at, active) : bits<32>;
+        let unaligned = cmp ne(new_ssp[2:0], (const 0 : bits<3>));
+        let bad_alignment = binop and(active, unaligned) : bits<1>;
+        expand cet_task_fault(new_sel, bad_alignment, ext);
+        let token = zext(new_ssp) : bits<64>;
+        let busy = binop or(token, (const 1 : bits<64>)) : bits<64>;
+        let legacy = const 0 : bits<1>;
+        opaque (observed) = cet_far_shadow_token_exchange_if(token, token, busy, destination_cpl, legacy, active) : bits<64>;
+        let mismatch = cmp ne(observed, token);
+        let bad_token = binop and(active, mismatch) : bits<1>;
+        expand cet_task_fault(new_sel, bad_token, ext);
+        expand cet_far_commit_ssp(token, active);
+        // Intel keeps the token busy if an incoming frame store faults.
+        // The acquisition and task-state writes above have no effect when
+        // this task-switch path is inactive.
+        commit;
+        let write_frame = binop and(active, push_frame) : bits<1>;
+        let old_cs = trunc(saved_cs) : bits<16>;
+        expand cet_far_write_frame(token, saved_ssp, old_cs, saved_lip, destination_cpl, legacy, write_frame)
+            -> (frame_ssp);
+        expand cet_far_commit_ssp(frame_ssp, write_frame);
+    }
+    static if ibt {
+        static if from_iret {
+        } else {
+            let level = zext(destination_cpl) : bits<16>;
+            expand cet_ibt_arm_destination(level, protected_task);
+        }
+    }
+}

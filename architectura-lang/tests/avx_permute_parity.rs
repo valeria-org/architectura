@@ -279,11 +279,12 @@ fn expected_single(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_permute.asem"))
-        .expect("read avx_permute.asem");
-    let generated = architectura_lang::compile_to_rust("avx_permute.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_permute.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_permute.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_permute.asem");
+    let loader = architectura_lang::FileLoader::new("avx_permute.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_permute.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_permute.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -292,11 +293,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn every_route_preserves_the_exact_cross_lane_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_permute.asem"))
-        .expect("read avx_permute.asem");
-    let unit = architectura_lang::compile("avx_permute.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_permute.asem must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_permute.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_permute.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, log2_lanes) in [
         ("VPERMT2B", 8, 3),

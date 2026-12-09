@@ -1,16 +1,29 @@
 language asem 1.0;
 module x86.movbe;
+import "apx_activation.asem";
 
 // MOVBE dst, src: reverse the source bytes at the destination width, then
-// write the result to the destination.
-template movbe() {
+// write the result to the destination. Intel APX rev. 9 §6.35 also
+// permits register pairs and uses APX-EVEX-INT memory checks.
+template movbe(apx: width) {
+    static if apx {
+        expand require_apx();
+        let active = const 1 : bits<1>;
+        static if operand_is_memory(0) {
+            expand check_apx_memory_operand(0, active);
+        }
+        static if operand_is_memory(1) {
+            expand check_apx_memory_operand(1, active);
+        }
+    }
     let src = read operand 1 : bits<dst_width>;
     let swapped = unop bswap(src) : bits<dst_width>;
     write operand 0 <- swapped;
     finish fallthrough;
 }
 
-program MOVBE route "MOVBE" = movbe();
+program MOVBE route "MOVBE" = movbe(0);
+program APX_MOVBE route "APX_MOVBE" = movbe(1);
 
 form MOVBE_R16_M16 for MOVBE {
     decoder "Movbe_r16_m16";

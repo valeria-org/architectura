@@ -1,0 +1,52 @@
+language asem 1.0;
+module x86.apx_activation;
+import "privilege.asem";
+import "segmentation_arch.asem";
+
+fault APX_SCALAR_ALIGNMENT = "#AC" trigger alignment class fault;
+
+// Intel APX rev. 9 §3.1.4.2.1. APX_F is checked by the decoder.
+fragment require_apx() {
+    expand require_osxsave();
+    let xcr0 = read reg XCR0 : bits<64>;
+    let disabled = unop not(xcr0[19:19]) : bits<1>;
+    fault UD when disabled;
+}
+
+// APX NDD and ZU write the full GPR. Only a narrower result needs extension.
+fragment write_apx_zero_upper(result: value) {
+    static if dst_width_eq(64) {
+        write operand 0 <- result;
+    } else {
+        write decoded operand 0 <- result : bits<dst_width> parent bits<64> zero_extend;
+    }
+}
+
+// APX rev. 9 Tables 4.6, 4.9 and 4.12. Bochs checks the starting
+// address, scalar alignment, and the other end of a split access in order.
+// The active predicate gates CFCMOV's address faults as well as its access.
+fragment check_apx_memory_operand(operand: const, active: bits<1>) {
+    expand long_linear_operand(operand) -> (address);
+    expand require_canonical_operand(operand, address, active, 0);
+    static if operand_width(0) >= 16 {
+        expand check_apx_memory_tail(operand, address, active, operand_width(0));
+    }
+}
+
+fragment check_apx_memory_tail(operand: const, address: bits<64>, active: bits<1>, width: const) {
+    expand current_privilege() -> (cpl);
+    let user = cmp eq(cpl, (const 3 : bits<16>));
+    let cr0 = read reg CR0 : bits<64>;
+    let rflags = read reg RFLAGS_CONTROL : bits<64>;
+    let enabled = binop and(cr0[CR0.AM], rflags[RFLAGS_CONTROL.AC]) : bits<1>;
+    let checked = binop and(enabled, user) : bits<1>;
+    let mask = const sub(div(width, 8), 1) : bits<64>;
+    let offset = binop and(address, mask) : bits<64>;
+    let misaligned = cmp ne(offset, (const 0 : bits<64>));
+    let would_fault = binop and(checked, misaligned) : bits<1>;
+    let alignment_fault = binop and(active, would_fault) : bits<1>;
+    let code = const 0 : bits<32>;
+    fault APX_SCALAR_ALIGNMENT when alignment_fault code code;
+    let last = binop add(address, mask) : bits<64>;
+    expand require_canonical_operand(operand, last, active, 0);
+}

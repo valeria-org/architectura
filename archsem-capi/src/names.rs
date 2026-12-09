@@ -112,7 +112,7 @@ fn x86(reg: RegisterDesc) -> Option<String> {
             (offset == 0 && (r::CF..=r::DF).contains(&cid))
                 .then(|| FLAGS[(cid - r::CF) as usize].to_string())
         }
-        RegisterRole::Physical if cid < 16 => {
+        RegisterRole::Physical if cid < u32::from(r::GPR_COUNT) => {
             const LEGACY: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
             let n = cid as usize;
             match (bits, offset) {

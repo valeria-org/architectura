@@ -1,0 +1,269 @@
+language asem 1.0;
+module x86.cet_near;
+import "registers.asem";
+
+fault CET_NEAR_SHADOW_UNALIGNED = "#GP" trigger alignment class fault;
+fault CET_NEAR_RETURN_MISMATCH = "#CP" trigger undefined class fault;
+
+// The services perform one implicit shadow-stack access at the current CPL.
+// The address is linear, with no segment base. A false predicate performs no
+// access and raises no fault, and an inactive read returns zero. The service
+// owns paging and platform linear-address checks. The DSL checks alignment
+// for dword slots, compares the return address and computes the candidate SSP.
+
+opaque intrinsic cet_near_shadow_read32_if {
+    identity: "x86.shadow_stack.read32_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: range(32, 64);
+            data_width: exact(32);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(1);
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+
+opaque intrinsic cet_near_shadow_read64_if {
+    identity: "x86.shadow_stack.read64_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(1);
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+
+opaque intrinsic cet_near_shadow_write32_if {
+    identity: "x86.shadow_stack.write32_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, memory_data, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: range(32, 64);
+            data_width: exact(32);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(2);
+        fault "#PF" trigger page class fault condition input(2);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+
+opaque intrinsic cet_near_shadow_write64_if {
+    identity: "x86.shadow_stack.write64_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, memory_data, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: exact(64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger undefined class fault condition input(2);
+        fault "#PF" trigger page class fault condition input(2);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// The normal-stack operand size selects the slot. A 16-bit return address
+// is zero-extended into a 32-bit shadow slot, including AMD's r16 forms in
+// 64-bit mode. SSP arithmetic uses the mode's separate address width.
+fragment cet_near_slot(ssp_bits: const, pushing: const, active: bits<1>) -> (address, next_ssp) {
+    let ssp_cell = read reg SSP : bits<64>;
+    let ssp = trunc(ssp_cell) : bits<ssp_bits>;
+    static if dst_width_eq(64) {
+        let bytes = const 8 : bits<ssp_bits>;
+    } else {
+        let bytes = const 4 : bits<ssp_bits>;
+    }
+    static if pushing {
+        let address = binop sub(ssp, bytes) : bits<ssp_bits>;
+        let next = snapshot(address) : bits<ssp_bits>;
+    } else {
+        let address = snapshot(ssp) : bits<ssp_bits>;
+        let next = binop add(ssp, bytes) : bits<ssp_bits>;
+    }
+    static if dst_width_eq(64) {
+    } else {
+        // Implicit dword shadow-stack accesses require four-byte alignment.
+        let low = trunc(address) : bits<2>;
+        let zero = const 0 : bits<2>;
+        let misaligned = cmp ne(low, zero);
+        let bad_alignment = binop and(active, misaligned) : bits<1>;
+        let error = const 0 : bits<32>;
+        fault CET_NEAR_SHADOW_UNALIGNED when bad_alignment code error;
+    }
+    let next_ssp = zext(next) : bits<64>;
+}
+
+fragment cet_near_push(ssp_bits: const, return_address: value, active: bits<1>) -> (next_ssp) {
+    expand cet_near_slot(ssp_bits, 1, active) -> (address, next_ssp);
+    static if dst_width_eq(64) {
+        opaque () = cet_near_shadow_write64_if(address, return_address, active) : bits<1>;
+    } else {
+        let link = zext(return_address) : bits<32>;
+        opaque () = cet_near_shadow_write32_if(address, link, active) : bits<1>;
+    }
+}
+
+fragment cet_near_pop(ssp_bits: const, return_address: value, active: bits<1>) -> (next_ssp) {
+    expand cet_near_slot(ssp_bits, 0, active) -> (address, next_ssp);
+    static if dst_width_eq(64) {
+        opaque (shadow) = cet_near_shadow_read64_if(address, active) : bits<64>;
+        let mismatch = cmp ne(shadow, return_address);
+    } else {
+        opaque (shadow) = cet_near_shadow_read32_if(address, active) : bits<32>;
+        let link = zext(return_address) : bits<32>;
+        let mismatch = cmp ne(shadow, link);
+    }
+    let bad_return = binop and(active, mismatch) : bits<1>;
+    let near_ret = const 1 : bits<32>;
+    fault CET_NEAR_RETURN_MISMATCH when bad_return code near_ret;
+}
+
+fragment cet_near_call(return_address: value) -> (next_ssp, active) {
+    let enabled = read reg SHSTK_ENABLED : bits<1>;
+    static if operand_is_immediate(0) {
+        // The decoder gives the resolved target. Compare at the operand
+        // width to recognize the encoded zero relative displacement.
+        let target = const imm_of_operand(0) : bits<dst_width>;
+        let needs_push = cmp ne(target, return_address);
+        let active = binop and(enabled, needs_push) : bits<1>;
+    } else {
+        let active = snapshot(enabled) : bits<1>;
+    }
+    static if long_mode {
+        expand cet_near_push(64, return_address, active) -> (next_ssp);
+    } else {
+        expand cet_near_push(32, return_address, active) -> (next_ssp);
+    }
+}
+
+fragment cet_near_ret(return_address: value) -> (next_ssp, active) {
+    let active = read reg SHSTK_ENABLED : bits<1>;
+    static if long_mode {
+        expand cet_near_pop(64, return_address, active) -> (next_ssp);
+    } else {
+        expand cet_near_pop(32, return_address, active) -> (next_ssp);
+    }
+}
+
+// Commit only after the remaining target checks have completed.
+fragment commit_cet_near_ssp(next_ssp: bits<64>, active: bits<1>) {
+    when active {
+        write reg SSP <- next_ssp : bits<64>;
+    }
+}

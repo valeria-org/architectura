@@ -1,6 +1,11 @@
 language asem 1.0;
 module x86.system_misc_remaining;
+import "apx_activation.asem";
 import "registers.asem";
+import "privilege.asem";
+
+fault RDPMC_BAD_SELECTOR = "#GP" trigger undefined class fault;
+fault CPUID_GUEST_VC = "#VC" trigger software class fault;
 
 // CPUID is a volatile environment query.  The leaf in EAX and subleaf in ECX
 // are explicit inputs; the four correlated 32-bit results are explicit opaque
@@ -38,6 +43,62 @@ opaque intrinsic cpuid_state {
     };
 }
 
+// Bits 0 and 1 report VMX non-root and the effective SVM CPUID intercept.
+// Bits 2 and 3 report enabled Intel CPUID faulting and AMD HWCR.CpuidUserDis
+// on CPUs that support those controls. Bits 4..6 report SMM, an encrypted
+// SVM guest, and an effective ReflectVC intercept. Bit 7 is Intel enclave
+// execution, which makes the instruction unavailable.
+opaque intrinsic cpuid_context {
+    identity: "x86.cpuid.context";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The first predicate admits a local CPUID query and serialization. For
+// a VMX (10) or SVM (0x72) exit, perform the exit and return the restored
+// host IP. The second predicate marks a reflected SVM #VC. A disabled
+// query and zero exit reason have no effect. The CPUID results occupy the
+// low 32 bits of the first four outputs.
+opaque intrinsic cpuid_effect {
+    identity: "x86.cpuid.effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, state_selector, predicate, state_selector, predicate, address, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown, control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 // RDPMC observes an implementation-selected performance-monitoring counter.
 // The selector is ECX[31:0], and the 64-bit result is architecturally exposed
 // as EDX:EAX.  Privilege/counter availability faults remain an opaque system
@@ -65,6 +126,84 @@ opaque intrinsic rdpmc_state {
     };
 }
 
+// Bits 0 and 1 are the effective VMX and SVM RDPMC instruction intercepts.
+opaque intrinsic rdpmc_intercepts {
+    identity: "x86.rdpmc.intercepts";
+    revision: 0;
+    reason: external_environment;
+    inputs: ();
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// For the installed PMU, identify whether this entire ECX selector is
+// supported (bit 0) and whether it requests a legacy fast read (bit 1).
+// The query neither samples a counter nor mutates PMU state. A false
+// predicate suppresses the query and returns zero.
+opaque intrinsic rdpmc_selector {
+    identity: "x86.rdpmc.selector";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// With a VMX or SVM intercept, perform the instruction exit (reason 15 or
+// 0x6f, respectively) and return the restored host IP without reading a PMC.
+// Otherwise sample the validated selector, zero-extending the implemented
+// counter width and applying any selected Intel metrics clear-on-read.
+opaque intrinsic rdpmc_effect {
+    identity: "x86.rdpmc.effect";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, predicate, predicate, address, value);
+    outputs: (value unknown, control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 template cpuid() {
     let leaf = read reg RAX : bits<32>;
     let subleaf = read reg RCX : bits<32>;
@@ -73,7 +212,63 @@ template cpuid() {
     write reg RBX <- ebx : bits<32>;
     write reg RCX <- ecx : bits<32>;
     write reg RDX <- edx : bits<32>;
+    fence combined sequentially_consistent all completion synchronize_instruction_stream;
     finish fallthrough;
+}
+
+template cpuid_arch() {
+    opaque (state) = cpuid_context() : bits<8>;
+    let vmx = state[0:0];
+    let svm = state[1:1];
+    let intel_faulting = state[2:2];
+    let amd_disabled = state[3:3];
+    let smm = state[4:4];
+    let encrypted = state[5:5];
+    let reflect_vc = state[6:6];
+    let enclave = state[7:7];
+    fault UD when enclave;
+    let vmx = binop andnot(vmx, enclave) : bits<1>;
+    let svm = binop andnot(svm, enclave) : bits<1>;
+    let faulting = binop or(intel_faulting, amd_disabled) : bits<1>;
+    let faulting = binop andnot(faulting, smm) : bits<1>;
+    expand outside_ring0() -> (unprivileged);
+    // Intel faulting wins over a VMX exit. AMD's hardware gives the SVM
+    // instruction intercept priority over HWCR.CpuidUserDis.
+    let denied = binop and(faulting, unprivileged) : bits<1>;
+    let fault_or_intercept = binop or(enclave, svm) : bits<1>;
+    let gp = binop andnot(denied, fault_or_intercept) : bits<1>;
+    fault PRIVILEGE_VIOLATION when gp code (const 0 : bits<32>);
+
+    let encrypted_intercept = binop and(svm, encrypted) : bits<1>;
+    let reflected = binop and(encrypted_intercept, reflect_vc) : bits<1>;
+    let guest_vc = binop andnot(encrypted_intercept, reflect_vc) : bits<1>;
+    let svm_reason = const 0x72 : bits<32>;
+    fault CPUID_GUEST_VC when guest_vc code svm_reason;
+    let svm_exit = binop andnot(svm, guest_vc) : bits<1>;
+    let vmx_exit = binop andnot(vmx, gp) : bits<1>;
+    let intercepted = binop or(vmx_exit, svm_exit) : bits<1>;
+    let failed = binop or(gp, guest_vc) : bits<1>;
+    let failed = binop or(failed, enclave) : bits<1>;
+    let blocked = binop or(failed, intercepted) : bits<1>;
+    let completed = unop not(blocked) : bits<1>;
+    let reason = select(vmx_exit, (const 10 : bits<32>), (const 0 : bits<32>));
+    let reason = select(svm_exit, svm_reason, reason);
+    let leaf = read reg RAX : bits<32>;
+    let subleaf = read reg RCX : bits<32>;
+    let ip = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (eax, ebx, ecx, edx, host_ip) = cpuid_effect(leaf, subleaf, completed, reason, reflected, ip, length) : bits<64>;
+    let eax = trunc(eax) : bits<32>;
+    let ebx = trunc(ebx) : bits<32>;
+    let ecx = trunc(ecx) : bits<32>;
+    let edx = trunc(edx) : bits<32>;
+    when completed {
+        write reg RAX <- eax : bits<32>;
+        write reg RBX <- ebx : bits<32>;
+        write reg RCX <- ecx : bits<32>;
+        write reg RDX <- edx : bits<32>;
+    }
+    branch intercepted to indirect(host_ip) mode dynamic;
 }
 
 template rdpmc() {
@@ -88,12 +283,60 @@ template rdpmc() {
     finish fallthrough;
 }
 
+template rdpmc_arch() {
+    expand outside_ring0() -> (outside_ring0);
+    let cr4 = read reg CR4 : bits<64>;
+    let pce = snapshot(cr4[8:8]) : bits<1>;
+    let privilege_fault = binop andnot(outside_ring0, pce) : bits<1>;
+    fault PRIVILEGE_VIOLATION when privilege_fault code (const 0 : bits<32>);
+
+    let selector = read reg RCX : bits<32>;
+    opaque (intercepts) = rdpmc_intercepts() : bits<2>;
+    let vmx_exit = snapshot(intercepts[0:0]) : bits<1>;
+    let svm_exit = snapshot(intercepts[1:1]) : bits<1>;
+    // Intel VMX intercepts before invalid-selector #GP, while AMD SVM
+    // checks both privilege and selector before its instruction intercept.
+    let check_selector = unop not(vmx_exit) : bits<1>;
+    opaque (selection) = rdpmc_selector(selector, check_selector) : bits<2>;
+    let supported = snapshot(selection[0:0]) : bits<1>;
+    let invalid_selector = binop andnot(check_selector, supported) : bits<1>;
+    fault RDPMC_BAD_SELECTOR when invalid_selector code (const 0 : bits<32>);
+
+    let address = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (value, host_ip) = rdpmc_effect(selector, vmx_exit, svm_exit, address, length) : bits<64>;
+    let low = trunc(value) : bits<32>;
+    let high = snapshot(value[63:32]) : bits<32>;
+    let fast = snapshot(selection[1:1]) : bits<1>;
+    let high = select(fast, (const 0 : bits<32>), high);
+    let intercepted = binop or(vmx_exit, svm_exit) : bits<1>;
+    let completed = unop not(intercepted) : bits<1>;
+    when completed {
+        write reg RAX <- low : bits<32>;
+        write reg RDX <- high : bits<32>;
+    }
+    branch intercepted to indirect(host_ip) mode dynamic;
+}
+
+// The APX forms retain the VEX data and mask operand order (Intel APX rev. 9
+// §§6.44–6.45). The mask can be a memory operand and is always read.
+fragment bmi2_bit_permute_inputs(apx: const) -> (source, mask) {
+    static if apx {
+        expand require_apx();
+        static if operand_is_memory(2) {
+            let active = const 1 : bits<1>;
+            expand check_apx_memory_operand(2, active);
+        }
+    }
+    let source = read operand 1 : bits<dst_width>;
+    let mask = read operand 2 : bits<dst_width>;
+}
+
 // PEXT and PDEP are BMI2 bit-by-bit transforms.  The running packed bit
 // position is a runtime value, so it is kept in a persistent slot while the
 // destination-width static loop emits one copy per architectural bit.
-template pext() {
-    let source = read operand 1 : bits<dst_width>;
-    let mask = read operand 2 : bits<dst_width>;
+template pext(apx: width) {
+    expand bmi2_bit_permute_inputs(apx) -> (source, mask);
     let result = const 0 : bits<dst_width>;
     let outpos = const 0 : bits<dst_width>;
     static for bit in 0 .. dst_width {
@@ -113,9 +356,8 @@ template pext() {
     finish fallthrough;
 }
 
-template pdep() {
-    let source = read operand 1 : bits<dst_width>;
-    let mask = read operand 2 : bits<dst_width>;
+template pdep(apx: width) {
+    expand bmi2_bit_permute_inputs(apx) -> (source, mask);
     let result = const 0 : bits<dst_width>;
     let inpos = const 0 : bits<dst_width>;
     static for bit in 0 .. dst_width {
@@ -136,9 +378,13 @@ template pdep() {
 }
 
 program CPUID route "CPUID" = cpuid();
+program CPUID_ARCH route "CPUID.arch" = cpuid_arch();
 program RDPMC route "RDPMC" = rdpmc();
-program PEXT route "PEXT" = pext();
-program PDEP route "PDEP" = pdep();
+program RDPMC_ARCH route "RDPMC.arch" = rdpmc_arch();
+program PEXT route "PEXT" = pext(0);
+program PDEP route "PDEP" = pdep(0);
+program APX_PEXT route "APX_PEXT" = pext(1);
+program APX_PDEP route "APX_PDEP" = pdep(1);
 
 form CPUID for CPUID {
     decoder "Cpuid";

@@ -1,0 +1,83 @@
+language asem 1.0;
+module x86.apx_msr_imm;
+import "apx_activation.asem";
+
+// Intel APX rev. 9 §§6.49 and 6.68–70. The provider evaluates VMX
+// interception first, including its MSR bitmap and the user-MSR enclave
+// #GP(0) rule. On VM exit it records the index, instruction length and
+// data-register identity and returns the host target. A local transfer
+// occurs only when permitted is true. The provider handles selector-specific
+// faults, ordering and state, and preserves status flags on local success.
+// The outputs are the read value, host IP and an indication of an exit.
+opaque intrinsic msr_access_effect {
+    identity: "x86.msr.access";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector, state_selector, state_selector, value, predicate, address, value);
+    outputs: (value unknown, control_target unknown, value unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, registers, flags, memory, faults, control);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+fragment execute_msr_access(reason: bits<8>, index: bits<32>, register: bits<5>, input: bits<64>, permitted: bits<1>) -> (value, host_ip, exited) {
+    let instruction_address = const insn_addr : bits<64>;
+    let instruction_length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (value, host_ip, exit_taken) = msr_access_effect(reason, index, register, input, permitted, instruction_address, instruction_length) : bits<64>;
+    let exited = cmp ne(exit_taken, (const 0 : bits<64>));
+}
+
+fragment require_msr_immediate(apx: const) {
+    static if apx {
+        expand require_apx();
+    }
+    expand outside_ring0() -> (unprivileged);
+    fault PRIVILEGE_VIOLATION when unprivileged code (const 0 : bits<32>);
+}
+
+template read_msr_immediate(apx: width) {
+    expand require_msr_immediate(apx);
+    let index = read operand 1 : bits<32>;
+    let destination = const operand_reg_num(0) : bits<5>;
+    let reason = const 84 : bits<8>;
+    let unused = const 0 : bits<64>;
+    let allowed = const 1 : bits<1>;
+    expand execute_msr_access(reason, index, destination, unused, allowed) -> (value, host_ip, exited);
+    let complete = unop not(exited) : bits<1>;
+    when complete {
+        write decoded operand 0 <- value : bits<64> parent bits<64> preserve;
+    }
+    branch exited to indirect(host_ip) mode dynamic;
+}
+
+program APX_RDMSR_IMM route "APX_RDMSR_IMM" = read_msr_immediate(1);
+program VEX_RDMSR_IMM route "VEX_RDMSR_IMM" = read_msr_immediate(0);
+
+// Intel APX rev. 9 §6.70 and SDM Vol. 2D. The provider performs any
+// selector-specific ordering or invalidation. The instruction itself has no
+// serialization barrier or arithmetic flag updates.
+template write_msr_immediate(apx: width) {
+    expand require_msr_immediate(apx);
+    let index = read operand 0 : bits<32>;
+    let input = read operand 1 : bits<64>;
+    let source = const operand_reg_num(1) : bits<5>;
+    let reason = const 85 : bits<8>;
+    let allowed = const 1 : bits<1>;
+    expand execute_msr_access(reason, index, source, input, allowed) -> (unused, host_ip, exited);
+    branch exited to indirect(host_ip) mode dynamic;
+}
+
+program APX_WRMSRNS_IMM route "APX_WRMSRNS_IMM" = write_msr_immediate(1);
+program VEX_WRMSRNS_IMM route "VEX_WRMSRNS_IMM" = write_msr_immediate(0);

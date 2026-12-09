@@ -49,7 +49,10 @@ register CR0 = system 528 : bits<64> {
     CD: [30],
     PG: [31],
 };
-register CR3 = system 531 : bits<64>;
+register CR3 = system 531 : bits<64> {
+    LAM_U57: [61],
+    LAM_U48: [62],
+};
 register CR4 = system 532 : bits<64> {
     VME: [0],
     PVI: [1],
@@ -63,16 +66,83 @@ register CR4 = system 532 : bits<64> {
     OSFXSR: [9],
     OSXMMEXCPT: [10],
     UMIP: [11],
+    LA57: [12],
     FSGSBASE: [16],
+    PCIDE: [17],
     OSXSAVE: [18],
+    KL: [19],
+    PKE: [22],
     CET: [23],
+    LAM_SUP: [28],
+    FRED: [32],
 };
+register PKRU = system 732 : bits<32>;
+register DR4 = system 548;
+register DR6 = system 550;
 register DR7 = system 551;
 register SSP = system 579;
 register SHSTK_ENABLED = system 580;
+register IA32_U_CET = system 733 : bits<64> {
+    SH_STK_EN: [0],
+    WR_SHSTK_EN: [1],
+    ENDBR_EN: [2],
+    LEG_IW_EN: [3],
+    NO_TRACK_EN: [4],
+    SUPPRESS_DIS: [5],
+    SUPPRESS: [10],
+    TRACKER: [11],
+};
+register IA32_S_CET = system 734 : bits<64> {
+    SH_STK_EN: [0],
+    WR_SHSTK_EN: [1],
+    ENDBR_EN: [2],
+    LEG_IW_EN: [3],
+    NO_TRACK_EN: [4],
+    SUPPRESS_DIS: [5],
+    SUPPRESS: [10],
+    TRACKER: [11],
+};
+register IA32_PL0_SSP = system 735 : bits<64>;
+register IA32_PL1_SSP = system 736 : bits<64>;
+register IA32_PL2_SSP = system 737 : bits<64>;
+register IA32_PL3_SSP = system 738 : bits<64>;
+register MAX_LINEAR_ADDRESS_BITS = system 739 : bits<8>;
+register IA32_INTERRUPT_SSP_TABLE_ADDR = system 740 : bits<64>;
+register IA32_FRED_CONFIG = system 742 : bits<64> {
+    CSL: [1:0],
+};
+register IA32_FRED_STKLVLS = system 743 : bits<64>;
+register IA32_FRED_RSP0 = system 744 : bits<64>;
+register IA32_FRED_RSP1 = system 745 : bits<64>;
+register IA32_FRED_RSP2 = system 746 : bits<64>;
+register IA32_FRED_RSP3 = system 747 : bits<64>;
+register IA32_FRED_SSP1 = system 748 : bits<64>;
+register IA32_FRED_SSP2 = system 749 : bits<64>;
+register IA32_FRED_SSP3 = system 750 : bits<64>;
+register STI_BLOCKED = system 751 : bits<1>;
+register SINGLE_STEP_PENDING = system 752 : bits<1>;
+register XCR0 = system 753 : bits<64>;
+register IA32_XFD = system 754 : bits<64>;
+register IA32_XFD_ERR = system 755 : bits<64>;
+register TILECFG = system 756;
+register SVM_GIF = system 757 : bits<1>;
+register SVM_VGIF = system 758 : bits<1>;
 register NMI_BLOCKED = system 592;
 register A20M = system 642;
 register EFER_LMA = system 643;
+
+// MPX bounds registers and their hardware/operating-system state.
+register BND0 = system 720 : bits<128>;
+register BND1 = system 721 : bits<128>;
+register BND2 = system 722 : bits<128>;
+register BND3 = system 723 : bits<128>;
+register BNDSTATUS = system 724 : bits<64>;
+register MPX_ENABLED = system 725 : bits<1>;
+register BND_IN_USE = system 726 : bits<1>;
+register BNDCFGU = system 727 : bits<64>;
+register BNDCFGS = system 728 : bits<64>;
+register MPX_MAWAU = system 729 : bits<5>;
+register MPX_XCR0_ENABLED = system 730 : bits<1>;
 
 // Segment selectors and the hidden descriptor caches; descriptor tables.
 register ES = system 560;

@@ -3,6 +3,14 @@ module x86.cet_shadow_stack;
 import "registers.asem";
 
 fault SHSTK_DISABLED = "#UD" trigger undefined class fault;
+fault SHSTK_UNALIGNED = "#GP" trigger alignment class fault;
+fault SHSTK_BAD_PREVIOUS_TOKEN = "#GP" trigger undefined class fault;
+
+fragment require_shadow_stack() {
+    let enabled = read reg SHSTK_ENABLED : bits<1>;
+    let disabled = unop not(enabled) : bits<1>;
+    fault SHSTK_DISABLED when disabled;
+}
 
 // RDSSPQ has no narrowing parent-register conversion: the shadow-stack
 // pointer and destination are both 64 bits.  The enabled predicate is kept
@@ -40,131 +48,90 @@ template rdsspd() {
     finish fallthrough;
 }
 
-// INCSSP performs the architecturally bounded sequence of shadow stack reads
-// before committing SSP.  The first read is *not* gated on the count: INCSSP
-// with a count of zero still probes the slot at SSP, so an unmapped shadow
-// stack page faults either way. The remaining 254 possible slots are guarded
-// loads, preserving page-fault visibility without adding accesses.
+// SDM Vol. 2A, INCSSPD/INCSSPQ: read SSP even for a count of zero, and read
+// the last slot when the count is nonzero. A count of one names SSP twice;
+// counts greater than one do not read the intervening slots. Bochs also
+// reads only the endpoints, but repeats the first read at count zero.
 //
-// INCSSPD's 4-byte slots are its operand size, but the width of SSP itself is
-// the mode's: 64 bits in 64-bit mode and 32 bits outside it (the SDM's INCSSP
-// pseudocode operates on a 32-bit SSP in legacy and compatibility mode), so
-// the probe addresses and the advanced SSP wrap at 32 bits there. That is an
-// architectural difference in the effect set, which is what `long_mode`
-// exists for; the 64-bit arm is unchanged. The 32-bit SSP is committed
-// zero-extended into the SSP cell, as a 32-bit GPR result is. Real-address
-// mode has no active shadow stack, so SHSTK_ENABLED is clear there and INCSSP
-// takes the #UD above, which is the SDM's real-mode behavior.
-template incsspd() {
+// The operand size controls the slot width. The shadow-stack address size
+// controls pointer arithmetic: 32 bits in legacy/compatibility mode and
+// 64 bits in 64-bit mode (SDM Vol. 1, Shadow Stack Pointer and Its Operand
+// and Address Size Attributes). Page permissions remain external.
+fragment incssp_advance(slot_bits: width, ssp_bits: width, enabled: bits<1>) -> (result) {
+    let raw_count = read operand 0 : bits<slot_bits>;
+    let low_count = trunc(raw_count) : bits<8>;
+    let count = zext(low_count) : bits<ssp_bits>;
+    let old_ssp = read reg SSP : bits<ssp_bits>;
+    let first_probe = load_cond(old_ssp, enabled) : bits<slot_bits>;
+    let zero = const 0 : bits<ssp_bits>;
+    let one = const 1 : bits<ssp_bits>;
+    let nonzero = cmp ne(count, zero);
+    let read_last = binop and(enabled, nonzero) : bits<1>;
+    let nonzero_count = select(nonzero, count, one);
+    let last_index = binop sub(nonzero_count, one) : bits<ssp_bits>;
+    let slot_bytes = const shr(slot_bits, 3) : bits<ssp_bits>;
+    let last_offset = binop mul(last_index, slot_bytes) : bits<ssp_bits>;
+    let last_address = binop add(old_ssp, last_offset) : bits<ssp_bits>;
+    let last_probe = load_cond(last_address, read_last) : bits<slot_bits>;
+    let delta = binop mul(count, slot_bytes) : bits<ssp_bits>;
+    let advanced = binop add(old_ssp, delta) : bits<ssp_bits>;
+    let result = select(enabled, advanced, old_ssp);
+}
+
+template incsspd() @fidelity(exact, reasons(missing_fault_detail)) {
     let enabled = read reg SHSTK_ENABLED : bits<1>;
     let zero = const 0 : bits<1>;
     let disabled = cmp eq(enabled, zero);
     fault SHSTK_DISABLED when disabled;
     static if long_mode {
-        let raw_count = read operand 0 : bits<32>;
-        let count_wide = zext(raw_count) : bits<64>;
-        let count_mask = const 255 : bits<64>;
-        let count = binop and(count_wide, count_mask) : bits<64>;
-        let old_ssp = read reg SSP : bits<64>;
-        let first_probe = load_cond(old_ssp, enabled) : bits<32>;
-        static for index in 0 .. 254 {
-            let threshold = const add(lane, 1) : bits<64>;
-            let active_slot = cmp ugt(count, threshold);
-            let active = binop and(enabled, active_slot) : bits<1>;
-            let offset = const mul(add(lane, 1), 4) : bits<64>;
-            let address = binop add(old_ssp, offset) : bits<64>;
-            let probe = load_cond(address, active) : bits<32>;
-        }
-        let slot_bytes = const 4 : bits<64>;
-        let delta = binop mul(count, slot_bytes) : bits<64>;
-        let advanced = binop add(old_ssp, delta) : bits<64>;
-        let result = select(enabled, advanced, old_ssp);
+        expand incssp_advance(32, 64, enabled) -> (result);
         write reg SSP <- result : bits<64>;
     } else {
-        let raw_count = read operand 0 : bits<32>;
-        let count_mask = const 255 : bits<32>;
-        let count = binop and(raw_count, count_mask) : bits<32>;
-        let old_ssp = read reg SSP : bits<32>;
-        let first_probe = load_cond(old_ssp, enabled) : bits<32>;
-        static for index in 0 .. 254 {
-            let threshold = const add(lane, 1) : bits<32>;
-            let active_slot = cmp ugt(count, threshold);
-            let active = binop and(enabled, active_slot) : bits<1>;
-            let offset = const mul(add(lane, 1), 4) : bits<32>;
-            let address = binop add(old_ssp, offset) : bits<32>;
-            let probe = load_cond(address, active) : bits<32>;
-        }
-        let slot_bytes = const 4 : bits<32>;
-        let delta = binop mul(count, slot_bytes) : bits<32>;
-        let advanced = binop add(old_ssp, delta) : bits<32>;
-        let result = select(enabled, advanced, old_ssp);
+        expand incssp_advance(32, 32, enabled) -> (result);
         let result_wide = zext(result) : bits<64>;
         write reg SSP <- result_wide : bits<64>;
     }
     finish fallthrough;
 }
 
-template incsspq() {
+template incsspq() @fidelity(exact, reasons(missing_fault_detail)) {
     let enabled = read reg SHSTK_ENABLED : bits<1>;
     let zero = const 0 : bits<1>;
     let disabled = cmp eq(enabled, zero);
     fault SHSTK_DISABLED when disabled;
-    let raw_count = read operand 0 : bits<64>;
-    let count_mask = const 255 : bits<64>;
-    let count = binop and(raw_count, count_mask) : bits<64>;
-    let old_ssp = read reg SSP : bits<64>;
-    let first_probe = load_cond(old_ssp, enabled) : bits<64>;
-    static for index in 0 .. 254 {
-        let threshold = const add(lane, 1) : bits<64>;
-        let active_slot = cmp ugt(count, threshold);
-        let active = binop and(enabled, active_slot) : bits<1>;
-        let offset = const mul(add(lane, 1), 8) : bits<64>;
-        let address = binop add(old_ssp, offset) : bits<64>;
-        let probe = load_cond(address, active) : bits<64>;
-    }
-    let slot_bytes = const 8 : bits<64>;
-    let delta = binop mul(count, slot_bytes) : bits<64>;
-    let advanced = binop add(old_ssp, delta) : bits<64>;
-    let result = select(enabled, advanced, old_ssp);
+    expand incssp_advance(64, 64, enabled) -> (result);
     write reg SSP <- result : bits<64>;
     finish fallthrough;
 }
 
 // RSTORSSP does not merely read the shadow-stack restore token: it performs a
 // *locked* 8-byte read-modify-write of it (`shadow_stack_lock_cmpxchg8B`),
-// swapping the previous-SSP token in for the expected busy token. It then sets
-// SSP on success, reports failure in CF, and clears ZF/PF/AF/OF/SF.
+// replacing the restore token with a previous-SSP token after validating the
+// restore token, or writing the original token back and raising #CP on failure.
 //
-// The token layout and the busy/previous-SSP bit encoding stay opaque; what is
-// explicit here is the shape architecture guarantees: the address and the
-// incoming SSP are inputs, the exchange is one atomic RMW event on 8 bytes,
-// SSP is written, and the single one-bit output is the "restore failed"
-// indicator that CF takes.
-//
-// `atomicity` is declared `unknown` rather than `locked` only because this Asem
-// subset admits `non_atomic` and `unknown` alone; `unknown` is the conservative
-// side, and the `compare_exchange` event kind plus the sequentially-consistent
-// ordering already carry the locked RMW contract.
+// The service owns shadow-stack page permissions, validates the token under
+// the lock, and on success updates SSP to the validated linear address and
+// returns the original 64-bit restore token. The DSL sets CF from its bit 2.
 opaque intrinsic rstorssp_state {
     identity: "x86.rstorssp";
-    revision: 1;
+    revision: 2;
     reason: external_environment;
-    inputs: (address, value);
-    outputs: (status unknown);
+    inputs: (address, memory_data);
+    outputs: (value defined);
     registers: (register(SSP) : bits<64> conservative_clobber);
     memory: events {
         event compare_exchange {
             address: input(0);
             data: (input(1));
-            result: none;
+            result: output(0);
             address_space: data;
             address_width: unknown;
             data_width: exact(64);
             endian: little;
-            class: normal_data;
+            class: stack;
             volatility: address_dependent;
             ordering: sequentially_consistent;
-            atomicity: unknown;
+            atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }
     };
@@ -190,27 +157,27 @@ opaque intrinsic rstorssp_state {
 // previous-SSP token written back carries a clear mode bit, and the restored
 // SSP is 32 bits wide. The incoming SSP is its low 32 bits, zero-extended to
 // the 8-byte token the event exchanges. Real-address mode has no shadow stack;
-// the instruction's #UD there is inside `faults: unknown`.
+// the instruction's #UD there follows the explicit shadow-stack enable check.
 opaque intrinsic rstorssp_compat_state {
     identity: "x86.rstorssp.compat";
-    revision: 0;
+    revision: 1;
     reason: external_environment;
-    inputs: (address, value);
-    outputs: (status unknown);
+    inputs: (address, memory_data);
+    outputs: (value defined);
     registers: (register(SSP) : bits<64> conservative_clobber);
     memory: events {
         event compare_exchange {
             address: input(0);
             data: (input(1));
-            result: none;
+            result: output(0);
             address_space: data;
             address_width: unknown;
             data_width: exact(64);
             endian: little;
-            class: normal_data;
+            class: stack;
             volatility: address_dependent;
             ordering: sequentially_consistent;
-            atomicity: unknown;
+            atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }
     };
@@ -230,18 +197,24 @@ opaque intrinsic rstorssp_compat_state {
 }
 
 template rstorssp() {
+    expand require_shadow_stack();
     let address = effective_address operand 0;
     static if long_mode {
         let old_ssp = read reg SSP : bits<64>;
-        opaque (restore_failed) = rstorssp_state(address, old_ssp) : bits<1>;
+        let token_tag = const 3 : bits<64>;
+        let previous_token = binop or(old_ssp, token_tag) : bits<64>;
+        opaque (restore_token) = rstorssp_state(address, previous_token) : bits<64>;
     } else {
         let old_ssp_low = read reg SSP : bits<32>;
         let old_ssp = zext(old_ssp_low) : bits<64>;
-        opaque (restore_failed) = rstorssp_compat_state(address, old_ssp) : bits<1>;
+        let token_tag = const 2 : bits<64>;
+        let previous_token = binop or(old_ssp, token_tag) : bits<64>;
+        opaque (restore_token) = rstorssp_compat_state(address, previous_token) : bits<64>;
     }
-    // CF reports a token mismatch; every other status flag is cleared.
+    // Bit 2 reports a 4-byte alignment hole created by the original push.
+    let alignment_hole = restore_token[2:2];
     flags {
-        carry     <- restore_failed;
+        carry     <- alignment_hole;
         zero      <- 0;
         sign      <- 0;
         parity    <- 0;
@@ -251,11 +224,229 @@ template rstorssp() {
     finish fallthrough;
 }
 
+// SAVEPREVSSP's token checks and address arithmetic are in the DSL. The
+// services own shadow-stack page permissions and linear-address faults,
+// which ordinary stack loads and stores cannot represent.
+opaque intrinsic shadow_stack_read_token {
+    identity: "x86.shadow_stack.read_token";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: range(32, 64);
+            data_width: exact(64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// With a false predicate the service returns zero without reading memory.
+// The memory event declares the possible read when the predicate is true.
+opaque intrinsic shadow_stack_read_hole_if {
+    identity: "x86.shadow_stack.read_hole_if";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, predicate);
+    outputs: (value defined);
+    registers: ();
+    memory: events {
+        event read {
+            address: input(0);
+            data: ();
+            result: output(0);
+            address_space: data;
+            address_width: exact(32);
+            data_width: exact(32);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition input(1);
+        fault "#PF" trigger page class fault condition input(1);
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+// The padding write precedes the restore-token write, even if they overlap.
+// The service reports a completed first write if the second write faults.
+opaque intrinsic shadow_stack_write_restore_token {
+    identity: "x86.shadow_stack.write_restore_token";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, memory_data, address, memory_data);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: range(32, 64);
+            data_width: exact(32);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+        event write {
+            address: input(2);
+            data: (input(3));
+            result: none;
+            address_space: data;
+            address_width: range(32, 64);
+            data_width: exact(64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: ();
+        reasons: (opaque_primitive, missing_fault_detail);
+    };
+}
+
+fragment saveprevssp_pop(ssp_bits: width, has_hole: bits<1>) -> (token, next_ssp) {
+    let ssp = read reg SSP : bits<ssp_bits>;
+    let alignment_mask = const 7 : bits<ssp_bits>;
+    let low_bits = binop and(ssp, alignment_mask) : bits<ssp_bits>;
+    let zero = const 0 : bits<ssp_bits>;
+    let misaligned = cmp ne(low_bits, zero);
+    fault SHSTK_UNALIGNED when misaligned;
+    opaque (token) = shadow_stack_read_token(ssp) : bits<64>;
+
+    let slot_bytes = const 8 : bits<ssp_bits>;
+    let after_token = binop add(ssp, slot_bytes) : bits<ssp_bits>;
+    static if long_mode {
+        fault SHSTK_BAD_PREVIOUS_TOKEN when has_hole;
+        let next_ssp = snapshot(after_token) : bits<ssp_bits>;
+    } else {
+        opaque (hole) = shadow_stack_read_hole_if(after_token, has_hole) : bits<32>;
+        let zero32 = const 0 : bits<32>;
+        let nonzero_hole = cmp ne(hole, zero32);
+        let bad_hole = binop and(has_hole, nonzero_hole) : bits<1>;
+        fault SHSTK_BAD_PREVIOUS_TOKEN when bad_hole;
+        let hole_bytes = const 4 : bits<ssp_bits>;
+        let after_hole = binop add(after_token, hole_bytes) : bits<ssp_bits>;
+        let next_ssp = select(has_hole, after_hole, after_token);
+    }
+}
+
+fragment saveprevssp_push(ssp_bits: width, mode_bit: const, token: bits<64>) {
+    let previous_tag = token[1:1];
+    let missing_tag = unop not(previous_tag) : bits<1>;
+    fault SHSTK_BAD_PREVIOUS_TOKEN when missing_tag;
+    static if long_mode {
+        // Canonical addresses are checked by the shadow-stack store service.
+    } else {
+        let upper = token[63:32];
+        let zero32 = const 0 : bits<32>;
+        let outside_4g = cmp ne(upper, zero32);
+        fault SHSTK_BAD_PREVIOUS_TOKEN when outside_4g;
+    }
+
+    let token_addr_mask = const ~3 : bits<64>;
+    let previous_ssp = binop and(token, token_addr_mask) : bits<64>;
+    let mode_tag = const mode_bit : bits<64>;
+    let restore_token = binop or(previous_ssp, mode_tag) : bits<64>;
+    let old_stack = vec_resize unsigned(previous_ssp) from(64) lanes(ssp_bits, 1);
+    let four = const 4 : bits<ssp_bits>;
+    let eight = const 8 : bits<ssp_bits>;
+    let padding_addr = binop sub(old_stack, four) : bits<ssp_bits>;
+    let aligned_mask = const ~7 : bits<ssp_bits>;
+    let aligned = binop and(old_stack, aligned_mask) : bits<ssp_bits>;
+    let token_addr = binop sub(aligned, eight) : bits<ssp_bits>;
+    let padding = const 0 : bits<32>;
+    opaque () = shadow_stack_write_restore_token(padding_addr, padding, token_addr, restore_token) : bits<1>;
+}
+
+// SDM Vol. 2B, SAVEPREVSSP. Pop the current previous-SSP token and the
+// optional alignment hole, then create a restore token on the old stack.
+// Commit the current SSP only after both shadow-stack stores succeed.
+template saveprevssp() {
+    expand require_shadow_stack();
+    let has_hole = read flag carry;
+    static if long_mode {
+        expand saveprevssp_pop(64, has_hole) -> (token, next_ssp);
+        expand saveprevssp_push(64, 1, token);
+        write reg SSP <- next_ssp : bits<64>;
+    } else {
+        expand saveprevssp_pop(32, has_hole) -> (token, next_ssp);
+        expand saveprevssp_push(32, 0, token);
+        let next_ssp = zext(next_ssp) : bits<64>;
+        write reg SSP <- next_ssp : bits<64>;
+    }
+    finish fallthrough;
+}
+
 program RDSSPQ route "RDSSPQ" = rdsspq();
 program RDSSPD route "RDSSPD" = rdsspd();
 program INCSSPD route "INCSSPD" = incsspd();
 program INCSSPQ route "INCSSPQ" = incsspq();
 program RSTORSSP route "RSTORSSP" = rstorssp();
+program SAVEPREVSSP route "SAVEPREVSSP" = saveprevssp();
 
 form RDSSPQ_R64 for RDSSPQ {
     decoder "Rdsspq_r64";
@@ -316,4 +507,26 @@ form RSTORSSP_M64 for RSTORSSP {
     memory operand 0 read_write may_fault may_alias locked;
     address operand 0 memory sizes(16, 32, 64) override optional;
     implicit "SSP" reg read_write system : bits<64>;
+    implicit "SHSTK_ENABLED" state read : bits<1>;
+    implicit "CF" flag write : bits<1>;
+    implicit "PF" flag write : bits<1>;
+    implicit "AF" flag write : bits<1>;
+    implicit "ZF" flag write : bits<1>;
+    implicit "SF" flag write : bits<1>;
+    implicit "OF" flag write : bits<1>;
+}
+
+form SAVEPREVSSP_ZO for SAVEPREVSSP {
+    decoder "Saveprevssp";
+    family cet;
+    modes(32, 64);
+    features(cet);
+    lowering native;
+    implicit "SSP" reg read_write system : bits<64>;
+    implicit "SHSTK_ENABLED" state read : bits<1>;
+    implicit "CF" flag read : bits<1>;
+    implicit "SHADOW_STACK_TOKEN" memory read_write : bits<64>;
+    implicit "SHADOW_STACK_PADDING" memory read_write : bits<32>;
+    memory implicit "SHADOW_STACK_TOKEN" read_write may_fault may_alias nonatomic;
+    memory implicit "SHADOW_STACK_PADDING" read_write may_fault may_alias nonatomic;
 }

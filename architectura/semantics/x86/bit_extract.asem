@@ -1,11 +1,60 @@
 language asem 1.0;
 module x86.bit_extract;
+import "apx_activation.asem";
+import "bmi_flags.asem";
+import "tbm.asem";
 
-// BMI1 bit extraction and zero-high-bit operations.
-//
-// Each flag tail is one `flags` block, so every status flag's expression is
-// stated in one place and the coverage check rejects an omission.
-template bextr() {
+// Intel SDM Vol. 2 and AMD APM Vol. 3 leave VEX BEXTR AF/SF/PF undefined.
+// 0: unspecified. 1: clear all three (libLISA Core i9-13900 P/E and Xeon
+// Silver 4110, Bochs). 2: set AF, clear SF and derive PF (Ryzen 3900X/7700X).
+// 3: clear AF, derive SF and PF (QEMU TCG).
+// libLISA register encodings: C40200F7C0 / C40280F7C0 in 64-bit mode.
+choice BEXTR_UNDEFINED_FLAGS = implementation_defined scope machine_profile key 8719 values(0, 1, 2, 3) : bits<2>;
+
+fragment bextr_undefined_flags(result: value, zero: value) -> (auxiliary, sign, parity) {
+    static if operand_is_immediate(2) {
+        let bochs = choose TBM_BOCHS_FLAGS;
+        expand tbm_auxiliary_and_parity(result, bochs) -> (auxiliary, parity);
+        let result_sign = cmp slt(result, zero);
+        let undefined_sign = choose unspecified : bits<1>;
+        let sign = select(bochs, result_sign, undefined_sign);
+    } else {
+        let policy = choose BEXTR_UNDEFINED_FLAGS;
+        let unspecified_code = const 0 : bits<2>;
+        let ryzen_code = const 2 : bits<2>;
+        let qemu_code = const 3 : bits<2>;
+        let unspecified = cmp eq(policy, unspecified_code);
+        let set_auxiliary = cmp eq(policy, ryzen_code);
+        let derive_sign = cmp eq(policy, qemu_code);
+        let derive_parity = binop or(set_auxiliary, derive_sign) : bits<1>;
+        let result_sign = cmp slt(result, zero);
+        expand bmi_result_parity(result) -> (result_parity);
+        let profile_sign = binop and(derive_sign, result_sign) : bits<1>;
+        let profile_parity = binop and(derive_parity, result_parity) : bits<1>;
+        let unknown_auxiliary = choose unspecified : bits<1>;
+        let unknown_sign = choose unspecified : bits<1>;
+        let unknown_parity = choose unspecified : bits<1>;
+        let auxiliary = select(unspecified, unknown_auxiliary, set_auxiliary);
+        let sign = select(unspecified, unknown_sign, profile_sign);
+        let parity = select(unspecified, unknown_parity, profile_parity);
+    }
+}
+
+// Intel APX rev. 9 §§6.11 and 6.15 and Table 4.5. ModRM.r/m selects
+// the source in both forms. The remaining operand is the control register.
+fragment apx_bit_extract_access() {
+    expand require_apx();
+    static if operand_is_memory(1) {
+        let active = const 1 : bits<1>;
+        expand check_apx_memory_operand(1, active);
+    }
+}
+
+// BMI1 bit extraction and BMI2 zero-high-bit operations.
+template bextr(apx: width, nf: width) {
+    static if apx {
+        expand apx_bit_extract_access();
+    }
     let source = read operand 1 : bits<dst_width>;
     let control = read operand 2 : bits<dst_width>;
     let byte_mask = const 255 : bits<dst_width>;
@@ -31,22 +80,35 @@ template bextr() {
     let bit_mask = select(length_in_range, length_mask, all_ones);
     let result = binop and(shifted_source, bit_mask) : bits<dst_width>;
     write operand 0 <- result;
-    // BEXTR always clears CF/OF and leaves AF/SF/PF architecturally undefined;
-    // only ZF is derived from the result.
-    flags over(result: result, a: source, b: control) : bits<dst_width> {
-        zero      <- zf;
-        carry     <- 0;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        sign      <- undefined;
-        parity    <- undefined;
+    static if nf {
+    } else {
+        static if apx {
+            let auxiliary = choose unspecified : bits<1>;
+            let sign_value = choose unspecified : bits<1>;
+            let parity_value = choose unspecified : bits<1>;
+        } else {
+            expand bextr_undefined_flags(result, zero) -> (auxiliary, sign_value, parity_value);
+        }
+        flags over(result: result, a: source, b: control) : bits<dst_width> {
+            zero      <- zf;
+            carry     <- 0;
+            overflow  <- 0;
+            aux_carry <- auxiliary;
+            sign      <- sign_value;
+            parity    <- parity_value;
+        }
     }
     finish fallthrough;
 }
 
-program BEXTR route "BEXTR" = bextr();
+program BEXTR route "BEXTR" = bextr(0, 0);
+program APX_BEXTR route "APX_BEXTR" = bextr(1, 0);
+program APX_BEXTR_NF route "APX_BEXTR_NF" = bextr(1, 1);
 
-template bzhi() {
+template bzhi(apx: width, nf: width) {
+    static if apx {
+        expand apx_bit_extract_access();
+    }
     let source = read operand 1 : bits<dst_width>;
     let index = read operand 2 : bits<dst_width>;
     let byte_mask = const 255 : bits<dst_width>;
@@ -62,24 +124,31 @@ template bzhi() {
     let low_mask = select(index_in_range, low_mask, all_ones);
     let result = binop and(source, low_mask) : bits<dst_width>;
     write operand 0 <- result;
-    // ZF/SF come from the result and OF is cleared; CF reports whether the index
-    // exceeded the operand width. AF *and PF* are architecturally undefined (SDM
-    // Vol. 2A, BZHI), so the `logic` recipe cannot be used here: it would pin PF
-    // to the result's parity. This is the same explicit shape BEXTR above and the
-    // ANDN/BLS* siblings use.
-    let carry_out = cmp uge(masked_index, width);
-    flags over(result: result, a: source, b: index) : bits<dst_width> {
-        carry     <- carry_out;
-        zero      <- zf;
-        sign      <- sf;
-        overflow  <- 0;
-        aux_carry <- undefined;
-        parity    <- undefined;
+    static if nf {
+    } else {
+        // CF reports whether the index is at least the operand width.
+        let carry_out = cmp uge(masked_index, width);
+        static if apx {
+            let auxiliary = choose unspecified : bits<1>;
+            let parity_value = choose unspecified : bits<1>;
+        } else {
+            expand bmi_logic_undefined_flags(result) -> (auxiliary, parity_value);
+        }
+        flags over(result: result, a: source, b: index) : bits<dst_width> {
+            carry     <- carry_out;
+            zero      <- zf;
+            sign      <- sf;
+            overflow  <- 0;
+            aux_carry <- auxiliary;
+            parity    <- parity_value;
+        }
     }
     finish fallthrough;
 }
 
-program BZHI route "BZHI" = bzhi();
+program BZHI route "BZHI" = bzhi(0, 0);
+program APX_BZHI route "APX_BZHI" = bzhi(1, 0);
+program APX_BZHI_NF route "APX_BZHI_NF" = bzhi(1, 1);
 
 form BEXTR_R32_RM32_R32 for BEXTR {
     decoder "VEX_Bextr_r32_rm32_r32";

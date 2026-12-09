@@ -1,6 +1,9 @@
 language asem 1.0;
 module x86.scalar_shifts_bitops;
 
+import "choices.asem";
+import "apx_activation.asem";
+
 // Exact scalar x86 shift, rotate, double-shift, and bit-test programs.
 //
 // These are deliberately written as straight-line typed Asem.  The safe-count
@@ -20,9 +23,99 @@ module x86.scalar_shifts_bitops;
 // emits no effect at all — matching the hand-written form, which never wrote
 // them either.
 
-template scalar_shift<Op: binop>(is_left: width, is_sar: width, is_shr: width) {
-    let source = read operand 0 : bits<dst_width>;
-    let count_source = read operand 1 : bits<dst_width>;
+// Intel SDM Vol. 2 and AMD APM Vol. 3 leave AF undefined for a nonzero
+// masked shift count. 0 keeps it unspecified. 1 clears AF, as seen in QEMU,
+// Bochs, Coffee Lake, i9-13900 P/E and Xeon 4110. 2 sets AF on the Ryzen
+// 3900X/7700X r/m8, r/m32 and r/m64 forms covered by libLISA. BinPrey
+// records the same behavior on 16-bit register forms on Ryzen 3600,
+// 5825U, 8845HS and 9950X3D, for both immediate and CL counts.
+choice SCALAR_SHIFT_AUX_CARRY = implementation_defined scope machine_profile key 8726 values(0, 1, 2) : bits<2>;
+
+// The manuals specify the result and flag effects of zero-count shifts and
+// rotates. Bochs still obtains the destination through a write-checked RMW
+// read, but performs no store when no bits move. The default retains the
+// writeback of the unchanged destination, as in QEMU TCG.
+choice SHIFT_BOCHS_MEMORY_WRITEBACK = implementation_defined scope machine_profile key 8731 : bits<1>;
+
+// Intel SDM Vol. 2 documents the original 8086's full CL shift count.
+// AMD D8088 captures cover 16-bit-mode SHL (/4), SHR and SAR CL forms
+// with byte and word destinations. CF and OF reflect the last step. SHL
+// sets AF from result bit 4, while SHR and SAR clear AF. The 808x path
+// in 86Box uses these rules. Value 0 selects the modern count and flags.
+choice D8088_SCALAR_SHIFT = implementation_defined scope machine_profile key 8734 : bits<1>;
+
+fragment d8088_shift_policy() -> (d8088) {
+    static if mode16 {
+        static if operand_is_register(1) {
+            static if operand_width(0) >= 32 {
+                let d8088 = const 0 : bits<1>;
+            } else {
+                let d8088 = choose D8088_SCALAR_SHIFT;
+            }
+        } else {
+            let d8088 = const 0 : bits<1>;
+        }
+    } else {
+        let d8088 = const 0 : bits<1>;
+    }
+}
+
+fragment prepare_shift_destination(apx: const, ndd: const) -> (bochs) {
+    static if apx {
+        expand require_apx();
+        let active = const 1 : bits<1>;
+        static if ndd {
+            static if operand_is_memory(1) {
+                expand check_apx_memory_operand(1, active);
+            }
+        } else {
+            static if operand_is_memory(0) {
+                expand check_apx_memory_operand(0, active);
+            }
+        }
+    }
+    static if ndd {
+        let bochs = const 0 : bits<1>;
+    } else {
+        static if operand_is_memory(0) {
+            let bochs = choose SHIFT_BOCHS_MEMORY_WRITEBACK;
+            let address = effective_address operand 0;
+            probe_write(address, bochs) : bits<dst_width>;
+        } else {
+            let bochs = const 0 : bits<1>;
+        }
+    }
+}
+
+fragment write_shift_destination(ndd: const, result: value, effective_nonzero: value, bochs: value) {
+    static if ndd {
+        // Even a zero count copies the explicit source and clears the upper bits.
+        expand write_apx_zero_upper(result);
+    } else {
+        static if operand_is_memory(0) {
+            let address = effective_address operand 0;
+            let always_write = unop not(bochs) : bits<1>;
+            let writes = binop or(always_write, effective_nonzero) : bits<1>;
+            store_cond(address, result, writes);
+        } else {
+            write operand 0 <- result;
+        }
+    }
+}
+
+fragment group2_inputs(ndd: const) -> (source, count_source) {
+    static if ndd {
+        let source = read operand 1 : bits<dst_width>;
+        let count_source = read operand 2 : bits<dst_width>;
+    } else {
+        let source = read operand 0 : bits<dst_width>;
+        let count_source = read operand 1 : bits<dst_width>;
+    }
+}
+
+template scalar_shift<Op: binop>(is_left: width, is_sar: width, allow_d8088: width, apx: width, ndd: width, update_flags: width) {
+    expand prepare_shift_destination(apx, ndd) -> (bochs_memory);
+    expand group2_inputs(ndd) -> (source, count_source);
     let source_with_zero = snapshot(source) : bits<dst_width>;
     static if dst_width_eq(64) {
         let count_mask = const 63 : bits<dst_width>;
@@ -30,14 +123,17 @@ template scalar_shift<Op: binop>(is_left: width, is_sar: width, is_shr: width) {
         let count_mask = const 31 : bits<dst_width>;
     }
     let masked_count = binop and(count_source, count_mask) : bits<dst_width>;
+    static if allow_d8088 {
+        expand d8088_shift_policy() -> (d8088);
+    } else {
+        let d8088 = const 0 : bits<1>;
+    }
+    let shift_count = select(d8088, count_source, masked_count);
     let zero = const 0 : bits<dst_width>;
-    let count_nonzero = cmp ne(masked_count, zero);
+    let count_nonzero = cmp ne(shift_count, zero);
     let width = const dst_width : bits<dst_width>;
-    let count_in_range = cmp ult(masked_count, width);
-    // Keep the carry predicate's own value slot. The action recorder uses
-    // the same value counter to assign the observable flag-choice IDs below.
-    let carry_in_range = cmp ult(masked_count, width);
-    let safe_count = select(count_in_range, masked_count, zero);
+    let count_in_range = cmp ult(shift_count, width);
+    let safe_count = select(count_in_range, shift_count, zero);
     let shifted = binop Op(source_with_zero, safe_count) : bits<dst_width>;
     let last_index = const sub(dst_width, 1) : bits<dst_width>;
     let sign_fill_candidate = binop ashr(source_with_zero, last_index) : bits<dst_width>;
@@ -47,99 +143,154 @@ template scalar_shift<Op: binop>(is_left: width, is_sar: width, is_shr: width) {
         let sign_fill = snapshot(zero) : bits<dst_width>;
     }
     let result = select(count_in_range, shifted, sign_fill);
-    write operand 0 <- result;
-    let one = const 1 : bits<dst_width>;
-    let safe_last_count = select(count_in_range, masked_count, width);
-    let safe_last_index = select(count_nonzero, safe_last_count, one);
-    let right_index = binop sub(safe_last_index, one) : bits<dst_width>;
-    let left_index = binop sub(width, safe_last_index) : bits<dst_width>;
-    static if is_left {
-        let carry_index = snapshot(left_index) : bits<dst_width>;
-    } else {
-        let carry_index = snapshot(right_index) : bits<dst_width>;
-    }
-    // The computed bit index can walk out of range for a degenerate count; clamp
-    // it to a known-in-range index before it ever reaches a shift amount.
-    let carry_index_in_range = cmp ult(carry_index, width);
-    let carry_index = select(carry_index_in_range, carry_index, zero);
-    let carry_value = binop lshr(source_with_zero, carry_index) : bits<dst_width>;
-    let carry_bit_value = binop and(carry_value, one) : bits<dst_width>;
-    let shifted_carry = trunc(carry_bit_value) : bits<1>;
-    // Intel SDM Vol. 2, SAL/SAR/SHL/SHR, Flags Affected: logical shifts
-    // leave CF unspecified when the masked count reaches or exceeds the width.
-    // AMD APM Vol. 3 describes the last shifted-out bit there, which is one
-    // permitted choice for this shared x86 model. SAR keeps shifting the sign.
-    let carry_defined = binop and(count_nonzero, carry_in_range) : bits<1>;
-    static if is_sar {
-        let carry_defined_for_sar = snapshot(count_nonzero) : bits<1>;
-    } else {
-        let carry_defined_for_sar = snapshot(carry_defined) : bits<1>;
-    }
-    let carry_unspecified = choose unspecified : bits<1>;
-    let carry_candidate = select(carry_defined_for_sar, shifted_carry, carry_unspecified);
-    let count_is_one = cmp eq(masked_count, one);
-    let source_negative = cmp slt(source_with_zero, zero);
-    // `sf` is the sign of `result`, which is exactly the value the hand-written
-    // shl-overflow recipe (`xor(sign_result, shifted_carry)`) read; sharing it
-    // here means one MSB extraction instead of two.
-    // The overflow rule differs per direction, and the direction is a template
-    // parameter, so pick the whole block here rather than emitting a `select`
-    // on a constant.
-    //
-    // OF is defined only for a masked count of one; above one it is
-    // undefined (SDM) and its own `unspecified` choice. Intel hybrid parts
-    // disagree there: a Lion Cove P-core gives SHL `msb(src) ^ src[w-2]` and
-    // SHR `msb(src)`, a Skymont E-core gives SHL `msb(result) ^ CF` and SHR 0
-    // (both clear it after SAR), so no fixed formula is right on every core.
-    static if is_left {
-        flags over(result: result, a: source_with_zero, b: masked_count) : bits<dst_width>
+    expand write_shift_destination(ndd, result, count_nonzero, bochs_memory);
+    static if update_flags {
+        let one = const 1 : bits<dst_width>;
+        let safe_last_count = select(count_in_range, shift_count, width);
+        let safe_last_index = select(count_nonzero, safe_last_count, one);
+        static if is_left {
+            let carry_index = binop sub(width, safe_last_index) : bits<dst_width>;
+        } else {
+            let carry_index = binop sub(safe_last_index, one) : bits<dst_width>;
+        }
+        // The computed bit index can walk out of range for a degenerate count; clamp
+        // it to a known-in-range index before it ever reaches a shift amount.
+        let carry_index_in_range = cmp ult(carry_index, width);
+        let carry_index = select(carry_index_in_range, carry_index, zero);
+        let carry_value = binop lshr(source_with_zero, carry_index) : bits<dst_width>;
+        let carry_bit_value = binop and(carry_value, one) : bits<dst_width>;
+        let shifted_carry = trunc(carry_bit_value) : bits<1>;
+        // Intel SDM Vol. 2, SAL/SAR/SHL/SHR, Flags Affected. Logical CF is
+        // undefined at or above the operand width. OF is defined for count one.
+        let profile = choose SCALAR_SHIFT_FLAGS;
+        let profile_first_step = const 1 : bits<2>;
+        let profile_last_step = const 2 : bits<2>;
+        let first_step = cmp eq(profile, profile_first_step);
+        let use_last_step = cmp eq(profile, profile_last_step);
+        let modern_flags = unop not(d8088) : bits<1>;
+        let use_first_step = binop and(first_step, modern_flags) : bits<1>;
+        let use_final_step = binop or(use_last_step, d8088) : bits<1>;
+        let use_general_profile = binop or(use_first_step, use_final_step) : bits<1>;
+        let zero_flag = const 0 : bits<1>;
+        static if is_sar {
+            let carry_candidate = snapshot(shifted_carry) : bits<1>;
+            let first_overflow = snapshot(zero_flag) : bits<1>;
+            let measured_overflow = snapshot(zero_flag) : bits<1>;
+            let use_measured_flags = snapshot(use_general_profile) : bits<1>;
+        } else {
+            static if dst_width_eq(8) {
+                let intel_386_code = const 3 : bits<2>;
+                let intel_386 = cmp eq(profile, intel_386_code);
+                let use_386 = binop and(intel_386, modern_flags) : bits<1>;
+                let byte_mask = const 7 : bits<8>;
+                let byte_position = binop and(shift_count, byte_mask) : bits<8>;
+                let byte_multiple = cmp eq(byte_position, zero);
+                let use_endpoint = binop and(use_386, byte_multiple) : bits<1>;
+                let use_measured_flags = binop or(use_general_profile, use_386) : bits<1>;
+            } else {
+                let use_endpoint = const 0 : bits<1>;
+                let use_measured_flags = snapshot(use_general_profile) : bits<1>;
+            }
+            let count_within_width = cmp ule(shift_count, width);
+            let takes_last_bit = binop or(count_within_width, use_endpoint) : bits<1>;
+            let logical_last_carry = select(takes_last_bit, shifted_carry, zero_flag);
+            let carry_unspecified = choose unspecified : bits<1>;
+            let carry_out_of_range = select(use_measured_flags, logical_last_carry, carry_unspecified);
+            let carry_candidate = select(count_in_range, shifted_carry, carry_out_of_range);
+            let source_negative = cmp slt(source_with_zero, zero);
+            static if is_left {
+                let second_top_index = const sub(dst_width, 2) : bits<dst_width>;
+                let second_top = binop lshr(source_with_zero, second_top_index) : bits<dst_width>;
+                let second_top_bit = trunc(second_top) : bits<1>;
+                let first_overflow = binop xor(source_negative, second_top_bit) : bits<1>;
+                let result_negative = cmp slt(result, zero);
+                let last_overflow = binop xor(result_negative, logical_last_carry) : bits<1>;
+            } else {
+                let first_overflow = snapshot(source_negative) : bits<1>;
+                let last_overflow = snapshot(zero_flag) : bits<1>;
+            }
+            let measured_overflow = select(use_first_step, first_overflow, last_overflow);
+        }
+        let count_is_one = cmp eq(shift_count, one);
+        let overflow_unspecified = choose unspecified : bits<1>;
+        let multi_step_overflow = select(use_measured_flags, measured_overflow, overflow_unspecified);
+        let overflow_candidate = select(count_is_one, first_overflow, multi_step_overflow);
+        let aux_profile = choose SCALAR_SHIFT_AUX_CARRY;
+        let clear_aux_code = const 1 : bits<2>;
+        let set_aux_code = const 2 : bits<2>;
+        let clear_aux = cmp eq(aux_profile, clear_aux_code);
+        static if operand_is_register(0) {
+            let set_aux = cmp eq(aux_profile, set_aux_code);
+        } else {
+            static if dst_width_eq(16) {
+                let set_aux = const 0 : bits<1>;
+            } else {
+                let set_aux = cmp eq(aux_profile, set_aux_code);
+            }
+        }
+        static if is_left {
+            let aux_bit_index = const 4 : bits<dst_width>;
+            let shifted_aux = binop lshr(result, aux_bit_index) : bits<dst_width>;
+            let d8088_aux = trunc(shifted_aux) : bits<1>;
+        } else {
+            let d8088_aux = const 0 : bits<1>;
+        }
+        let aux_candidate = select(d8088, d8088_aux, set_aux);
+        let has_modern_aux = binop or(clear_aux, set_aux) : bits<1>;
+        let has_aux = binop or(d8088, has_modern_aux) : bits<1>;
+        flags over(result: result, a: source_with_zero, b: shift_count) : bits<dst_width>
         when count_nonzero
         {
             zero      <- zf;
             sign      <- sf;
             parity    <- pf;
             carry     <- carry_candidate;
-            overflow  <- select(count_is_one, xor(sf, shifted_carry), undefined);
-            aux_carry <- undefined;
-        }
-    } else {
-        static if is_shr {
-            flags over(result: result, a: source_with_zero, b: masked_count) : bits<dst_width>
-            when count_nonzero
-            {
-                zero      <- zf;
-                sign      <- sf;
-                parity    <- pf;
-                carry     <- carry_candidate;
-                overflow  <- select(count_is_one, source_negative, undefined);
-                aux_carry <- undefined;
-            }
-        } else {
-            let overflow_clear = const 0 : bits<1>;
-            flags over(result: result, a: source_with_zero, b: masked_count) : bits<dst_width>
-            when count_nonzero
-            {
-                zero      <- zf;
-                sign      <- sf;
-                parity    <- pf;
-                carry     <- carry_candidate;
-                overflow  <- select(count_is_one, overflow_clear, undefined);
-                aux_carry <- undefined;
-            }
+            overflow  <- overflow_candidate;
+            aux_carry <- select(has_aux, aux_candidate, undefined);
         }
     }
     finish fallthrough;
 }
 
-program SHL route "SHL" = scalar_shift<shl>(1, 0, 0);
-program SAL route "SAL" = scalar_shift<shl>(1, 0, 0);
-program SHR route "SHR" = scalar_shift<lshr>(0, 0, 1);
-program SAR route "SAR" = scalar_shift<ashr>(0, 1, 0);
+program SHL route "SHL" = scalar_shift<shl>(1, 0, 1, 0, 0, 1);
+// The separately decoded /6 opcode is SETMO on this D8088.
+program SAL route "SAL" = scalar_shift<shl>(1, 0, 0, 0, 0, 1);
+program SHR route "SHR" = scalar_shift<lshr>(0, 0, 1, 0, 0, 1);
+program SAR route "SAR" = scalar_shift<ashr>(0, 1, 1, 0, 0, 1);
 
-template double_shift(is_left: width) {
-    let dst = read operand 0 : bits<dst_width>;
-    let source = read operand 1 : bits<dst_width>;
-    let count_source = read operand 2 : bits<dst_width>;
+// Intel SDM Vol. 2 and AMD APM Vol. 3 leave AF, multi-bit OF, and the 16-bit
+// over-width result undefined. Profile 0 retains the architectural choices.
+// Profiles 1 (Core i5-9600KF register forms), 2 (QEMU's x86-64 TCG target),
+// and 3 (Bochs) wrap the 16-bit double shift through both operands and clear AF.
+// 1 takes OF from the first bit shifted, while 2 and 3 take OF from the
+// last bit shifted. QEMU's 64-bit SHRD instead uses the result sign.
+// Profiles 4 and 5 address only AF. libLISA and BinPrey show that Ryzen
+// sets AF on register forms, and the sampled Intel CPUs clear it. BinPrey's
+// Core Ultra 7 358H records also show AF cleared for memory destinations.
+// Profile 6 matches Ryzen 3600/5825U/8845HS/9950X3D register forms. It sets AF
+// and takes OF from the last step. For 16-bit counts above 16, it rotates
+// the source and clears CF, also observed on EPYC 9645. OF remains unspecified
+// for over-width SHLD.
+// SingleStepTests captures on the Intel 386EX give profile 7. Both 16- and
+// 32-bit register and memory forms set AF and use the final step for OF.
+// For 16-bit counts above 16, the result is the rotated source and CF is
+// the last bit shifted out. The 64-bit forms use profile 0 when selected.
+choice DOUBLE_SHIFT_UNDEFINED = implementation_defined scope machine_profile key 8723 values(0, 1, 2, 3, 4, 5, 6, 7) : bits<3>;
+
+template double_shift(is_left: width, apx: width, ndd: width, update_flags: width) {
+    expand prepare_shift_destination(apx, ndd) -> (bochs_memory);
+    static if ndd {
+        let dst = read operand 1 : bits<dst_width>;
+        let source = read operand 2 : bits<dst_width>;
+        let count_source = read operand 3 : bits<dst_width>;
+    } else {
+        let dst = read operand 0 : bits<dst_width>;
+        let source = read operand 1 : bits<dst_width>;
+        let count_source = read operand 2 : bits<dst_width>;
+    }
+    static if apx {
+        let source = snapshot(source) : bits<dst_width>;
+    }
     let dst_with_zero = snapshot(dst) : bits<dst_width>;
     static if dst_width_eq(64) {
         let count_mask = const 63 : bits<dst_width>;
@@ -150,16 +301,60 @@ template double_shift(is_left: width) {
     let zero = const 0 : bits<dst_width>;
     let count_nonzero = cmp ne(masked_count, zero);
     let width = const dst_width : bits<dst_width>;
+    let bit_index_mask = const sub(dst_width, 1) : bits<dst_width>;
     let count_inclusive = cmp ule(masked_count, width);
-    let count_active = binop and(count_nonzero, count_inclusive) : bits<1>;
-    // SHLD keeps the high half of `dst:source`, SHRD the low half of
-    // `source:dst` — a funnel shift either way. This used to zero-extend both
-    // operands to double width, build both concatenations, shift both ways and
-    // truncate back.
-    static if is_left {
-        let funnel = funnel_shift left(dst_with_zero, source, masked_count) : bits<dst_width>;
+    let profile = choose DOUBLE_SHIFT_UNDEFINED;
+    let one_code = const 1 : bits<3>;
+    let qemu_code = const 2 : bits<3>;
+    let bochs_code = const 3 : bits<3>;
+    let ryzen_code = const 4 : bits<3>;
+    let intel_aux_code = const 5 : bits<3>;
+    let ryzen_full_code = const 6 : bits<3>;
+    static if operand_is_register(0) {
+        let register_destination = const 1 : bits<1>;
     } else {
-        let funnel = funnel_shift right(source, dst_with_zero, masked_count) : bits<dst_width>;
+        let register_destination = const 0 : bits<1>;
+    }
+    let first_overflow_profile = cmp eq(profile, one_code);
+    let use_first_overflow = binop and(register_destination, first_overflow_profile) : bits<1>;
+    let use_qemu_overflow = cmp eq(profile, qemu_code);
+    let use_bochs_overflow = cmp eq(profile, bochs_code);
+    let use_final_overflow = binop or(use_qemu_overflow, use_bochs_overflow) : bits<1>;
+    let has_double_shift_profile = binop or(use_first_overflow, use_final_overflow) : bits<1>;
+    let ryzen_full = cmp eq(profile, ryzen_full_code);
+    let use_ryzen_full = binop and(register_destination, ryzen_full) : bits<1>;
+    static if dst_width_eq(64) {
+        let use_386 = const 0 : bits<1>;
+    } else {
+        let intel_386_code = const 7 : bits<3>;
+        let use_386 = cmp eq(profile, intel_386_code);
+    }
+    let repeats_source = binop or(use_ryzen_full, use_386) : bits<1>;
+    let has_wrap_profile = binop or(has_double_shift_profile, repeats_source) : bits<1>;
+    let has_result = binop or(count_inclusive, has_wrap_profile) : bits<1>;
+
+    // SHLD keeps the high half of `dst:source`, SHRD the low half of
+    // `source:dst`. For over-width counts, shift the source through the
+    // remaining positions. Ryzen and the 386EX fill from a second copy of the
+    // source. The other implementation profiles fill from the original
+    // destination.
+    static if dst_width_eq(16) {
+        let high_operand = select(count_inclusive, dst_with_zero, source);
+        let wrapped_fill = select(repeats_source, source, dst_with_zero);
+        let low_operand = select(count_inclusive, source, wrapped_fill);
+        // The over-width 16-bit count is at most 31. Its low four bits
+        // give the remaining steps without subtracting from a smaller count.
+        let leftover_count = binop and(masked_count, bit_index_mask) : bits<dst_width>;
+        let result_count = select(count_inclusive, masked_count, leftover_count);
+    } else {
+        let high_operand = snapshot(dst_with_zero) : bits<dst_width>;
+        let low_operand = snapshot(source) : bits<dst_width>;
+        let result_count = snapshot(masked_count) : bits<dst_width>;
+    }
+    static if is_left {
+        let funnel = funnel_shift left(high_operand, low_operand, result_count) : bits<dst_width>;
+    } else {
+        let funnel = funnel_shift right(low_operand, high_operand, result_count) : bits<dst_width>;
     }
     // A count equal to the operand size is architecturally defined (only the
     // 16-bit form can reach it, since the count is masked to five bits) and
@@ -168,47 +363,98 @@ template double_shift(is_left: width) {
     let count_is_width = cmp eq(masked_count, width);
     let shifted_result = select(count_is_width, source, funnel);
     let unspecified_result = choose unspecified : bits<dst_width>;
-    let result = select(count_inclusive, shifted_result, unspecified_result);
-    write operand 0 <- result;
-    let one = const 1 : bits<dst_width>;
-    let flag_count = select(count_active, masked_count, one);
-    static if is_left {
-        let flag_index = binop sub(width, flag_count) : bits<dst_width>;
-    } else {
-        let flag_index = binop sub(flag_count, one) : bits<dst_width>;
-    }
-    let flag_index_in_range = cmp ult(flag_index, width);
-    let flag_index = select(flag_index_in_range, flag_index, zero);
-    let carry_value = binop lshr(dst_with_zero, flag_index) : bits<dst_width>;
-    let carry_value_masked = binop and(carry_value, one) : bits<dst_width>;
-    let shifted_carry = trunc(carry_value_masked) : bits<1>;
-    let count_is_one = cmp eq(masked_count, one);
-    let source_negative = cmp slt(dst_with_zero, zero);
-    // Every ZF/SF/PF/OF arm below is derived from `shifted_result` — the
-    // deterministic pre-select value — rather than `result`, which the
-    // overshift branch makes an independent `unspecified` choice. Deriving a
-    // flag from that choice would entangle two unrelated undefined picks
-    // instead of giving the flag its own, matching the hand-written form's
-    // separate `choose unspecified` per flag.
-    flags over(result: shifted_result, a: dst_with_zero, b: masked_count) : bits<dst_width>
-    when count_nonzero
-    {
-        carry     <- select(count_active, shifted_carry, undefined);
-        sign      <- select(count_inclusive, sf, undefined);
-        zero      <- select(count_inclusive, zf, undefined);
-        parity    <- select(count_inclusive, pf, undefined);
-        aux_carry <- undefined;
-        overflow  <- select(count_is_one, xor(source_negative, sf), undefined);
+    let result = select(has_result, shifted_result, unspecified_result);
+    expand write_shift_destination(ndd, result, count_nonzero, bochs_memory);
+
+    static if update_flags {
+        let one = const 1 : bits<dst_width>;
+        // Legal encodings reach an in-range result count after wrapping.
+        // Keep the flag candidate total for a synthetic byte operand, too.
+        static if dst_width_eq(8) {
+            let use_result_count = binop and(count_nonzero, count_inclusive) : bits<1>;
+            let flag_count = select(use_result_count, result_count, one);
+        } else {
+            let flag_count = select(count_nonzero, result_count, one);
+        }
+        let result_negative = cmp slt(shifted_result, zero);
+        let source_negative = cmp slt(dst_with_zero, zero);
+        let second_top_index = const sub(dst_width, 2) : bits<dst_width>;
+        static if is_left {
+            let flag_index = binop sub(width, flag_count) : bits<dst_width>;
+            let first_adjacent = binop lshr(dst_with_zero, second_top_index) : bits<dst_width>;
+            let first_adjacent_bit = trunc(first_adjacent) : bits<1>;
+        } else {
+            let flag_index = binop sub(flag_count, one) : bits<dst_width>;
+            let first_adjacent_bit = trunc(source) : bits<1>;
+        }
+        // The live carry index is already in range. Bound it explicitly so
+        // the eager shift also has a total count under the verifier's bounds.
+        let safe_flag_index = binop and(flag_index, bit_index_mask) : bits<dst_width>;
+        let carry_value = binop lshr(high_operand, safe_flag_index) : bits<dst_width>;
+        let shifted_carry = trunc(carry_value) : bits<1>;
+        let over_width = unop not(count_inclusive) : bits<1>;
+        let clear_ryzen_carry = binop and(use_ryzen_full, over_width) : bits<1>;
+        let carry_out = select(clear_ryzen_carry, (const 0 : bits<1>), shifted_carry);
+        let first_overflow = binop xor(source_negative, first_adjacent_bit) : bits<1>;
+        static if is_left {
+            let final_overflow = binop xor(result_negative, shifted_carry) : bits<1>;
+            let ryzen_overflow = binop and(use_ryzen_full, count_inclusive) : bits<1>;
+        } else {
+            let final_adjacent = binop lshr(shifted_result, second_top_index) : bits<dst_width>;
+            let final_adjacent_bit = trunc(final_adjacent) : bits<1>;
+            let last_overflow = binop xor(result_negative, final_adjacent_bit) : bits<1>;
+            static if dst_width_eq(64) {
+                let final_overflow = select(use_qemu_overflow, result_negative, last_overflow);
+            } else {
+                let final_overflow = snapshot(last_overflow) : bits<1>;
+            }
+            let ryzen_overflow = snapshot(use_ryzen_full) : bits<1>;
+        }
+        let measured_overflow = select(use_first_overflow, first_overflow, final_overflow);
+        let count_is_one = cmp eq(masked_count, one);
+        let has_profile_overflow = binop or(has_double_shift_profile, use_386) : bits<1>;
+        let has_overflow = binop or(has_profile_overflow, ryzen_overflow) : bits<1>;
+
+        let ryzen_aux = cmp eq(profile, ryzen_code);
+        let use_ryzen_aux = binop and(register_destination, ryzen_aux) : bits<1>;
+        let set_aux_carry = binop or(use_ryzen_aux, repeats_source) : bits<1>;
+        let intel_aux = cmp eq(profile, intel_aux_code);
+        let clear_aux_carry = binop or(has_double_shift_profile, intel_aux) : bits<1>;
+        let has_aux_carry = binop or(clear_aux_carry, set_aux_carry) : bits<1>;
+        // Derive flags from the deterministic candidate. In the generic
+        // over-width case each flag remains an independent undefined choice.
+        flags over(result: shifted_result, a: dst_with_zero, b: masked_count) : bits<dst_width>
+        when count_nonzero
+        {
+            carry     <- select(has_result, carry_out, undefined);
+            sign      <- select(has_result, sf, undefined);
+            zero      <- select(has_result, zf, undefined);
+            parity    <- select(has_result, pf, undefined);
+            aux_carry <- select(has_aux_carry, set_aux_carry, undefined);
+            overflow  <- select(count_is_one, first_overflow,
+                                select(has_overflow, measured_overflow, undefined));
+        }
     }
     finish fallthrough;
 }
 
-program SHLD route "SHLD" = double_shift(1);
-program SHRD route "SHRD" = double_shift(0);
+program SHLD route "SHLD" = double_shift(1, 0, 0, 1);
+program SHRD route "SHRD" = double_shift(0, 0, 0, 1);
 
-template rotate<Rot: binop>(is_left: width) {
-    let source = read operand 0 : bits<dst_width>;
-    let count_source = read operand 1 : bits<dst_width>;
+// For ROL/ROR with a masked count greater than one, 0 leaves OF unspecified.
+// 1 preserves OF for immediate counts and uses the first step for CL counts
+// (Core i5-9600KF, i9-13900 P-core and Xeon Silver 4110). 2 XORs the source
+// and result sign bits (QEMU TCG). 3 uses the result bits (Ryzen 3900X/7700X,
+// i9-13900 E-core and Bochs). libLISA includes C1C0/C1C8 and D3C0/D3C8
+// register encodings with and without REX.W.
+choice ROTATE_OVERFLOW = implementation_defined scope machine_profile key 8722 values(0, 1, 2, 3) : bits<2>;
+
+template rotate<Rot: binop>(is_left: width, apx: width, ndd: width, update_flags: width) {
+    expand prepare_shift_destination(apx, ndd) -> (bochs_memory);
+    expand group2_inputs(ndd) -> (source, count_source);
+    static if apx {
+        let source = snapshot(source) : bits<dst_width>;
+    }
     static if dst_width_eq(64) {
         let count_mask = const 63 : bits<dst_width>;
     } else {
@@ -220,46 +466,94 @@ template rotate<Rot: binop>(is_left: width) {
     let zero = const 0 : bits<dst_width>;
     let one = const 1 : bits<dst_width>;
     let result = binop Rot(source, effective_count) : bits<dst_width>;
-    write operand 0 <- result;
-    let masked_nonzero = cmp ne(masked_count, zero);
-    let result_low = binop and(result, one) : bits<dst_width>;
-    let result_cf_left = trunc(result_low) : bits<1>;
-    let top_bit_index = const sub(dst_width, 1) : bits<dst_width>;
-    let result_top = binop lshr(result, top_bit_index) : bits<dst_width>;
-    let result_cf_right = trunc(result_top) : bits<1>;
-    let count_is_one = cmp eq(masked_count, one);
-    let second_top_index = const sub(dst_width, 2) : bits<dst_width>;
-    let result_second_top = binop lshr(result, second_top_index) : bits<dst_width>;
-    let result_second_top_bit = trunc(result_second_top) : bits<1>;
-    // ROL/ROR never touch ZF/SF/PF/AF architecturally, so only CF and OF get an
-    // arm; `rest <- preserve;` is left unguarded and therefore emits no effect
-    // at all, matching the hand-written form which never wrote them either.
-    static if is_left {
-        flags {
-            carry     <- result_cf_left when masked_nonzero;
-            overflow  <- select(count_is_one,
-                            xor(result_cf_right, result_cf_left),
-                            undefined) when masked_nonzero;
-            rest      <- preserve;
+    let effective_nonzero = cmp ne(effective_count, zero);
+    expand write_shift_destination(ndd, result, effective_nonzero, bochs_memory);
+    static if update_flags {
+        let masked_nonzero = cmp ne(masked_count, zero);
+        let top_bit_index = const sub(dst_width, 1) : bits<dst_width>;
+        let result_top = binop lshr(result, top_bit_index) : bits<dst_width>;
+        let result_top_bit = trunc(result_top) : bits<1>;
+        let source_top = binop lshr(source, top_bit_index) : bits<dst_width>;
+        let source_top_bit = trunc(source_top) : bits<1>;
+        let count_is_one = cmp eq(masked_count, one);
+        let second_top_index = const sub(dst_width, 2) : bits<dst_width>;
+        static if is_left {
+            let carry_out = trunc(result) : bits<1>;
+            let final_adjacent_bit = snapshot(carry_out) : bits<1>;
+            let source_second_top = binop lshr(source, second_top_index) : bits<dst_width>;
+            let first_adjacent_bit = trunc(source_second_top) : bits<1>;
+        } else {
+            let carry_out = snapshot(result_top_bit) : bits<1>;
+            let result_second_top = binop lshr(result, second_top_index) : bits<dst_width>;
+            let final_adjacent_bit = trunc(result_second_top) : bits<1>;
+            let first_adjacent_bit = trunc(source) : bits<1>;
         }
-    } else {
+        let final_overflow = binop xor(result_top_bit, final_adjacent_bit) : bits<1>;
+        let first_overflow = binop xor(source_top_bit, first_adjacent_bit) : bits<1>;
+        let sign_change = binop xor(source_top_bit, result_top_bit) : bits<1>;
+        let policy = choose ROTATE_OVERFLOW;
+        let unspecified_code = const 0 : bits<2>;
+        let first_step_code = const 1 : bits<2>;
+        let sign_change_code = const 2 : bits<2>;
+        let unspecified = cmp eq(policy, unspecified_code);
+        let uses_first_step = cmp eq(policy, first_step_code);
+        let uses_sign_change = cmp eq(policy, sign_change_code);
+        let qemu_or_result = select(uses_sign_change, sign_change, final_overflow);
+        static if ndd {
+            static if operand_is_immediate(2) {
+                expand rotate_overflow_for_immediate(uses_first_step, qemu_or_result, count_is_one, masked_nonzero) -> (update_overflow, multibit_overflow);
+            } else {
+                expand rotate_overflow_for_cl(uses_first_step, first_overflow, qemu_or_result, masked_nonzero) -> (update_overflow, multibit_overflow);
+            }
+        } else {
+            static if operand_is_immediate(1) {
+                expand rotate_overflow_for_immediate(uses_first_step, qemu_or_result, count_is_one, masked_nonzero) -> (update_overflow, multibit_overflow);
+            } else {
+                expand rotate_overflow_for_cl(uses_first_step, first_overflow, qemu_or_result, masked_nonzero) -> (update_overflow, multibit_overflow);
+            }
+        }
         flags {
-            carry     <- result_cf_right when masked_nonzero;
-            overflow  <- select(count_is_one,
-                            xor(result_cf_right, result_second_top_bit),
-                            undefined) when masked_nonzero;
+            carry     <- carry_out when masked_nonzero;
+            overflow  <- select(count_is_one, final_overflow,
+                                select(unspecified, undefined, multibit_overflow)) when update_overflow;
             rest      <- preserve;
         }
     }
     finish fallthrough;
 }
 
-program ROL route "ROL" = rotate<rol>(1);
-program ROR route "ROR" = rotate<ror>(0);
+fragment rotate_overflow_for_immediate(uses_first_step: value, qemu_or_result: value, count_is_one: value, masked_nonzero: value) -> (update_overflow, multibit_overflow) {
+    let writes_multibit_overflow = unop not(uses_first_step) : bits<1>;
+    let writes_overflow = binop or(count_is_one, writes_multibit_overflow) : bits<1>;
+    let update_overflow = binop and(masked_nonzero, writes_overflow) : bits<1>;
+    let multibit_overflow = snapshot(qemu_or_result) : bits<1>;
+}
 
-template rotate_carry(is_left: width) {
-    let source = read operand 0 : bits<dst_width>;
-    let count_source = read operand 1 : bits<dst_width>;
+fragment rotate_overflow_for_cl(uses_first_step: value, first_overflow: value, qemu_or_result: value, masked_nonzero: value) -> (update_overflow, multibit_overflow) {
+    let update_overflow = snapshot(masked_nonzero) : bits<1>;
+    let multibit_overflow = select(uses_first_step, first_overflow, qemu_or_result);
+}
+
+program ROL route "ROL" = rotate<rol>(1, 0, 0, 1);
+program ROR route "ROR" = rotate<ror>(0, 0, 0, 1);
+
+// Multi-bit carry-rotate OF: 0 is generic, 1 takes the first step (Core
+// i5-9600KF register forms, also i9-13900 P-core and Xeon 4110 on r8 imm8),
+// 2 compares input and output sign (QEMU TCG), and 3 uses the final step
+// (Bochs, also i9-13900 E-core on r8 imm8). These preserve flags when the
+// effective count is zero. For register destinations, 4 takes OF from the
+// final step (Ryzen 3600/5825U/8845HS/9950X3D, BinPrey). The byte forms
+// also update OF after whole-field turns with either a masked immediate or
+// CL count (Ryzen 3900X/7700X, libLISA C0D0xx/C0D8xx and D2D0/D2D8).
+// 5 takes OF from the final step for every nonzero masked count, including
+// whole-field byte and word turns. SingleStepTests captured this on the
+// Intel 386EX for both register and memory forms. Zen 5 measurements also
+// show OF updates on whole-field turns.
+choice CARRY_ROTATE_OVERFLOW = implementation_defined scope machine_profile key 8725 values(0, 1, 2, 3, 4, 5) : bits<3>;
+
+template rotate_carry(is_left: width, apx: width, ndd: width) {
+    expand prepare_shift_destination(apx, ndd) -> (bochs_memory);
+    expand group2_inputs(ndd) -> (source, count_source);
     let old_carry = read flag carry;
     let source_with_zero = snapshot(source) : bits<dst_width>;
     let carry_with_zero = snapshot(old_carry) : bits<1>;
@@ -297,7 +591,7 @@ template rotate_carry(is_left: width) {
     let masked_rotated = binop and(rotated, field_mask) : bits<dst_width_x2>;
     let field_result = select(effective_nonzero, masked_rotated, field);
     let result = trunc(field_result) : bits<dst_width>;
-    write operand 0 <- result;
+    expand write_shift_destination(ndd, result, effective_nonzero, bochs_memory);
     let shifted_carry = binop lshr(field_result, width_wide) : bits<dst_width_x2>;
     let shifted_carry_bit = trunc(shifted_carry) : bits<1>;
     let masked_is_one = cmp eq(masked_count, one);
@@ -306,32 +600,60 @@ template rotate_carry(is_left: width) {
     let result_top_bit = trunc(result_top) : bits<1>;
     let source_top = binop lshr(source_with_zero, result_top_index) : bits<dst_width>;
     let source_top_bit = trunc(source_top) : bits<1>;
-    // The Intel SDM and AMD APM describe zero-bit carry rotates as preserving
-    // flags. A rotation by a whole carry field also has an effective count of
-    // zero. QEMU TCG and Intel Coffee Lake preserve both CF and OF in these
-    // cases. Otherwise the masked count still determines whether OF is defined.
+    let second_top_index = const sub(dst_width, 2) : bits<dst_width>;
     static if is_left {
-        flags {
-            carry     <- shifted_carry_bit when effective_nonzero;
-            overflow  <- select(masked_is_one,
-                            xor(result_top_bit, shifted_carry_bit),
-                            undefined) when effective_nonzero;
-            rest      <- preserve;
-        }
+        let first_adjacent = binop lshr(source_with_zero, second_top_index) : bits<dst_width>;
+        let first_adjacent_bit = trunc(first_adjacent) : bits<1>;
+        let final_adjacent_bit = snapshot(shifted_carry_bit) : bits<1>;
     } else {
-        flags {
-            carry     <- shifted_carry_bit when effective_nonzero;
-            overflow  <- select(masked_is_one,
-                            xor(source_top_bit, carry_with_zero),
-                            undefined) when effective_nonzero;
-            rest      <- preserve;
-        }
+        let first_adjacent_bit = snapshot(carry_with_zero) : bits<1>;
+        let final_adjacent = binop lshr(result, second_top_index) : bits<dst_width>;
+        let final_adjacent_bit = trunc(final_adjacent) : bits<1>;
+    }
+    let first_overflow = binop xor(source_top_bit, first_adjacent_bit) : bits<1>;
+    let final_overflow = binop xor(result_top_bit, final_adjacent_bit) : bits<1>;
+    let sign_change = binop xor(source_top_bit, result_top_bit) : bits<1>;
+    let profile = choose CARRY_ROTATE_OVERFLOW;
+    let first_code = const 1 : bits<3>;
+    let sign_code = const 2 : bits<3>;
+    let final_code = const 3 : bits<3>;
+    let ryzen_code = const 4 : bits<3>;
+    let full_turn_code = const 5 : bits<3>;
+    static if operand_is_register(0) {
+        let use_first = cmp eq(profile, first_code);
+        let use_ryzen = cmp eq(profile, ryzen_code);
+    } else {
+        let use_first = const 0 : bits<1>;
+        let use_ryzen = const 0 : bits<1>;
+    }
+    let use_sign_change = cmp eq(profile, sign_code);
+    let use_final = cmp eq(profile, final_code);
+    let use_full_turn = cmp eq(profile, full_turn_code);
+    let use_final_or_ryzen = binop or(use_final, use_ryzen) : bits<1>;
+    let use_first_or_sign = binop or(use_first, use_sign_change) : bits<1>;
+    let use_final_step = binop or(use_final_or_ryzen, use_full_turn) : bits<1>;
+    let has_overflow = binop or(use_final_step, use_first_or_sign) : bits<1>;
+    let sign_or_final = select(use_sign_change, sign_change, final_overflow);
+    let measured_overflow = select(use_first, first_overflow, sign_or_final);
+    static if dst_width_eq(8) {
+        let writes_on_full_turn = binop or(use_ryzen, use_full_turn) : bits<1>;
+    } else {
+        let writes_on_full_turn = snapshot(use_full_turn) : bits<1>;
+    }
+    let masked_nonzero = cmp ne(masked_count, zero);
+    let profile_writes_overflow = binop and(writes_on_full_turn, masked_nonzero) : bits<1>;
+    let writes_overflow = select(effective_nonzero, (const 1 : bits<1>), profile_writes_overflow);
+    flags {
+        carry     <- shifted_carry_bit when effective_nonzero;
+        overflow  <- select(masked_is_one, first_overflow,
+                            select(has_overflow, measured_overflow, undefined)) when writes_overflow;
+        rest      <- preserve;
     }
     finish fallthrough;
 }
 
-program RCL route "RCL" = rotate_carry(1);
-program RCR route "RCR" = rotate_carry(0);
+program RCL route "RCL" = rotate_carry(1, 0, 0);
+program RCR route "RCR" = rotate_carry(0, 0, 0);
 
 // BT/BTS/BTR/BTC. A register or immediate bit offset applied to a register
 // destination, and an immediate offset applied to memory, select a bit of the
@@ -378,23 +700,48 @@ fragment bit_string_add_at_address_size(byte_offset: value) -> (word_address) {
     let word_address = binop add(moved_wide, segment_base) : bits<addr_width>;
 }
 
-// The tested bit becomes CF. Intel SDM Vol. 2 specifies preserved ZF for
-// BT/BTS/BTR/BTC. AMD APM Vol. 3 leaves ZF undefined, for which preservation
-// is one allowed result. QEMU TCG with either vendor string and Intel Coffee
-// Lake preserve ZF. OF, SF, AF and PF remain unspecified.
+// For BT/BTS/BTR/BTC, 0 follows Intel SDM Vol. 2: ZF is preserved and
+// OF/SF/AF/PF are undefined. 1 updates CF alone, as in libLISA records for
+// Ryzen 3900X/7700X, Core i9-13900 P/E cores and Xeon Silver 4110, and QEMU
+// TCG captures with either vendor string, including the LOCK forms. 2 also
+// leaves ZF undefined, as described in AMD APM Vol. 3. 3 follows the Intel
+// 386EX SingleStepTests captures: for 16- and 32-bit operands, OF is the XOR
+// of the top two bits of the old operand rotated right by the masked index.
+// SF/ZF/AF/PF are preserved, including on the LOCK forms. For 64-bit operands
+// this profile falls back to 0.
+choice BIT_TEST_STATUS_FLAGS = implementation_defined scope machine_profile key 8729 values(0, 1, 2, 3) : bits<2>;
+
 fragment bit_test_flags(value: value, bit_index: value) {
     let shifted = binop lshr(value, bit_index) : bits<dst_width>;
-    let one = const 1 : bits<dst_width>;
-    let selected = binop and(shifted, one) : bits<dst_width>;
-    let zero = const 0 : bits<dst_width>;
-    let carry = cmp ne(selected, zero);
+    let carry = trunc(shifted) : bits<1>;
+    let policy = choose BIT_TEST_STATUS_FLAGS;
+    let preserve_code = const 1 : bits<2>;
+    let amd_documented = const 2 : bits<2>;
+    let updates_overflow = cmp ne(policy, preserve_code);
+    let zero_unspecified = cmp eq(policy, amd_documented);
+    static if dst_width_eq(64) {
+        let uses_386 = const 0 : bits<1>;
+        let rotated_overflow = const 0 : bits<1>;
+    } else {
+        let intel_386_code = const 3 : bits<2>;
+        let uses_386 = cmp eq(policy, intel_386_code);
+        let rotated = binop ror(value, bit_index) : bits<dst_width>;
+        let top_index = const sub(dst_width, 1) : bits<dst_width>;
+        let second_index = const sub(dst_width, 2) : bits<dst_width>;
+        let shifted_top = binop lshr(rotated, top_index) : bits<dst_width>;
+        let shifted_second = binop lshr(rotated, second_index) : bits<dst_width>;
+        let difference = binop xor(shifted_top, shifted_second) : bits<dst_width>;
+        let rotated_overflow = trunc(difference) : bits<1>;
+    }
+    let ignores_386 = unop not(uses_386) : bits<1>;
+    let other_unspecified = binop and(updates_overflow, ignores_386) : bits<1>;
     flags {
         carry     <- carry;
-        overflow  <- undefined;
-        sign      <- undefined;
-        aux_carry <- undefined;
-        parity    <- undefined;
-        rest      <- preserve;
+        overflow  <- select(uses_386, rotated_overflow, undefined) when updates_overflow;
+        sign      <- undefined when other_unspecified;
+        zero      <- undefined when zero_unspecified;
+        aux_carry <- undefined when other_unspecified;
+        parity    <- undefined when other_unspecified;
     }
 }
 

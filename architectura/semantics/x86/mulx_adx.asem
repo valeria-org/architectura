@@ -1,10 +1,18 @@
 language asem 1.0;
 module x86.mulx_adx;
 import "registers.asem";
+import "apx_activation.asem";
 
 // BMI2 MULX: the unsigned RDX*source product is split into low/high halves;
 // the destination writes intentionally occur in operand 1 then operand 0 order.
-template mulx() {
+template mulx(apx: width) {
+    static if apx {
+        expand require_apx();
+        static if operand_is_memory(2) {
+            let active = const 1 : bits<1>;
+            expand check_apx_memory_operand(2, active);
+        }
+    }
     let multiplicand = read reg RDX : bits<dst_width>;
     let source = read operand 2 : bits<dst_width>;
     let product = binop mul_wide_u(multiplicand, source) : bits<dst_width>;
@@ -17,47 +25,65 @@ template mulx() {
     finish fallthrough;
 }
 
-program MULX route "MULX" = mulx();
+program MULX route "MULX" = mulx(0);
+program APX_MULX route "APX_MULX" = mulx(1);
 
-template adcx() {
-    let destination = read operand 0 : bits<dst_width>;
-    let source = read operand 1 : bits<dst_width>;
-    let carry_in = read flag carry;
+template adx_chain(use_overflow: width, apx: width, ndd: width) {
+    static if apx {
+        expand require_apx();
+        let active = const 1 : bits<1>;
+        static if ndd {
+            static if operand_is_memory(2) {
+                expand check_apx_memory_operand(2, active);
+            }
+        } else {
+            static if operand_is_memory(1) {
+                expand check_apx_memory_operand(1, active);
+            }
+        }
+    }
+    static if ndd {
+        let destination = read operand 1 : bits<dst_width>;
+        let source = read operand 2 : bits<dst_width>;
+    } else {
+        let destination = read operand 0 : bits<dst_width>;
+        let source = read operand 1 : bits<dst_width>;
+    }
+    static if use_overflow {
+        let carry_in = read flag overflow;
+    } else {
+        let carry_in = read flag carry;
+    }
     let carry_wide = zext(carry_in) : bits<dst_width>;
     let partial = binop add(destination, source) : bits<dst_width>;
     let result = binop add(partial, carry_wide) : bits<dst_width>;
     let carry_partial = cmp ult(partial, destination);
     let carry_in_result = cmp ult(result, partial);
     let carry_out = binop or(carry_partial, carry_in_result) : bits<1>;
-    flags {
-        carry <- carry_out;
-        rest  <- preserve;
+    static if use_overflow {
+        flags {
+            overflow <- carry_out;
+            rest     <- preserve;
+        }
+    } else {
+        flags {
+            carry <- carry_out;
+            rest  <- preserve;
+        }
     }
     write operand 0 <- result;
     finish fallthrough;
 }
 
-program ADCX route "ADCX" = adcx();
+program ADCX route "ADCX" = adx_chain(0, 0, 0);
+program ADOX route "ADOX" = adx_chain(1, 0, 0);
 
-template adox() {
-    let destination = read operand 0 : bits<dst_width>;
-    let source = read operand 1 : bits<dst_width>;
-    let overflow_in = read flag overflow;
-    let overflow_wide = zext(overflow_in) : bits<dst_width>;
-    let partial = binop add(destination, source) : bits<dst_width>;
-    let result = binop add(partial, overflow_wide) : bits<dst_width>;
-    let carry_partial = cmp ult(partial, destination);
-    let carry_in_result = cmp ult(result, partial);
-    let overflow_out = binop or(carry_partial, carry_in_result) : bits<1>;
-    flags {
-        overflow <- overflow_out;
-        rest     <- preserve;
-    }
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-program ADOX route "ADOX" = adox();
+// Both APX forms preserve the independent carry chains. The 32-bit
+// destination uses the ordinary GPR zero-extension rule.
+program APX_ADCX route "APX_ADCX" = adx_chain(0, 1, 0);
+program APX_ADCX_NDD route "APX_ADCX_NDD" = adx_chain(0, 1, 1);
+program APX_ADOX route "APX_ADOX" = adx_chain(1, 1, 0);
+program APX_ADOX_NDD route "APX_ADOX_NDD" = adx_chain(1, 1, 1);
 
 form MULX_R32_R32_RM32 for MULX {
     decoder "VEX_Mulx_r32_r32_rm32";

@@ -366,6 +366,14 @@ pub struct LifterBuilder {
     extensions: Option<Vec<String>>,
     segmentation: SegmentationModel,
     x86_amd_decode: bool,
+    x86_suppress_empty_mask_alignment: bool,
+    x86_mpx_state: bool,
+    #[cfg(feature = "x86")]
+    x86_shadow_stack: Option<crate::x86::ShadowStackPolicy>,
+    #[cfg(feature = "x86")]
+    x86_cet_ibt: bool,
+    #[cfg(feature = "x86")]
+    x86_descriptor_exits: bool,
     flag_demand: FlagDemand,
     #[cfg(feature = "simplify")]
     simplify: Option<SimplifyConfig>,
@@ -386,6 +394,14 @@ impl LifterBuilder {
             extensions: None,
             segmentation: SegmentationModel::Flat,
             x86_amd_decode: false,
+            x86_suppress_empty_mask_alignment: false,
+            x86_mpx_state: false,
+            #[cfg(feature = "x86")]
+            x86_shadow_stack: None,
+            #[cfg(feature = "x86")]
+            x86_cet_ibt: false,
+            #[cfg(feature = "x86")]
+            x86_descriptor_exits: false,
             flag_demand: FlagDemand::ALL,
             #[cfg(feature = "simplify")]
             simplify: None,
@@ -409,8 +425,10 @@ impl LifterBuilder {
         self
     }
 
-    /// Select the guest segmentation model (flat by default; x86 supports
-    /// [`SegmentationModel::Architectural`]).
+    /// Select the guest segmentation model (flat by default). For x86,
+    /// [`SegmentationModel::Architectural`] also checks 64-bit near-transfer
+    /// targets against the guest's active paging mode and models FRED
+    /// event-return frames and architectural state.
     pub fn segmentation(mut self, model: SegmentationModel) -> Self {
         self.segmentation = model;
         self
@@ -420,6 +438,58 @@ impl LifterBuilder {
     /// overrides on 64-bit near branches). Rejected when targeting AArch64.
     pub fn x86_amd_decode(mut self, enabled: bool) -> Self {
         self.x86_amd_decode = enabled;
+        self
+    }
+
+    /// Skip aligned EVEX move alignment checks when all vector lanes are
+    /// masked off, as in the Bochs profile. The default retains the alignment
+    /// check specified by Intel's E1 exception table.
+    pub fn x86_suppress_empty_mask_alignment(mut self, enabled: bool) -> Self {
+        self.x86_suppress_empty_mask_alignment = enabled;
+        self
+    }
+
+    /// Include MPX state effects on x86 branches and system instructions.
+    /// The lifted program reads the guest's effective MPX enable and
+    /// configuration, so the effects follow the state at execution time.
+    pub fn x86_mpx_state(mut self, enabled: bool) -> Self {
+        self.x86_mpx_state = enabled;
+        self
+    }
+
+    /// Include CET shadow-stack access in near CALL and RET using the given
+    /// processor's fault order. With architectural segmentation, also model
+    /// Intel far CALL/RETF, software interrupt and IRET shadow stacks,
+    /// legacy hardware task switches, and vendor-specific fast system
+    /// transfers. The guest supplies SSP, CET
+    /// controls, the active paging or CS state, the applicable saved SSP MSRs,
+    /// and the CPU's maximum linear-address width. An IST gate also uses
+    /// IA32_INTERRUPT_SSP_TABLE_ADDR. Shadow-page accesses use typed services.
+    #[cfg(feature = "x86")]
+    pub fn x86_cet_shadow_stack(mut self, policy: Option<crate::x86::ShadowStackPolicy>) -> Self {
+        self.x86_shadow_stack = policy;
+        self
+    }
+
+    /// Include Intel CET tracker updates on near indirect CALL/JMP and ENDBR.
+    /// With architectural segmentation, also track far CALL/JMP and supported
+    /// system and software-interrupt transfers with FRED disabled. The shadow
+    /// policy combines IBT with Intel far calls, returns, and interrupt shadow
+    /// stacks, and with fast system shadow-stack transfers. The guest supplies IA32_U_CET,
+    /// IA32_S_CET, CR4 and the active CS state. Use
+    /// [`Lifter::lift_x86_cet_ibt_entry_check`] at the target's execution boundary.
+    #[cfg(feature = "x86")]
+    pub fn x86_cet_ibt(mut self, enabled: bool) -> Self {
+        self.x86_cet_ibt = enabled;
+        self
+    }
+
+    /// Include VMX and SVM intercepts for descriptor-table instructions.
+    /// Requires architectural segmentation. The execution environment
+    /// supplies live controls and handles the VM exit through opaque services.
+    #[cfg(feature = "x86")]
+    pub fn x86_descriptor_exits(mut self, enabled: bool) -> Self {
+        self.x86_descriptor_exits = enabled;
         self
     }
 
@@ -486,8 +556,42 @@ impl LifterBuilder {
                 "x86_amd_decode is only valid for x86 targets".to_owned(),
             ));
         }
+        if self.x86_suppress_empty_mask_alignment && !self.arch.is_x86() {
+            return Err(LifterError::InvalidOption(
+                "x86_suppress_empty_mask_alignment is only valid for x86 targets".to_owned(),
+            ));
+        }
+        if self.x86_mpx_state && !self.arch.is_x86() {
+            return Err(LifterError::InvalidOption(
+                "x86_mpx_state is only valid for x86 targets".to_owned(),
+            ));
+        }
+        #[cfg(feature = "x86")]
+        if self.x86_shadow_stack.is_some() && !self.arch.is_x86() {
+            return Err(LifterError::InvalidOption(
+                "x86_cet_shadow_stack is only valid for x86 targets".to_owned(),
+            ));
+        }
+        #[cfg(feature = "x86")]
+        if self.x86_cet_ibt && !self.arch.is_x86() {
+            return Err(LifterError::InvalidOption(
+                "x86_cet_ibt is only valid for x86 targets".to_owned(),
+            ));
+        }
+        #[cfg(feature = "x86")]
+        if self.x86_descriptor_exits
+            && (!self.arch.is_x86() || self.segmentation != SegmentationModel::Architectural)
+        {
+            return Err(LifterError::InvalidOption(
+                "x86_descriptor_exits requires x86 with architectural segmentation".to_owned(),
+            ));
+        }
 
-        let (backend, manifest, mode) = resolve_backend(self.arch, self.x86_amd_decode)?;
+        let (backend, manifest, mode) = resolve_backend(
+            self.arch,
+            self.x86_amd_decode,
+            self.x86_suppress_empty_mask_alignment,
+        )?;
         let feature_ids = match &self.extensions {
             None => (0..manifest.extensions.len())
                 .map(|index| {
@@ -530,6 +634,14 @@ impl LifterBuilder {
             mode,
             context,
             segmentation: self.segmentation,
+            #[cfg(feature = "x86")]
+            x86_mpx_state: self.x86_mpx_state,
+            #[cfg(feature = "x86")]
+            x86_shadow_stack: self.x86_shadow_stack,
+            #[cfg(feature = "x86")]
+            x86_cet_ibt: self.x86_cet_ibt,
+            #[cfg(feature = "x86")]
+            x86_descriptor_exits: self.x86_descriptor_exits,
             flag_demand: self.flag_demand,
             #[cfg(feature = "simplify")]
             simplify: self.simplify,
@@ -545,7 +657,7 @@ impl LifterBuilder {
 #[derive(Clone, Copy, Debug)]
 enum Backend {
     #[cfg(feature = "x86")]
-    X86 { amd_decode: bool },
+    X86(crate::x86::decode::IcedX86DecoderWithOptions),
     #[cfg(feature = "arm64")]
     AArch64,
     #[cfg(not(any(feature = "x86", feature = "arm64")))]
@@ -556,6 +668,7 @@ enum Backend {
 fn resolve_backend(
     arch: TargetArch,
     x86_amd_decode: bool,
+    x86_suppress_empty_mask_alignment: bool,
 ) -> Result<(Backend, &'static ArchManifest, CpuMode), LifterError> {
     match arch {
         TargetArch::X86_64 | TargetArch::X86_32 | TargetArch::X86_16 => {
@@ -568,16 +681,17 @@ fn resolve_backend(
                     TargetArch::AArch64 => unreachable!(),
                 };
                 Ok((
-                    Backend::X86 {
-                        amd_decode: x86_amd_decode,
-                    },
+                    Backend::X86(x86_decoder(
+                        x86_amd_decode,
+                        x86_suppress_empty_mask_alignment,
+                    )),
                     &crate::x86::X86_MANIFEST,
                     mode,
                 ))
             }
             #[cfg(not(feature = "x86"))]
             {
-                let _ = x86_amd_decode;
+                let _ = (x86_amd_decode, x86_suppress_empty_mask_alignment);
                 Err(LifterError::FeatureNotEnabled {
                     arch,
                     feature: "x86",
@@ -587,7 +701,7 @@ fn resolve_backend(
         TargetArch::AArch64 => {
             #[cfg(feature = "arm64")]
             {
-                let _ = x86_amd_decode;
+                let _ = (x86_amd_decode, x86_suppress_empty_mask_alignment);
                 Ok((
                     Backend::AArch64,
                     &crate::arm64::ARM64_MANIFEST,
@@ -596,7 +710,7 @@ fn resolve_backend(
             }
             #[cfg(not(feature = "arm64"))]
             {
-                let _ = x86_amd_decode;
+                let _ = (x86_amd_decode, x86_suppress_empty_mask_alignment);
                 Err(LifterError::FeatureNotEnabled {
                     arch,
                     feature: "arm64",
@@ -615,6 +729,14 @@ pub struct Lifter {
     mode: CpuMode,
     context: DecodeContext<NoDecodeState>,
     segmentation: SegmentationModel,
+    #[cfg(feature = "x86")]
+    x86_mpx_state: bool,
+    #[cfg(feature = "x86")]
+    x86_shadow_stack: Option<crate::x86::ShadowStackPolicy>,
+    #[cfg(feature = "x86")]
+    x86_cet_ibt: bool,
+    #[cfg(feature = "x86")]
+    x86_descriptor_exits: bool,
     flag_demand: FlagDemand,
     #[cfg(feature = "simplify")]
     simplify: Option<SimplifyConfig>,
@@ -702,6 +824,50 @@ impl Lifter {
         self.lift_instruction_with_flag_demand(bytes, address, self.flag_demand)
     }
 
+    /// Lift the CET entry guard for an ordinary target's linear address.
+    /// Execute it after target fetch and instruction-breakpoint checks, before
+    /// opcode faults such as #UD and #NM (Intel SDM Vol. 1 §18.3.7.2). On
+    /// fallthrough, continue with the target instruction. Mode-matching ENDBR,
+    /// INT1, INT3, and successful `ENCLU[ERESUME]` are exempt. When the legacy
+    /// bitmap is enabled, the guest-linear memory backend applies the address
+    /// and paging checks for the current CPL. Outside 64-bit code, EFER_LMA
+    /// selects the bitmap address width.
+    #[cfg(feature = "x86")]
+    pub fn lift_x86_cet_ibt_entry_check(&self, address: u64) -> Result<Fragment, LifterError> {
+        if !self.x86_cet_ibt {
+            return Err(LifterError::InvalidOption(
+                "the CET entry guard requires x86_cet_ibt".to_owned(),
+            ));
+        }
+        let target = IbtEntryCheck { address };
+        let mut emitter = RtlEmitter::new().with_segmentation_model(self.segmentation);
+        emitter.set_instruction_origin(InstructionOrigin {
+            architecture: OriginOptional::Known(ArchitectureIdentity::NumericNamed {
+                id: self.manifest.id.0,
+                name: self.manifest.name.to_owned(),
+            }),
+            address: OriginOptional::Known(address),
+            ..InstructionOrigin::default()
+        });
+        let mut state = NoState;
+        let mut ctx = LiftCtx {
+            emitter: &mut emitter,
+            arch: self.manifest,
+            mode: self.mode,
+            profile: self.profile()?,
+            insn_va: address,
+            next_va: target.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut state,
+        };
+        let control = crate::x86::lift_cet_ibt_entry_check(&mut ctx, &target, &self.limits)
+            .map_err(LifterError::Lift)?;
+        let fragment = emitter.finish(control);
+        fragment.validate().map_err(LifterError::InvalidRtl)?;
+        Ok(fragment)
+    }
+
     /// Decode, lift, validate, and optionally simplify a single instruction at
     /// `address` with an explicit [`FlagDemand`] override.
     pub fn lift_instruction_with_flag_demand(
@@ -732,8 +898,7 @@ impl Lifter {
     ) -> Result<LiftedInstruction, LifterError> {
         match self.backend {
             #[cfg(feature = "x86")]
-            Backend::X86 { amd_decode } => {
-                let decoder = x86_decoder(amd_decode);
+            Backend::X86(decoder) => {
                 self.lift_one(&decoder, bytes, address, demand, lift_x86, describe_x86)
             }
             #[cfg(feature = "arm64")]
@@ -795,17 +960,14 @@ impl Lifter {
     ) -> Result<Vec<(InstructionMetadata, FlagDemand)>, LifterError> {
         match self.backend {
             #[cfg(feature = "x86")]
-            Backend::X86 { amd_decode } => {
-                let decoder = x86_decoder(amd_decode);
-                self.plan_block_with(
-                    &decoder,
-                    bytes,
-                    start_address,
-                    options,
-                    describe_x86,
-                    |insn| infer_x86_block_flag_info(insn, self.segmentation, &self.limits),
-                )
-            }
+            Backend::X86(decoder) => self.plan_block_with(
+                &decoder,
+                bytes,
+                start_address,
+                options,
+                describe_x86,
+                |insn| infer_x86_block_flag_info(insn, self.segmentation, &self.limits),
+            ),
             #[cfg(feature = "arm64")]
             Backend::AArch64 => {
                 let profile = self.profile()?;
@@ -873,8 +1035,7 @@ impl Lifter {
         }
         match self.backend {
             #[cfg(feature = "x86")]
-            Backend::X86 { amd_decode } => {
-                let decoder = x86_decoder(amd_decode);
+            Backend::X86(decoder) => {
                 self.lift_repeat_with(&decoder, bytes, address, lift_x86, describe_x86)
             }
             #[cfg(feature = "arm64")]
@@ -943,8 +1104,7 @@ impl Lifter {
     ) -> Result<LiftedFunction, LifterError> {
         match self.backend {
             #[cfg(feature = "x86")]
-            Backend::X86 { amd_decode } => {
-                let decoder = x86_decoder(amd_decode);
+            Backend::X86(decoder) => {
                 self.discover_with(&decoder, image, entry, config, lift_x86, describe_x86)
             }
             #[cfg(feature = "arm64")]
@@ -987,7 +1147,7 @@ impl Lifter {
     fn profile(&self) -> Result<architectura_core::ModeProfile, LifterError> {
         let profile = match self.backend {
             #[cfg(feature = "x86")]
-            Backend::X86 { .. } => crate::x86::profile_of(self.mode),
+            Backend::X86(_) => crate::x86::profile_of(self.mode),
             #[cfg(feature = "arm64")]
             Backend::AArch64 => crate::arm64::profile_of(self.mode),
         };
@@ -1030,7 +1190,7 @@ impl Lifter {
             ),
             address: OriginOptional::Known(address),
             exact_bytes: OriginOptional::Known(exact_bytes.to_vec()),
-            mnemonic: OriginOptional::Known(format!("{:?}", DecodedInsn::mnemonic(&insn))),
+            mnemonic: OriginOptional::Known(insn.mnemonic_label()),
             ..InstructionOrigin::default()
         });
         let mut state = NoState;
@@ -1045,7 +1205,9 @@ impl Lifter {
             binary_mode: BinaryMode::Image,
             arch_state: &mut state,
         };
-        let control = lift(&insn, &mut ctx, &self.limits).map_err(LifterError::Lift)?;
+        let control = self
+            .lift_with_state(lift, &insn, &mut ctx)
+            .map_err(LifterError::Lift)?;
         let fragment = emitter.finish(control);
         fragment.validate().map_err(LifterError::InvalidRtl)?;
         Ok(LiftedInstruction { metadata, fragment })
@@ -1086,7 +1248,7 @@ impl Lifter {
             ),
             address: OriginOptional::Known(address),
             exact_bytes: OriginOptional::Known(exact_bytes.to_vec()),
-            mnemonic: OriginOptional::Known(format!("{:?}", DecodedInsn::mnemonic(&insn))),
+            mnemonic: OriginOptional::Known(insn.mnemonic_label()),
             ..InstructionOrigin::default()
         });
         let mut state = NoState;
@@ -1102,7 +1264,8 @@ impl Lifter {
                 binary_mode: BinaryMode::Image,
                 arch_state: &mut state,
             };
-            lift(&insn, &mut ctx, &self.limits).map_err(LifterError::Lift)?
+            self.lift_with_state(lift, &insn, &mut ctx)
+                .map_err(LifterError::Lift)?
         };
         let root = root_emitter.finish(control);
         root.validate().map_err(LifterError::InvalidRtl)?;
@@ -1234,7 +1397,6 @@ impl Lifter {
         D: Decoder<State = NoDecodeState>,
     {
         let mut instructions = BTreeMap::new();
-        let limits = self.limits;
         let outcome = lift_reachable_stateless(
             decoder,
             image,
@@ -1244,7 +1406,7 @@ impl Lifter {
             config,
             |insn: &D::Insn, ctx: &mut LiftCtx<'_, RtlEmitter>| {
                 instructions.insert(insn.address(), describe(insn));
-                lift(insn, ctx, &limits)
+                self.lift_with_state(lift, insn, ctx)
             },
         )
         .map_err(|failure| LifterError::Cfg(Box::new(failure)))?;
@@ -1254,6 +1416,85 @@ impl Lifter {
             function: outcome.function,
             instructions,
         })
+    }
+
+    #[cfg(any(feature = "x86", feature = "arm64"))]
+    fn lift_with_state<I>(
+        &self,
+        lift: LiftFn<I>,
+        insn: &I,
+        ctx: &mut LiftCtx<'_, RtlEmitter>,
+    ) -> Result<SemanticControl<<RtlEmitter as IrEmitter>::Value>, LiftError> {
+        #[cfg(feature = "x86")]
+        if self.x86_mpx_state
+            || self.x86_shadow_stack.is_some()
+            || self.x86_cet_ibt
+            || self.x86_descriptor_exits
+        {
+            let mut state = crate::x86::X86State {
+                mpx: self.x86_mpx_state,
+                shadow_stack: self.x86_shadow_stack,
+                cet_ibt: self.x86_cet_ibt,
+            };
+            let mut guest_state = crate::x86::X86DescriptorExitState(state);
+            let arch_state: &mut dyn architectura_core::ArchState = if self.x86_descriptor_exits {
+                &mut guest_state
+            } else {
+                &mut state
+            };
+            let mut x86_ctx = LiftCtx {
+                emitter: &mut *ctx.emitter,
+                arch: ctx.arch,
+                mode: ctx.mode,
+                profile: ctx.profile,
+                insn_va: ctx.insn_va,
+                next_va: ctx.next_va,
+                image: ctx.image,
+                binary_mode: ctx.binary_mode,
+                arch_state,
+            };
+            return lift(insn, &mut x86_ctx, &self.limits);
+        }
+        lift(insn, ctx, &self.limits)
+    }
+}
+
+/// A pre-execution check can run before a target has a successful decode.
+/// The VM requires an instruction extent, and the guard uses neither the
+/// synthetic length nor the next address as architectural inputs.
+#[cfg(feature = "x86")]
+struct IbtEntryCheck {
+    address: u64,
+}
+
+#[cfg(feature = "x86")]
+impl InsnView for IbtEntryCheck {
+    fn operand_count(&self) -> usize {
+        0
+    }
+
+    fn operand(&self, _: usize) -> architectura_core::OperandView {
+        unreachable!("the CET entry guard has no operands")
+    }
+
+    fn operand_width(&self) -> u16 {
+        32
+    }
+
+    fn flow_control(&self) -> FlowClass {
+        FlowClass::Sequential
+    }
+
+    fn byte_len(&self) -> usize {
+        1
+    }
+
+    fn address(&self) -> u64 {
+        self.address
+    }
+
+    fn next_address(&self) -> u64 {
+        self.address.wrapping_add(1)
     }
 }
 
@@ -1327,8 +1568,7 @@ fn infer_x86_block_flag_info(
     if segmentation != SegmentationModel::Flat {
         return BlockFlagInfo::CONSERVATIVE;
     }
-    let native = insn.instruction();
-    let Some(index) = crate::x86::decode::sem_index(native) else {
+    let Some(index) = insn.semantic_index() else {
         return BlockFlagInfo::CONSERVATIVE;
     };
     let Some(entry) = crate::x86::X86_SEMANTICS.get(usize::from(index.get())) else {
@@ -1501,12 +1741,20 @@ type LiftFn<I> =
     ) -> Result<SemanticControl<<RtlEmitter as IrEmitter>::Value>, LiftError>;
 
 #[cfg(feature = "x86")]
-fn x86_decoder(amd_decode: bool) -> crate::x86::decode::IcedX86DecoderWithOptions {
+fn x86_decoder(
+    amd_decode: bool,
+    suppress_empty_mask_alignment: bool,
+) -> crate::x86::decode::IcedX86DecoderWithOptions {
+    use crate::x86::decode::IcedX86DecoderWithOptions as Options;
+
+    let mut options = 0;
     if amd_decode {
-        crate::x86::decode::IcedX86DecoderWithOptions::AMD
-    } else {
-        crate::x86::decode::IcedX86DecoderWithOptions(0)
+        options |= Options::AMD.0;
     }
+    if suppress_empty_mask_alignment {
+        options |= Options::SUPPRESS_EMPTY_MASK_ALIGNMENT.0;
+    }
+    Options(options)
 }
 
 #[cfg(feature = "x86")]
@@ -1514,17 +1762,20 @@ fn describe_x86(insn: &crate::x86::decode::IcedInsn) -> InstructionMetadata {
     use iced_x86::Formatter as _;
 
     let native = insn.instruction();
-    let mut disassembly = String::new();
-    let mut formatter = iced_x86::IntelFormatter::new();
-    formatter.options_mut().set_first_operand_char_index(0);
-    formatter.format(native, &mut disassembly);
-
-    let entry = crate::x86::decode::sem_index(native)
+    let disassembly = insn.supplemental_disassembly().unwrap_or_else(|| {
+        let mut disassembly = String::new();
+        let mut formatter = iced_x86::IntelFormatter::new();
+        formatter.options_mut().set_first_operand_char_index(0);
+        formatter.format(native, &mut disassembly);
+        disassembly
+    });
+    let entry = insn
+        .semantic_index()
         .and_then(|index| crate::x86::X86_SEMANTICS.get(usize::from(index.get())));
     InstructionMetadata {
         address: insn.address(),
         length: native.len(),
-        mnemonic: format!("{:?}", native.mnemonic()).to_uppercase(),
+        mnemonic: insn.mnemonic_name(),
         disassembly,
         flow: insn.flow_control(),
         semantic_row: entry.map(|row| row.mnemonic),
@@ -1542,10 +1793,9 @@ fn lift_x86(
     ctx: &mut LiftCtx<'_, RtlEmitter>,
     limits: &ResourceLimits,
 ) -> Result<SemanticControl<<RtlEmitter as IrEmitter>::Value>, LiftError> {
-    let native = insn.instruction();
-    let index = crate::x86::decode::sem_index(native).ok_or_else(|| {
+    let index = insn.semantic_index().ok_or_else(|| {
         LiftError::unsupported(
-            format!("{:?}", native.mnemonic()).to_uppercase(),
+            insn.mnemonic_name(),
             UnsupportedSemanticsReason::MissingProgram,
         )
     })?;

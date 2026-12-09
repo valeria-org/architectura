@@ -1,12 +1,14 @@
 language asem 1.0;
 module x86.avx_ifma;
+import "avx_activation.asem";
 
 // AVX-512 IFMA VPMADD52* operates independently on each qword lane.  The
 // source qwords contribute their low 52 bits to a 104-bit unsigned product;
 // LUQ consumes the low 52 bits while HUQ consumes bits 52..103.  Keep every
 // intermediate in the same explicitly allocated slot as the handwritten
 // SemPrograms so parity can compare the complete action stream.
-template vpmadd52(shift: width) {
+template vpmadd52(shift: width, evex: width) {
+    expand avx_require_state(evex);
     let destination = read operand 0 : bits<operand_width(0)>;
     let source_a = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
@@ -36,13 +38,19 @@ template vpmadd52(shift: width) {
     finish fallthrough;
 }
 
-program VPMADD52LUQ route "VPMADD52LUQ" = vpmadd52(0);
-program VPMADD52HUQ route "VPMADD52HUQ" = vpmadd52(52);
+program VPMADD52LUQ route "VPMADD52LUQ" = vpmadd52(0, 0);
+program VPMADD52LUQ_EVEX route "VPMADD52LUQ.evex" = vpmadd52(0, 1);
+program VPMADD52HUQ route "VPMADD52HUQ" = vpmadd52(52, 0);
+program VPMADD52HUQ_EVEX route "VPMADD52HUQ.evex" = vpmadd52(52, 1);
 form VPMADD52LUQ_XMM_XMM_XMMM128 for VPMADD52LUQ {
     decoder "VEX_Vpmadd52luq_xmm_xmm_xmmm128";
     family vex;
     modes(32, 64);
     features(avx_ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -53,6 +61,10 @@ form VPMADD52LUQ_YMM_YMM_YMMM256 for VPMADD52LUQ {
     family vex;
     modes(32, 64);
     features(avx_ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -63,6 +75,10 @@ form VPMADD52HUQ_XMM_XMM_XMMM128 for VPMADD52HUQ {
     family vex;
     modes(32, 64);
     features(avx_ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
@@ -73,90 +89,124 @@ form VPMADD52HUQ_YMM_YMM_YMMM256 for VPMADD52HUQ {
     family vex;
     modes(32, 64);
     features(avx_ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
 }
-form EVEX_VPMADD52LUQ_XMM_K1Z_XMM_XMMM128B64 for VPMADD52LUQ {
+form EVEX_VPMADD52LUQ_XMM_K1Z_XMM_XMMM128B64 for VPMADD52LUQ_EVEX {
     decoder "EVEX_Vpmadd52luq_xmm_k1z_xmm_xmmm128b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 2 bits<64> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPMADD52LUQ_YMM_K1Z_YMM_YMMM256B64 for VPMADD52LUQ {
+form EVEX_VPMADD52LUQ_YMM_K1Z_YMM_YMMM256B64 for VPMADD52LUQ_EVEX {
     decoder "EVEX_Vpmadd52luq_ymm_k1z_ymm_ymmm256b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 2 bits<64> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPMADD52LUQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPMADD52LUQ {
+form EVEX_VPMADD52LUQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPMADD52LUQ_EVEX {
     decoder "EVEX_Vpmadd52luq_zmm_k1z_zmm_zmmm512b64";
     family evex;
     modes(32, 64);
     features(avx512ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 2 bits<64> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPMADD52HUQ_XMM_K1Z_XMM_XMMM128B64 for VPMADD52HUQ {
+form EVEX_VPMADD52HUQ_XMM_K1Z_XMM_XMMM128B64 for VPMADD52HUQ_EVEX {
     decoder "EVEX_Vpmadd52huq_xmm_k1z_xmm_xmmm128b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    alternative operand 2 mem any : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 2 bits<64> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPMADD52HUQ_YMM_K1Z_YMM_YMMM256B64 for VPMADD52HUQ {
+form EVEX_VPMADD52HUQ_YMM_K1Z_YMM_YMMM256B64 for VPMADD52HUQ_EVEX {
     decoder "EVEX_Vpmadd52huq_ymm_k1z_ymm_ymmm256b64";
     family evex;
     modes(32, 64);
     features(avx512vl, avx512ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    alternative operand 2 mem any : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 2 bits<64> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPMADD52HUQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPMADD52HUQ {
+form EVEX_VPMADD52HUQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPMADD52HUQ_EVEX {
     decoder "EVEX_Vpmadd52huq_zmm_k1z_zmm_zmmm512b64";
     family evex;
     modes(32, 64);
     features(avx512ifma);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering vector_integer;
     operand 0 read_write reg vector : bits<512>;
     operand 1 read reg vector : bits<512>;
     operand 2 read rm vector : bits<512>;
+    alternative operand 2 mem any : bits<64>;
     mask operand 0 : bits<64> zeroing optional;
     evex_b broadcast operand 2 bits<64> optional;
     upper_lanes operand 0 parent bits<512> zero;

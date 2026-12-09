@@ -1,10 +1,13 @@
 language asem 1.0;
 module x86.polynomial_crypto;
+import "avx_activation.asem";
 
 // PCLMULQDQ: carry-less GF(2) 64x64 -> 128 multiplication.  These are the
 // exact handwritten streams: the only difference between the routes is the
 // operand numbering and the width expression used by the decoder.
 template pclmul_sse() {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -28,7 +31,8 @@ template pclmul_sse() {
     finish fallthrough;
 }
 
-template pclmul_vex() {
+template pclmul_vector(evex: width) {
+    expand avx_require_state(evex);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -52,15 +56,9 @@ template pclmul_vex() {
     finish fallthrough;
 }
 
-// GF2P8MULB and GF2P8AFFINE{,INV}QB are intentionally not included here.
-// Their handwritten streams contain nested Unroll loops (the per-byte loop
-// around an eight-step GF(2^8) loop, plus the inverse's nested products).
-// The current Asem language rejects nested `static for` constructs and has no
-// exact loop-composition surface. They remain handwritten until that language
-// blocker is resolved; no crypto semantics are approximated here.
-
 program PCLMULQDQ route "PCLMULQDQ"  = pclmul_sse();
-program VPCLMULQDQ route "VPCLMULQDQ" = pclmul_vex();
+program VPCLMULQDQ route "VPCLMULQDQ" = pclmul_vector(0);
+program VPCLMULQDQ_EVEX route "VPCLMULQDQ.evex" = pclmul_vector(1);
 
 form PCLMULQDQ_XMM_XMMM128_IMM8 for PCLMULQDQ {
     decoder "Pclmulqdq_xmm_xmmm128_imm8";
@@ -97,7 +95,7 @@ form VPCLMULQDQ_YMM_YMM_YMMM256_IMM8 for VPCLMULQDQ {
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
 }
-form EVEX_VPCLMULQDQ_XMM_XMM_XMMM128_IMM8 for VPCLMULQDQ {
+form EVEX_VPCLMULQDQ_XMM_XMM_XMMM128_IMM8 for VPCLMULQDQ_EVEX {
     decoder "EVEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8";
     family evex;
     modes(32, 64);
@@ -110,7 +108,7 @@ form EVEX_VPCLMULQDQ_XMM_XMM_XMMM128_IMM8 for VPCLMULQDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPCLMULQDQ_YMM_YMM_YMMM256_IMM8 for VPCLMULQDQ {
+form EVEX_VPCLMULQDQ_YMM_YMM_YMMM256_IMM8 for VPCLMULQDQ_EVEX {
     decoder "EVEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8";
     family evex;
     modes(32, 64);
@@ -123,7 +121,7 @@ form EVEX_VPCLMULQDQ_YMM_YMM_YMMM256_IMM8 for VPCLMULQDQ {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
 }
-form EVEX_VPCLMULQDQ_ZMM_ZMM_ZMMM512_IMM8 for VPCLMULQDQ {
+form EVEX_VPCLMULQDQ_ZMM_ZMM_ZMMM512_IMM8 for VPCLMULQDQ_EVEX {
     decoder "EVEX_Vpclmulqdq_zmm_zmm_zmmm512_imm8";
     family evex;
     modes(32, 64);

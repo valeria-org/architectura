@@ -48,10 +48,15 @@ fn vbroadcastss_preserves_values_and_policy_dependent_accesses() {
     .unwrap_or_else(|diagnostics| {
         panic!("vbroadcastss.asem must compile:\n{}", diagnostics.render())
     });
-    assert_eq!(unit.programs.len(), 1);
+    assert_eq!(unit.programs.len(), 2);
+    let evex = unit
+        .programs
+        .iter()
+        .find(|program| program.route == "VBROADCASTSS.evex")
+        .expect("EVEX broadcast route");
     crate::x86_parity::check_broadcast(
         "VBROADCASTSS",
-        unit.programs[0].program.clone().leak_static(),
+        evex.program.clone().leak_static(),
         4,
         4,
         true,

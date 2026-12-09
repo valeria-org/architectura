@@ -10,6 +10,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -144,11 +146,12 @@ fn pmuludq() -> String {
 
 #[test]
 fn packed_mulhi_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/packed_mulhi.asem"))
-        .expect("read packed_mulhi.asem");
-    let generated = architectura_lang::compile_to_rust("packed_mulhi.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_mulhi.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_mulhi.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_mulhi.asem");
+    let name = "packed_mulhi.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -157,11 +160,9 @@ fn packed_mulhi_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_packed_widening_multiply_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/packed_mulhi.asem"))
-        .expect("read packed_mulhi.asem");
-    let unit = architectura_lang::compile("packed_mulhi.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_mulhi.asem must compile and verify:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_mulhi.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_mulhi.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, expected) in [
         ("PMULHW", packed_mulhi(BinOp::MulWideS)),

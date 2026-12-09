@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.avx_vex_extensions;
+import "avx_activation.asem";
 
 // Later VEX extensions that still occupy the AVX 128/256-bit encoding space:
 // SHA512, SM3, SM4, and AVX-NE-CONVERT. Default programs stay compact opaque
@@ -259,6 +260,7 @@ opaque intrinsic vbcstne_ps {
 }
 
 template sha512_rnds2() {
+    expand avx_require_state(0);
     let dst = read operand 0 : bits<256>;
     let src1 = read operand 1 : bits<256>;
     let src2 = read operand 2 : bits<128>;
@@ -268,6 +270,7 @@ template sha512_rnds2() {
 }
 
 template sha512_msg1() {
+    expand avx_require_state(0);
     let dst = read operand 0 : bits<256>;
     let src = read operand 1 : bits<128>;
     opaque (result) = vsha512msg1(dst, src) : bits<256>;
@@ -276,6 +279,7 @@ template sha512_msg1() {
 }
 
 template sha512_msg2() {
+    expand avx_require_state(0);
     let dst = read operand 0 : bits<256>;
     let src = read operand 1 : bits<256>;
     opaque (result) = vsha512msg2(dst, src) : bits<256>;
@@ -284,6 +288,7 @@ template sha512_msg2() {
 }
 
 template sm3_binary() {
+    expand avx_require_state(0);
     let dst = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
@@ -293,6 +298,7 @@ template sm3_binary() {
 }
 
 template sm3_msg2() {
+    expand avx_require_state(0);
     let dst = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
@@ -302,6 +308,7 @@ template sm3_msg2() {
 }
 
 template sm3_rnds2() {
+    expand avx_require_state(0);
     let dst = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
@@ -312,6 +319,7 @@ template sm3_rnds2() {
 }
 
 template sm4_key4() {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     opaque (result) = vsm4key4(src1, src2) : bits<operand_width(0)>;
@@ -320,6 +328,7 @@ template sm4_key4() {
 }
 
 template sm4_rnds4() {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     opaque (result) = vsm4rnds4(src1, src2) : bits<operand_width(0)>;
@@ -334,7 +343,8 @@ template sm4_rnds4() {
 // KL = source-element-count result lanes; lanes above KL stay zero
 // unconditionally, so the mask is applied by hand as in packed_conversions'
 // `avx_fp_convert_narrow` rather than with `write masked`.
-template cvtneps2bf16() {
+template cvtneps2bf16(evex: width) {
+    expand avx_require_state(evex);
     let source = read vector operand 1 : lanes(32, shr(operand_vector_width(1), 5));
     opaque (converted) = vcvtneps2bf16(source) : bits<operand_width(0)>;
     static if has_write_mask {
@@ -362,6 +372,7 @@ template cvtneps2bf16() {
 }
 
 template cvtne_mem_to_ps() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<operand_width(0)>;
     opaque (result) = vcvtne_mem_ps(source) : bits<operand_width(0)>;
     write operand 0 <- result;
@@ -369,6 +380,7 @@ template cvtne_mem_to_ps() {
 }
 
 template bcstne_to_ps() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<16>;
     opaque (result) = vbcstne_ps(source) : bits<operand_width(0)>;
     write operand 0 <- result;
@@ -381,6 +393,7 @@ template bcstne_to_ps() {
 // avxneconvertintrin).
 
 template sha512_rnds2_ir() {
+    expand avx_require_state(0);
     let dest = read operand 0 : bits<256>;
     let src = read operand 1 : bits<256>;
     let wk = read operand 2 : bits<128>;
@@ -469,6 +482,7 @@ template sha512_rnds2_ir() {
 }
 
 template sha512_msg1_ir() {
+    expand avx_require_state(0);
     let dest = read operand 0 : bits<256>;
     let src = read operand 1 : bits<128>;
     let r1 = const 1 : bits<64>;
@@ -513,6 +527,7 @@ template sha512_msg1_ir() {
 }
 
 template sha512_msg2_ir() {
+    expand avx_require_state(0);
     let dest = read operand 0 : bits<256>;
     let src = read operand 1 : bits<256>;
     let r19 = const 19 : bits<64>;
@@ -558,6 +573,7 @@ template sha512_msg2_ir() {
 }
 
 template sm3_msg1_ir() {
+    expand avx_require_state(0);
     let dest = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
@@ -610,6 +626,7 @@ template sm3_msg1_ir() {
 }
 
 template sm3_msg2_ir() {
+    expand avx_require_state(0);
     let dest = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
@@ -657,6 +674,7 @@ template sm3_msg2_ir() {
 }
 
 template sm3_rnds2_ir() {
+    expand avx_require_state(0);
     let dest = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let src2 = read operand 2 : bits<128>;
@@ -778,6 +796,7 @@ template sm3_rnds2_ir() {
 }
 
 template sm4_key4_ir() {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -941,6 +960,7 @@ template sm4_key4_ir() {
 }
 
 template sm4_rnds4_ir() {
+    expand avx_require_state(0);
     let src1 = read operand 1 : bits<operand_width(0)>;
     let src2 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -1120,18 +1140,39 @@ template sm4_rnds4_ir() {
     finish fallthrough;
 }
 
-// Shapes, broadcast, and masking follow `cvtneps2bf16` above.
-template cvtneps2bf16_ir() {
-    let source = read vector operand 1 : lanes(32, shr(operand_vector_width(1), 5));
-    let result = const 0 : bits<operand_width(0)>;
-    let abs_mask = const 2147483647 : bits<32>;
-    let inf = const 2139095040 : bits<32>;
+// Intel SDM Vol. 2C, VCVTNEPS2BF16 and VCVTNE2PS2BF16. Round to nearest
+// even, preserve the sign of a flushed input, and quiet NaNs. There is no
+// MXCSR input or output. A normal FP32 input cannot round to a BF16 denormal.
+fragment narrow_bf16(src: bits<32>) -> (bf16) {
+    let abs_mask = const 0x7fff_ffff : bits<32>;
+    let inf = const 0x7f80_0000 : bits<32>;
     let sixteen = const 16 : bits<32>;
     let one = const 1 : bits<32>;
-    let bias0 = const 32767 : bits<32>;
-    let qnan_bit = const 64 : bits<32>;
-    let min_normal = const 8388608 : bits<32>;
-    let sign_mask = const 2147483648 : bits<32>;
+    let bias0 = const 0x7fff : bits<32>;
+    let qnan_bit = const 0x40 : bits<32>;
+    let min_normal = const 0x0080_0000 : bits<32>;
+    let sign_mask = const 0x8000_0000 : bits<32>;
+    let magnitude = binop and(src, abs_mask) : bits<32>;
+    let is_nan = cmp ugt(magnitude, inf);
+    let is_tiny = cmp ult(magnitude, min_normal);
+    let upper = binop lshr(src, sixteen) : bits<32>;
+    let lsb = binop and(upper, one) : bits<32>;
+    let bias = binop add(bias0, lsb) : bits<32>;
+    let rounded = binop add(src, bias) : bits<32>;
+    let bf = binop lshr(rounded, sixteen) : bits<32>;
+    let qnan = binop or(upper, qnan_bit) : bits<32>;
+    let signed_zero = binop and(src, sign_mask) : bits<32>;
+    let signed_zero = binop lshr(signed_zero, sixteen) : bits<32>;
+    let bf = select(is_nan, qnan, bf);
+    let bf = select(is_tiny, signed_zero, bf);
+    let bf16 = trunc(bf) : bits<16>;
+}
+
+// Shapes, broadcast, and masking follow `cvtneps2bf16` above.
+template cvtneps2bf16_ir(evex: width) {
+    expand avx_require_state(evex);
+    let source = read vector operand 1 : lanes(32, shr(operand_vector_width(1), 5));
+    let result = const 0 : bits<operand_width(0)>;
     static if has_write_mask {
         let mask = read write_mask : bits<64>;
         static if mask_zeroing {
@@ -1145,21 +1186,7 @@ template cvtneps2bf16_ir() {
     }
     static for lane in 0 .. shr(operand_vector_width(1), 5) {
         let src = vec_extract(source, lane) : bits<32>;
-        let absv = binop and(src, abs_mask) : bits<32>;
-        let is_nan = cmp ugt(absv, inf);
-        let is_denorm = cmp ult(absv, min_normal);
-        let lsb = binop lshr(src, sixteen) : bits<32>;
-        let lsb = binop and(lsb, one) : bits<32>;
-        let bias = binop add(bias0, lsb) : bits<32>;
-        let rounded = binop add(src, bias) : bits<32>;
-        let bf = binop lshr(rounded, sixteen) : bits<32>;
-        let qnan = binop lshr(src, sixteen) : bits<32>;
-        let qnan = binop or(qnan, qnan_bit) : bits<32>;
-        let signed_zero = binop and(src, sign_mask) : bits<32>;
-        let signed_zero = binop lshr(signed_zero, sixteen) : bits<32>;
-        let bf = select(is_nan, qnan, bf);
-        let bf = select(is_denorm, signed_zero, bf);
-        let bf16 = trunc(bf) : bits<16>;
+        expand narrow_bf16(src) -> (bf16);
         static if has_write_mask {
             let lane_index = const lane : bits<64>;
             let shifted = binop lshr(mask, lane_index) : bits<64>;
@@ -1173,7 +1200,93 @@ template cvtneps2bf16_ir() {
     finish fallthrough;
 }
 
+// E4NF: read the complete third operand even if every destination lane is
+// masked off. The vector read also expands a scalar memory broadcast.
+template cvtne2ps2bf16() {
+    expand avx_require_state(1);
+    let hi = read operand 1 : bits<operand_width(0)>;
+    let lo = read vector operand 2 : lanes(32, shr(operand_width(0), 5));
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let lo32 = vec_extract(lo, lane) : bits<32>;
+        let hi32 = vec_extract(hi, lane) : bits<32>;
+        expand narrow_bf16(lo32) -> (lo16);
+        expand narrow_bf16(hi32) -> (hi16);
+        let result = vec_insert(result, lo16, lane);
+        let result = vec_insert(result, hi16, add(lane, shr(operand_width(0), 5)));
+    }
+    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
+    finish fallthrough;
+}
+
+fragment bf16_dot_flush(value: bits<32>) -> (flushed) {
+    let abs_mask = const 0x7fff_ffff : bits<32>;
+    let sign_mask = const 0x8000_0000 : bits<32>;
+    let min_normal = const 0x0080_0000 : bits<32>;
+    let magnitude = binop and(value, abs_mask) : bits<32>;
+    let tiny = cmp ult(magnitude, min_normal);
+    let signed_zero = binop and(value, sign_mask) : bits<32>;
+    let flushed = select(tiny, signed_zero, value);
+}
+
+fragment bf16_dot_prefer_nan(value: bits<32>, fallback: bits<32>) -> (selected) {
+    let abs_mask = const 0x7fff_ffff : bits<32>;
+    let infinity = const 0x7f80_0000 : bits<32>;
+    let quiet_bit = const 0x0040_0000 : bits<32>;
+    let magnitude = binop and(value, abs_mask) : bits<32>;
+    let is_nan = cmp ugt(magnitude, infinity);
+    let quieted = binop or(value, quiet_bit) : bits<32>;
+    let selected = select(is_nan, quieted, fallback);
+}
+
+// Each fused operation has fixed round-to-nearest-even, DAZ and FTZ. Its
+// exception status is internal. Apply the SDM's NaN priority independently of
+// the floating-point backend: left, then right, then the accumulator.
+fragment bf16_dot_step(left: bits<32>, right: bits<32>, acc: bits<32>) -> (result) {
+    expand bf16_dot_flush(left) -> (left_num);
+    expand bf16_dot_flush(right) -> (right_num);
+    expand bf16_dot_flush(acc) -> (acc_num);
+    let computed = fp_fma_ex(left_num, right_num, acc_num) : bits<32> round(static nearest) status(raised);
+    // FpExceptionFlags::UNDERFLOW also catches a tiny, inexact result that
+    // rounds up to the smallest normal in the delivered FP32 encoding.
+    let underflow = raised[3:3];
+    let sign_mask = const 0x8000_0000 : bits<32>;
+    let signed_zero = binop and(computed, sign_mask) : bits<32>;
+    let computed = select(underflow, signed_zero, computed);
+    expand bf16_dot_flush(computed) -> (flushed);
+    expand bf16_dot_prefer_nan(acc, flushed) -> (with_acc);
+    expand bf16_dot_prefer_nan(right, with_acc) -> (with_right);
+    expand bf16_dot_prefer_nan(left, with_right) -> (result);
+}
+
+// Intel SDM Vol. 2C, VDPBF16PS: accumulate the high BF16 pair first, then
+// the low pair. The E4 mask is one bit per dword, including on memory reads.
+template dpbf16ps() {
+    expand avx_require_state(1);
+    let acc = read operand 0 : bits<operand_width(0)>;
+    let src1 = read operand 1 : bits<operand_width(0)>;
+    let src2 = read vector operand 2 : lanes(32, shr(operand_width(0), 5));
+    let high_mask = const 0xffff_0000 : bits<32>;
+    let sixteen = const 16 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 5) {
+        let old = vec_extract(acc, lane) : bits<32>;
+        let a = vec_extract(src1, lane) : bits<32>;
+        let b = vec_extract(src2, lane) : bits<32>;
+        let a_hi = binop and(a, high_mask) : bits<32>;
+        let b_hi = binop and(b, high_mask) : bits<32>;
+        let a_lo = binop shl(a, sixteen) : bits<32>;
+        let b_lo = binop shl(b, sixteen) : bits<32>;
+        expand bf16_dot_step(a_hi, b_hi, old) -> (intermediate);
+        expand bf16_dot_step(a_lo, b_lo, intermediate) -> (sum);
+        let result = vec_insert(result, sum, lane);
+    }
+    write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
+    finish fallthrough;
+}
+
 template cvtne_even_bf16_ir() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
     let sixteen = const 16 : bits<32>;
@@ -1188,6 +1301,7 @@ template cvtne_even_bf16_ir() {
 }
 
 template cvtne_odd_bf16_ir() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
     let sixteen = const 16 : bits<32>;
@@ -1202,6 +1316,7 @@ template cvtne_odd_bf16_ir() {
 }
 
 template cvtne_even_ph_ir() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
     static for lane in 0 .. shr(operand_width(0), 5) {
@@ -1214,6 +1329,7 @@ template cvtne_even_ph_ir() {
 }
 
 template cvtne_odd_ph_ir() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
     static for lane in 0 .. shr(operand_width(0), 5) {
@@ -1226,6 +1342,7 @@ template cvtne_odd_ph_ir() {
 }
 
 template bcstne_bf16_ir() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<16>;
     let sixteen = const 16 : bits<32>;
     let wide = zext(source) : bits<32>;
@@ -1239,6 +1356,7 @@ template bcstne_bf16_ir() {
 }
 
 template bcstne_ph_ir() {
+    expand avx_require_state(0);
     let source = read operand 1 : bits<16>;
     let f32 = fp_convert(source) from bits<16> to bits<32>;
     let result = const 0 : bits<operand_width(0)>;
@@ -1257,7 +1375,10 @@ program VSM3MSG2 route "VSM3MSG2" = sm3_msg2();
 program VSM3RNDS2 route "VSM3RNDS2" = sm3_rnds2();
 program VSM4KEY4 route "VSM4KEY4" = sm4_key4();
 program VSM4RNDS4 route "VSM4RNDS4" = sm4_rnds4();
-program VCVTNEPS2BF16 route "VCVTNEPS2BF16" = cvtneps2bf16();
+program VCVTNEPS2BF16 route "VCVTNEPS2BF16" = cvtneps2bf16(0);
+program VCVTNEPS2BF16_EVEX route "VCVTNEPS2BF16.evex" = cvtneps2bf16(1);
+program VCVTNE2PS2BF16 route "VCVTNE2PS2BF16" = cvtne2ps2bf16();
+program VDPBF16PS route "VDPBF16PS" = dpbf16ps();
 program VCVTNEOPH2PS route "VCVTNEOPH2PS" = cvtne_mem_to_ps();
 program VCVTNEEPH2PS route "VCVTNEEPH2PS" = cvtne_mem_to_ps();
 program VCVTNEEBF162PS route "VCVTNEEBF162PS" = cvtne_mem_to_ps();
@@ -1272,7 +1393,8 @@ program VSM3MSG2_IR route "VSM3MSG2.ir" = sm3_msg2_ir();
 program VSM3RNDS2_IR route "VSM3RNDS2.ir" = sm3_rnds2_ir();
 program VSM4KEY4_IR route "VSM4KEY4.ir" = sm4_key4_ir();
 program VSM4RNDS4_IR route "VSM4RNDS4.ir" = sm4_rnds4_ir();
-program VCVTNEPS2BF16_IR route "VCVTNEPS2BF16.ir" = cvtneps2bf16_ir();
+program VCVTNEPS2BF16_IR route "VCVTNEPS2BF16.ir" = cvtneps2bf16_ir(0);
+program VCVTNEPS2BF16_EVEX_IR route "VCVTNEPS2BF16.evex.ir" = cvtneps2bf16_ir(1);
 program VCVTNEOPH2PS_IR route "VCVTNEOPH2PS.ir" = cvtne_odd_ph_ir();
 program VCVTNEEPH2PS_IR route "VCVTNEEPH2PS.ir" = cvtne_even_ph_ir();
 program VCVTNEEBF162PS_IR route "VCVTNEEBF162PS.ir" = cvtne_even_bf16_ir();
@@ -1508,7 +1630,91 @@ form VBCSTNEBF162PS_YMM_M16 for VBCSTNEBF162PS {
     operand 0 write reg vector : bits<256>;
     operand 1 read mem any : bits<16>;
 }
-form EVEX_VCVTNEPS2BF16_XMM_K1Z_XMMM128B32 for VCVTNEPS2BF16 {
+form EVEX_VCVTNE2PS2BF16_XMM_K1Z_XMM_XMMM128B32 for VCVTNE2PS2BF16 {
+    decoder "EVEX_Vcvtne2ps2bf16_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bf16);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VCVTNE2PS2BF16_YMM_K1Z_YMM_YMMM256B32 for VCVTNE2PS2BF16 {
+    decoder "EVEX_Vcvtne2ps2bf16_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bf16);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VCVTNE2PS2BF16_ZMM_K1Z_ZMM_ZMMM512B32 for VCVTNE2PS2BF16 {
+    decoder "EVEX_Vcvtne2ps2bf16_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512bf16);
+    lowering vector_fp;
+    operand 0 write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VDPBF16PS_XMM_K1Z_XMM_XMMM128B32 for VDPBF16PS {
+    decoder "EVEX_Vdpbf16ps_xmm_k1z_xmm_xmmm128b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bf16);
+    lowering vector_fp;
+    operand 0 read_write reg vector : bits<128>;
+    operand 1 read reg vector : bits<128>;
+    operand 2 read rm vector : bits<128>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VDPBF16PS_YMM_K1Z_YMM_YMMM256B32 for VDPBF16PS {
+    decoder "EVEX_Vdpbf16ps_ymm_k1z_ymm_ymmm256b32";
+    family evex;
+    modes(32, 64);
+    features(avx512vl, avx512bf16);
+    lowering vector_fp;
+    operand 0 read_write reg vector : bits<256>;
+    operand 1 read reg vector : bits<256>;
+    operand 2 read rm vector : bits<256>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VDPBF16PS_ZMM_K1Z_ZMM_ZMMM512B32 for VDPBF16PS {
+    decoder "EVEX_Vdpbf16ps_zmm_k1z_zmm_zmmm512b32";
+    family evex;
+    modes(32, 64);
+    features(avx512f, avx512bf16);
+    lowering vector_fp;
+    operand 0 read_write reg vector : bits<512>;
+    operand 1 read reg vector : bits<512>;
+    operand 2 read rm vector : bits<512>;
+    mask operand 0 : bits<64> zeroing optional;
+    evex_b broadcast operand 2 bits<32> optional;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+}
+form EVEX_VCVTNEPS2BF16_XMM_K1Z_XMMM128B32 for VCVTNEPS2BF16_EVEX {
     decoder "EVEX_Vcvtneps2bf16_xmm_k1z_xmmm128b32";
     family evex;
     modes(32, 64);
@@ -1521,7 +1727,7 @@ form EVEX_VCVTNEPS2BF16_XMM_K1Z_XMMM128B32 for VCVTNEPS2BF16 {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
 }
-form EVEX_VCVTNEPS2BF16_XMM_K1Z_YMMM256B32 for VCVTNEPS2BF16 {
+form EVEX_VCVTNEPS2BF16_XMM_K1Z_YMMM256B32 for VCVTNEPS2BF16_EVEX {
     decoder "EVEX_Vcvtneps2bf16_xmm_k1z_ymmm256b32";
     family evex;
     modes(32, 64);
@@ -1534,7 +1740,7 @@ form EVEX_VCVTNEPS2BF16_XMM_K1Z_YMMM256B32 for VCVTNEPS2BF16 {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
 }
-form EVEX_VCVTNEPS2BF16_YMM_K1Z_ZMMM512B32 for VCVTNEPS2BF16 {
+form EVEX_VCVTNEPS2BF16_YMM_K1Z_ZMMM512B32 for VCVTNEPS2BF16_EVEX {
     decoder "EVEX_Vcvtneps2bf16_ymm_k1z_zmmm512b32";
     family evex;
     modes(32, 64);

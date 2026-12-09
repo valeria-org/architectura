@@ -14,6 +14,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::CmpOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -346,11 +348,12 @@ fn pack_avx(request: PackAvxShape) -> String {
 
 #[test]
 fn pack_sse_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/pack_sse.asem"))
-        .expect("read pack_sse.asem");
-    let generated = architectura_lang::compile_to_rust("pack_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("pack_sse.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/pack_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read pack_sse.asem");
+    let loader = architectura_lang::FileLoader::new("pack_sse.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("pack_sse.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("pack_sse.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -359,11 +362,9 @@ fn pack_sse_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_packed_narrowing_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/pack_sse.asem"))
-        .expect("read pack_sse.asem");
-    let unit = architectura_lang::compile("pack_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("pack_sse.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/pack_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read pack_sse.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, expected) in [
         (
@@ -438,7 +439,7 @@ fn each_route_is_the_exact_packed_narrowing_structure() {
             }),
         ),
         (
-            "VPACKSSDW",
+            "VPACKSSDW.evex",
             pack_avx(PackAvxShape {
                 in_eb: 32,
                 out_eb: 16,
@@ -468,7 +469,7 @@ fn each_route_is_the_exact_packed_narrowing_structure() {
             }),
         ),
         (
-            "VPACKUSDW",
+            "VPACKUSDW.evex",
             pack_avx(PackAvxShape {
                 in_eb: 32,
                 out_eb: 16,
@@ -494,5 +495,5 @@ fn each_route_is_the_exact_packed_narrowing_structure() {
             "{route} is not the expected packed narrowing stream"
         );
     }
-    assert_eq!(unit.programs.len(), 8);
+    assert_eq!(unit.programs.len(), 12);
 }

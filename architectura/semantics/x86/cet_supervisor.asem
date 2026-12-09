@@ -1,20 +1,21 @@
 language asem 1.0;
 module x86.cet_supervisor;
+import "apx_activation.asem";
+import "privilege.asem";
 import "registers.asem";
+import "segmentation_arch.asem";
 
 // CET shadow-stack management outside the RDSSP/INCSSP/RSTORSSP core.
 //
 // The shadow-stack page type, the supervisor-token format (busy bit 0,
-// address check), IA32_PL0_SSP, and the CPL/enable checks are not neutral
-// machine state, so each instruction keeps one structured boundary; the decoded
+// address check), and the CPL/enable checks belong to the machine service,
+// so each instruction keeps one structured boundary. The decoded
 // addresses, the stored values, the access widths, the SSP update, and the
 // status flags are explicit.
 //
-// WRSS/WRUSS are ordinary-width little-endian writes whose only difference
-// from MOV is the access type: the target must be a shadow-stack page
-// (supervisor for WRSS at CPL 0, user for WRUSS), otherwise #PF. The write
-// event keeps address, data, and width exact; the page-type requirement is the
-// #PF the descriptor names.
+// WRSS uses the shadow-stack permissions for the current CPL. WRUSS executes
+// at CPL 0 with user shadow-stack permissions. The machine service performs
+// the corresponding translation and store.
 
 // SETSSBSY (CPL 0): the supervisor shadow-stack token at IA32_PL0_SSP is
 // checked and marked busy with a locked 8-byte exchange (#CP on an invalid
@@ -26,7 +27,7 @@ opaque intrinsic setssbsy_state {
     reason: external_environment;
     inputs: ();
     outputs: (value unknown);
-    registers: ();
+    registers: (register(IA32_PL0_SSP) : bits<64> read, register(SHSTK_ENABLED) : bits<1> read);
     memory: events {
         event compare_exchange {
             address: output(0);
@@ -51,7 +52,7 @@ opaque intrinsic setssbsy_state {
         coverage: opaque_dataflow;
         determinism: unknown;
         choice_kinds: ();
-        facets: (external, ordering, memory, faults);
+        facets: (external, ordering, registers, memory, faults);
         approximation: unknown;
         evidence: (none);
         reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
@@ -267,6 +268,51 @@ opaque intrinsic wrussq_state {
     };
 }
 
+// The provider performs one naturally aligned shadow-stack store of the
+// supplied 32- or 64-bit value. The predicate selects user paging permissions
+// and a user shadow-stack page; otherwise supervisor permissions and page
+// type apply. Paging, including a shadow-stack page fault, belongs here.
+opaque intrinsic apx_shadow_stack_store {
+    identity: "x86.apx.shadow_stack.store";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address, memory_data, predicate);
+    outputs: ();
+    registers: ();
+    memory: events {
+        event write {
+            address: input(0);
+            data: (input(1));
+            result: none;
+            address_space: data;
+            address_width: exact(64);
+            data_width: range(32, 64);
+            endian: little;
+            class: stack;
+            volatility: address_dependent;
+            ordering: unordered;
+            atomicity: non_atomic;
+            may_fault: may_fault;
+        }
+    };
+    faults: may {
+        fault "#GP" trigger privileged class fault condition none;
+        fault "#PF" trigger page class fault condition none;
+    };
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
 template setssbsy() {
     opaque (new_ssp) = setssbsy_state() : bits<64>;
     write reg SSP <- new_ssp : bits<64>;
@@ -319,12 +365,51 @@ template wrussq() {
     finish fallthrough;
 }
 
+// Intel APX rev. 9 §§4.2.6–7 and 6.71–74, SDM WRSS/WRUSS, and Bochs CET.
+template apx_shadow_store(width: width, user_only: width) {
+    expand require_apx();
+    let cr4 = read reg CR4 : bits<64>;
+    let cet_disabled = unop not(cr4[CR4.CET]) : bits<1>;
+    fault UD when cet_disabled;
+    expand current_privilege() -> (cpl);
+    static if user_only {
+        let not_ring0 = cmp ne(cpl, (const 0 : bits<16>));
+        fault PRIVILEGE_VIOLATION when not_ring0 code (const 0 : bits<32>);
+        let user = const 1 : bits<1>;
+    } else {
+        let user = cmp eq(cpl, (const 3 : bits<16>));
+        let user_control = read reg IA32_U_CET : bits<64>;
+        let supervisor_control = read reg IA32_S_CET : bits<64>;
+        let control = select(user, user_control, supervisor_control);
+        let enabled = binop and(control[IA32_U_CET.SH_STK_EN], control[IA32_U_CET.WR_SHSTK_EN]) : bits<1>;
+        let disabled = unop not(enabled) : bits<1>;
+        fault UD when disabled;
+    }
+    expand long_linear_operand(0) -> (raw_address);
+    expand mask_data_linear_address(raw_address) -> (address);
+    let code = const 0 : bits<32>;
+    // The SDM operation and Bochs require 8-byte alignment for Q forms.
+    let offset = binop and(address, (const sub(div(width, 8), 1) : bits<64>)) : bits<64>;
+    let misaligned = cmp ne(offset, (const 0 : bits<64>));
+    fault GP_UNALIGNED when misaligned code code;
+    expand non_canonical(address) -> (noncanonical);
+    // The APX WRSS and WRUSS exception classes specify #GP(0).
+    fault GP when noncanonical code code;
+    let value = read operand 1 : bits<width>;
+    opaque () = apx_shadow_stack_store(address, value, user) : bits<1>;
+    finish fallthrough;
+}
+
 program SETSSBSY route "SETSSBSY" = setssbsy();
 program CLRSSBSY route "CLRSSBSY" = clrssbsy();
 program WRSSD route "WRSSD" = wrssd();
 program WRSSQ route "WRSSQ" = wrssq();
 program WRUSSD route "WRUSSD" = wrussd();
 program WRUSSQ route "WRUSSQ" = wrussq();
+program APX_WRSSD route "APX_WRSSD" = apx_shadow_store(32, 0);
+program APX_WRSSQ route "APX_WRSSQ" = apx_shadow_store(64, 0);
+program APX_WRUSSD route "APX_WRUSSD" = apx_shadow_store(32, 1);
+program APX_WRUSSQ route "APX_WRUSSQ" = apx_shadow_store(64, 1);
 
 // SETSSBSY marks the supervisor token at IA32_PL0_SSP busy with a locked 8-byte
 // exchange and loads SSP from IA32_PL0_SSP.
@@ -404,4 +489,80 @@ form WRSSQ_M64_R64 for WRSSQ {
     operand 1 read reg gpr : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
     address operand 0 memory sizes(16, 32, 64) override optional;
+}
+
+form APX_WRSSD_M32_R32 for APX_WRSSD {
+    decoder "APX_WRSSD_M32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cet_ss);
+    lowering native;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "IA32_U_CET" reg read system : bits<64>;
+    implicit "IA32_S_CET" reg read system : bits<64>;
+}
+
+form APX_WRSSQ_M64_R64 for APX_WRSSQ {
+    decoder "APX_WRSSQ_M64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cet_ss);
+    lowering native;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "IA32_U_CET" reg read system : bits<64>;
+    implicit "IA32_S_CET" reg read system : bits<64>;
+}
+
+form APX_WRUSSD_M32_R32 for APX_WRUSSD {
+    decoder "APX_WRUSSD_M32_R32";
+    family evex;
+    modes(64);
+    features(apx_f, cet_ss);
+    lowering native;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg gpr : bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+
+form APX_WRUSSQ_M64_R64 for APX_WRUSSQ {
+    decoder "APX_WRUSSQ_M64_R64";
+    family evex;
+    modes(64);
+    features(apx_f, cet_ss);
+    lowering native;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
 }

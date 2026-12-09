@@ -2,6 +2,7 @@ language asem 1.0;
 module x86.x87_state_image;
 import "registers.asem";
 import "choices.asem";
+import "x87_activation.asem";
 
 // The x87 and x87/SSE state images: the default lift of FNSTENV/FSTENV,
 // FNSAVE/FSAVE, FLDENV/FRSTOR, FXSAVE/FXSAVE64 and FXRSTOR/FXRSTOR64.
@@ -46,6 +47,8 @@ import "choices.asem";
 //   width (`FPU_POINTER_BITS`) as it does FIP.
 // - 8913: FXSAVE can report zero FOP, FIP and FDP with FSW.ES clear.
 //   The internal pointer state remains available to FNSTENV.
+// - 8914: Some AMD CPUs update the x87 error pointers on FXRSTOR only when
+//   the restored FSW.ES is set.
 // FIP/FDP bits above the captured precision (`FPU_POINTER_KNOWN_BITS`) were
 // recorded outside the model and are stored as unspecified choices. The
 // 16-bit protected-mode environment has no FOP field: FLDENV/FRSTOR of it
@@ -58,30 +61,16 @@ import "choices.asem";
 // reported by FXSAVE (bits 15:0 and AMD's MXCSR.MM, bit 17) and used to
 // validate the restored MXCSR (#GP). FSTENV/FSAVE and
 // FLDENV/FRSTOR are waiting instructions and first deliver a pending unmasked
-// x87 exception as #MF. CPU/OS activation (#NM, #UD), segment limits under
-// the flat model and memory-fault priority remain the external fault facet.
+// x87 exception as #MF. FXSR availability (#UD), segment limits under the
+// flat model and memory-fault priority remain the external fault facet.
 // Route selection (`archsem_x86::x87_projection::state_image_route`) picks the
-// layout route and refuses the forms whose address shape is not modelled (a
-// `67` override or 32-bit base/index in 64-bit mode, LOCK).
+// layout route. In 64-bit mode with address-size override, the image base is
+// a 32-bit effective offset that is zero-extended before segment translation.
+// An image crossing the 4 GiB offset boundary is outside the modeled domain.
 
 register FPU_RESTORE_SSE = system 591;
 
 // ───────────────────────────── shared pieces ─────────────────────────────
-
-// A waiting instruction first delivers a pending unmasked x87 exception (an
-// FSW exception flag whose FCW mask bit is clear) as #MF.
-fragment pending_mf() {
-    let cw = read reg FPCW : bits<16>;
-    let sw = read reg FPSW : bits<16>;
-    let ones = const 65535 : bits<16>;
-    let unmasked = binop xor(cw, ones) : bits<16>;
-    let pending = binop and(sw, unmasked) : bits<16>;
-    let flags = const 63 : bits<16>;
-    let pending = binop and(pending, flags) : bits<16>;
-    let zero = const 0 : bits<16>;
-    let raise = cmp ne(pending, zero);
-    fault MF when raise;
-}
 
 // The run-time image format of the `.seg` routes: the real-address-mode
 // layout when CR0.PE is clear or EFLAGS.VM is set, else the protected-mode
@@ -114,6 +103,20 @@ fragment layout_guard() -> (is_real, is_prot) {
 fragment image_byte(base: value, at: const) -> (addr) {
     let offset = const at : bits<guest_addr_width>;
     let addr = binop add(base, offset) : bits<guest_addr_width>;
+}
+
+// QEMU treats the image as contiguous after effective-address calculation.
+// Bochs wraps individual field offsets at the address size. The Intel and
+// AMD manuals specify the address calculation and image layout, leaving the
+// behavior at this boundary unresolved. Check the offset before FS/GS bases.
+fragment require_address_size_extent(bytes: const) {
+    static if check_addr32 {
+        let offset = effective_offset operand 0;
+        let offset32 = vec_resize unsigned(offset) from(addr_width) lanes(32, 1);
+        let last_base = const sub(0x1_0000_0000, bytes) : bits<32>;
+        let contained = cmp ule(offset32, last_base);
+        require contained "x87 state image crosses the 32-bit effective-address boundary";
+    }
 }
 
 // A `w`-bit image field. In a `.seg` route the field belongs to one of the two
@@ -578,16 +581,15 @@ fragment restored_real_pointers(base: value, guard: value) -> (ip, cs, opcode, d
 //
 // `wide`: 32-bit image; `registers`: FNSAVE; `real`: real-address-mode layout
 // (flat model); `seg`: both layouts at run time (architectural model);
-// `waits`: FSTENV/FSAVE.
-template store_environment(wide: width, registers: width, real: width, seg: width, waits: width)
+// `waits`: FSTENV/FSAVE. `check_addr32`: the long-mode 32-bit address variant.
+template store_environment(wide: width, registers: width, real: width, seg: width, waits: width, check_addr32: width)
         @fidelity(exact, reasons(missing_fault_detail)) {
-    static if waits {
-        expand pending_mf();
-    }
+    expand x87_prepare_control(waits);
     let fill = choose ENVIRONMENT_RESERVED_FILL;
     let deprecated = choose FCS_FDS_DEPRECATED;
     expand layout_guard() -> (is_real, is_prot);
     let base = operand_guest_base operand 0 bytes(add(mul(14, add(wide, 1)), mul(80, registers))) write : bits<guest_addr_width>;
+    expand require_address_size_extent(add(mul(14, add(wide, 1)), mul(80, registers)));
 
     let cw = read reg FPCW : bits<16>;
     let top = read reg X87_TOP : bits<3>;
@@ -722,11 +724,13 @@ template store_environment(wide: width, registers: width, real: width, seg: widt
 // physical register (TOP + i) mod 8 under the restored TOP. All image reads,
 // including the probes of the 32-bit image's reserved halves, precede the
 // first architectural write.
-template load_environment(wide: width, registers: width, real: width, seg: width)
+template load_environment(wide: width, registers: width, real: width, seg: width, check_addr32: width)
         @fidelity(exact, reasons(missing_fault_detail)) {
-    expand pending_mf();
+    expand x87_require_device();
+    expand x87_pending_exception();
     expand layout_guard() -> (is_real, is_prot);
     let base = operand_guest_base operand 0 bytes(add(mul(14, add(wide, 1)), mul(80, registers))) read : bits<guest_addr_width>;
+    expand require_address_size_extent(add(mul(14, add(wide, 1)), mul(80, registers)));
 
     expand image_byte(base, 0) -> (cw_at);
     let cw_image = load(cw_at) : bits<16>;
@@ -864,7 +868,8 @@ fragment fx_xmm_enabled(transfer_sse: bits<1>) -> (transfer_xmm) {
     }
 }
 
-template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
+template fx_save(rex: width, check_addr32: width) @fidelity(exact, reasons(missing_fault_detail)) {
+    expand x87_require_device();
     let deprecated = choose FCS_FDS_DEPRECATED;
     let reserved = choose FXSAVE_RESERVED;
     let header = trunc(reserved) : bits<1>;
@@ -900,6 +905,7 @@ template fx_save(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
     let misaligned = cmp ne(misalignment, aligned_offset);
     fault GP_UNALIGNED when misaligned;
     let base = operand_guest_base operand 0 bytes(512) write : bits<guest_addr_width>;
+    expand require_address_size_extent(512);
 
     let cw = read reg FPCW : bits<16>;
     let top = read reg X87_TOP : bits<3>;
@@ -1069,7 +1075,8 @@ fragment fx_save_probes(base: value) {
     }
 }
 
-template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) {
+template fx_restore(rex: width, check_addr32: width) @fidelity(exact, reasons(missing_fault_detail)) {
+    expand x87_require_device();
     let first = operand_guest_base operand 0 bytes(4) read : bits<guest_addr_width>;
     let alignment = const 15 : bits<guest_addr_width>;
     let misalignment = binop and(first, alignment) : bits<guest_addr_width>;
@@ -1077,6 +1084,7 @@ template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) 
     let misaligned = cmp ne(misalignment, aligned_offset);
     fault GP_UNALIGNED when misaligned;
     let base = operand_guest_base operand 0 bytes(512) read : bits<guest_addr_width>;
+    expand require_address_size_extent(512);
 
     // MXCSR is validated against the CPU's mask before anything else is read:
     // bits 15:0 plus AMD's MXCSR.MM (bit 17), each only where the mask admits
@@ -1245,13 +1253,19 @@ template fx_restore(rex: width) @fidelity(exact, reasons(missing_fault_detail)) 
     let old_mxcsr = read reg MXCSR : bits<32>;
     let mxcsr = select(restore_mxcsr, mxcsr, old_mxcsr);
     write reg MXCSR <- mxcsr : bits<32>;
-    write reg FPU_IP <- ip : bits<64>;
-    write reg FPU_DP <- dp : bits<64>;
-    write reg FPU_OP <- opcode : bits<16>;
-    write reg FPU_CS <- cs : bits<16>;
-    write reg FPU_DS <- ds : bits<16>;
-    let all_known = const 64 : bits<8>;
-    write reg FPU_POINTER_KNOWN_BITS <- all_known : bits<8>;
+    // AMD APM Vol. 5 FXRSTOR uses ES recomputed from the restored FCW and FSW.
+    let exception_only = choose FXRSTOR_POINTERS_ON_EXCEPTION_ONLY;
+    let always_restore = unop not(exception_only) : bits<1>;
+    let restore_pointers = binop or(always_restore, sw[7:7]) : bits<1>;
+    when restore_pointers {
+        write reg FPU_IP <- ip : bits<64>;
+        write reg FPU_DP <- dp : bits<64>;
+        write reg FPU_OP <- opcode : bits<16>;
+        write reg FPU_CS <- cs : bits<16>;
+        write reg FPU_DS <- ds : bits<16>;
+        let all_known = const 64 : bits<8>;
+        write reg FPU_POINTER_KNOWN_BITS <- all_known : bits<8>;
+    }
     finish fallthrough;
 }
 
@@ -1307,46 +1321,64 @@ fragment fx_restore_probes(base: value) {
 
 // ───────────────────────────── routes ─────────────────────────────
 
-program FNSTENV_M14_PROT route "FNSTENV.m14.prot" = store_environment(0, 0, 0, 0, 0);
-program FNSTENV_M14_REAL route "FNSTENV.m14.real" = store_environment(0, 0, 1, 0, 0);
-program FNSTENV_M14_SEG route "FNSTENV.m14.seg" = store_environment(0, 0, 0, 1, 0);
-program FNSTENV_M28_PROT route "FNSTENV.m28.prot" = store_environment(1, 0, 0, 0, 0);
-program FNSTENV_M28_REAL route "FNSTENV.m28.real" = store_environment(1, 0, 1, 0, 0);
-program FNSTENV_M28_SEG route "FNSTENV.m28.seg" = store_environment(1, 0, 0, 1, 0);
-program FSTENV_M14_PROT route "FSTENV.m14.prot" = store_environment(0, 0, 0, 0, 1);
-program FSTENV_M14_REAL route "FSTENV.m14.real" = store_environment(0, 0, 1, 0, 1);
-program FSTENV_M14_SEG route "FSTENV.m14.seg" = store_environment(0, 0, 0, 1, 1);
-program FSTENV_M28_PROT route "FSTENV.m28.prot" = store_environment(1, 0, 0, 0, 1);
-program FSTENV_M28_REAL route "FSTENV.m28.real" = store_environment(1, 0, 1, 0, 1);
-program FSTENV_M28_SEG route "FSTENV.m28.seg" = store_environment(1, 0, 0, 1, 1);
-program FNSAVE_M94_PROT route "FNSAVE.m94.prot" = store_environment(0, 1, 0, 0, 0);
-program FNSAVE_M94_REAL route "FNSAVE.m94.real" = store_environment(0, 1, 1, 0, 0);
-program FNSAVE_M94_SEG route "FNSAVE.m94.seg" = store_environment(0, 1, 0, 1, 0);
-program FNSAVE_M108_PROT route "FNSAVE.m108.prot" = store_environment(1, 1, 0, 0, 0);
-program FNSAVE_M108_REAL route "FNSAVE.m108.real" = store_environment(1, 1, 1, 0, 0);
-program FNSAVE_M108_SEG route "FNSAVE.m108.seg" = store_environment(1, 1, 0, 1, 0);
-program FSAVE_M94_PROT route "FSAVE.m94.prot" = store_environment(0, 1, 0, 0, 1);
-program FSAVE_M94_REAL route "FSAVE.m94.real" = store_environment(0, 1, 1, 0, 1);
-program FSAVE_M94_SEG route "FSAVE.m94.seg" = store_environment(0, 1, 0, 1, 1);
-program FSAVE_M108_PROT route "FSAVE.m108.prot" = store_environment(1, 1, 0, 0, 1);
-program FSAVE_M108_REAL route "FSAVE.m108.real" = store_environment(1, 1, 1, 0, 1);
-program FSAVE_M108_SEG route "FSAVE.m108.seg" = store_environment(1, 1, 0, 1, 1);
-program FLDENV_M14_PROT route "FLDENV.m14.prot" = load_environment(0, 0, 0, 0);
-program FLDENV_M14_REAL route "FLDENV.m14.real" = load_environment(0, 0, 1, 0);
-program FLDENV_M14_SEG route "FLDENV.m14.seg" = load_environment(0, 0, 0, 1);
-program FLDENV_M28_PROT route "FLDENV.m28.prot" = load_environment(1, 0, 0, 0);
-program FLDENV_M28_REAL route "FLDENV.m28.real" = load_environment(1, 0, 1, 0);
-program FLDENV_M28_SEG route "FLDENV.m28.seg" = load_environment(1, 0, 0, 1);
-program FRSTOR_M94_PROT route "FRSTOR.m94.prot" = load_environment(0, 1, 0, 0);
-program FRSTOR_M94_REAL route "FRSTOR.m94.real" = load_environment(0, 1, 1, 0);
-program FRSTOR_M94_SEG route "FRSTOR.m94.seg" = load_environment(0, 1, 0, 1);
-program FRSTOR_M108_PROT route "FRSTOR.m108.prot" = load_environment(1, 1, 0, 0);
-program FRSTOR_M108_REAL route "FRSTOR.m108.real" = load_environment(1, 1, 1, 0);
-program FRSTOR_M108_SEG route "FRSTOR.m108.seg" = load_environment(1, 1, 0, 1);
-program FXSAVE route "FXSAVE" = fx_save(0);
-program FXSAVE64 route "FXSAVE64" = fx_save(1);
-program FXRSTOR route "FXRSTOR" = fx_restore(0);
-program FXRSTOR64 route "FXRSTOR64" = fx_restore(1);
+program FNSTENV_M14_PROT route "FNSTENV.m14.prot" = store_environment(0, 0, 0, 0, 0, 0);
+program FNSTENV_M14_REAL route "FNSTENV.m14.real" = store_environment(0, 0, 1, 0, 0, 0);
+program FNSTENV_M14_SEG route "FNSTENV.m14.seg" = store_environment(0, 0, 0, 1, 0, 0);
+program FNSTENV_M28_PROT route "FNSTENV.m28.prot" = store_environment(1, 0, 0, 0, 0, 0);
+program FNSTENV_M28_REAL route "FNSTENV.m28.real" = store_environment(1, 0, 1, 0, 0, 0);
+program FNSTENV_M28_SEG route "FNSTENV.m28.seg" = store_environment(1, 0, 0, 1, 0, 0);
+program FSTENV_M14_PROT route "FSTENV.m14.prot" = store_environment(0, 0, 0, 0, 1, 0);
+program FSTENV_M14_REAL route "FSTENV.m14.real" = store_environment(0, 0, 1, 0, 1, 0);
+program FSTENV_M14_SEG route "FSTENV.m14.seg" = store_environment(0, 0, 0, 1, 1, 0);
+program FSTENV_M28_PROT route "FSTENV.m28.prot" = store_environment(1, 0, 0, 0, 1, 0);
+program FSTENV_M28_REAL route "FSTENV.m28.real" = store_environment(1, 0, 1, 0, 1, 0);
+program FSTENV_M28_SEG route "FSTENV.m28.seg" = store_environment(1, 0, 0, 1, 1, 0);
+program FNSAVE_M94_PROT route "FNSAVE.m94.prot" = store_environment(0, 1, 0, 0, 0, 0);
+program FNSAVE_M94_REAL route "FNSAVE.m94.real" = store_environment(0, 1, 1, 0, 0, 0);
+program FNSAVE_M94_SEG route "FNSAVE.m94.seg" = store_environment(0, 1, 0, 1, 0, 0);
+program FNSAVE_M108_PROT route "FNSAVE.m108.prot" = store_environment(1, 1, 0, 0, 0, 0);
+program FNSAVE_M108_REAL route "FNSAVE.m108.real" = store_environment(1, 1, 1, 0, 0, 0);
+program FNSAVE_M108_SEG route "FNSAVE.m108.seg" = store_environment(1, 1, 0, 1, 0, 0);
+program FSAVE_M94_PROT route "FSAVE.m94.prot" = store_environment(0, 1, 0, 0, 1, 0);
+program FSAVE_M94_REAL route "FSAVE.m94.real" = store_environment(0, 1, 1, 0, 1, 0);
+program FSAVE_M94_SEG route "FSAVE.m94.seg" = store_environment(0, 1, 0, 1, 1, 0);
+program FSAVE_M108_PROT route "FSAVE.m108.prot" = store_environment(1, 1, 0, 0, 1, 0);
+program FSAVE_M108_REAL route "FSAVE.m108.real" = store_environment(1, 1, 1, 0, 1, 0);
+program FSAVE_M108_SEG route "FSAVE.m108.seg" = store_environment(1, 1, 0, 1, 1, 0);
+program FLDENV_M14_PROT route "FLDENV.m14.prot" = load_environment(0, 0, 0, 0, 0);
+program FLDENV_M14_REAL route "FLDENV.m14.real" = load_environment(0, 0, 1, 0, 0);
+program FLDENV_M14_SEG route "FLDENV.m14.seg" = load_environment(0, 0, 0, 1, 0);
+program FLDENV_M28_PROT route "FLDENV.m28.prot" = load_environment(1, 0, 0, 0, 0);
+program FLDENV_M28_REAL route "FLDENV.m28.real" = load_environment(1, 0, 1, 0, 0);
+program FLDENV_M28_SEG route "FLDENV.m28.seg" = load_environment(1, 0, 0, 1, 0);
+program FRSTOR_M94_PROT route "FRSTOR.m94.prot" = load_environment(0, 1, 0, 0, 0);
+program FRSTOR_M94_REAL route "FRSTOR.m94.real" = load_environment(0, 1, 1, 0, 0);
+program FRSTOR_M94_SEG route "FRSTOR.m94.seg" = load_environment(0, 1, 0, 1, 0);
+program FRSTOR_M108_PROT route "FRSTOR.m108.prot" = load_environment(1, 1, 0, 0, 0);
+program FRSTOR_M108_REAL route "FRSTOR.m108.real" = load_environment(1, 1, 1, 0, 0);
+program FRSTOR_M108_SEG route "FRSTOR.m108.seg" = load_environment(1, 1, 0, 1, 0);
+program FXSAVE route "FXSAVE" = fx_save(0, 0);
+program FXSAVE64 route "FXSAVE64" = fx_save(1, 0);
+program FXRSTOR route "FXRSTOR" = fx_restore(0, 0);
+program FXRSTOR64 route "FXRSTOR64" = fx_restore(1, 0);
+
+// 64-bit code uses the protected layout even with a 32-bit effective address.
+program FNSTENV_M14_ADDR32 route "FNSTENV.m14.addr32" = store_environment(0, 0, 0, 0, 0, 1);
+program FNSTENV_M28_ADDR32 route "FNSTENV.m28.addr32" = store_environment(1, 0, 0, 0, 0, 1);
+program FSTENV_M14_ADDR32 route "FSTENV.m14.addr32" = store_environment(0, 0, 0, 0, 1, 1);
+program FSTENV_M28_ADDR32 route "FSTENV.m28.addr32" = store_environment(1, 0, 0, 0, 1, 1);
+program FNSAVE_M94_ADDR32 route "FNSAVE.m94.addr32" = store_environment(0, 1, 0, 0, 0, 1);
+program FNSAVE_M108_ADDR32 route "FNSAVE.m108.addr32" = store_environment(1, 1, 0, 0, 0, 1);
+program FSAVE_M94_ADDR32 route "FSAVE.m94.addr32" = store_environment(0, 1, 0, 0, 1, 1);
+program FSAVE_M108_ADDR32 route "FSAVE.m108.addr32" = store_environment(1, 1, 0, 0, 1, 1);
+program FLDENV_M14_ADDR32 route "FLDENV.m14.addr32" = load_environment(0, 0, 0, 0, 1);
+program FLDENV_M28_ADDR32 route "FLDENV.m28.addr32" = load_environment(1, 0, 0, 0, 1);
+program FRSTOR_M94_ADDR32 route "FRSTOR.m94.addr32" = load_environment(0, 1, 0, 0, 1);
+program FRSTOR_M108_ADDR32 route "FRSTOR.m108.addr32" = load_environment(1, 1, 0, 0, 1);
+program FXSAVE_ADDR32 route "FXSAVE.addr32" = fx_save(0, 1);
+program FXSAVE64_ADDR32 route "FXSAVE64.addr32" = fx_save(1, 1);
+program FXRSTOR_ADDR32 route "FXRSTOR.addr32" = fx_restore(0, 1);
+program FXRSTOR64_ADDR32 route "FXRSTOR64.addr32" = fx_restore(1, 1);
 
 // ---------------------------------------------------------------------------
 // Decoder forms
@@ -1362,6 +1394,7 @@ form FNSTENV_M14BYTE for FNSTENV_M14_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<112>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1374,6 +1407,7 @@ form FNSTENV_M28BYTE for FNSTENV_M28_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<224>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1386,6 +1420,7 @@ form FSTENV_M14BYTE for FSTENV_M14_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<112>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1398,6 +1433,7 @@ form FSTENV_M28BYTE for FSTENV_M28_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<224>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1410,6 +1446,7 @@ form FLDENV_M14BYTE for FLDENV_M14_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<112>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1422,6 +1459,7 @@ form FLDENV_M28BYTE for FLDENV_M28_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<224>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1434,6 +1472,7 @@ form FNSAVE_M94BYTE for FNSAVE_M94_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<752>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1447,6 +1486,7 @@ form FNSAVE_M108BYTE for FNSAVE_M108_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<864>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1460,6 +1500,7 @@ form FSAVE_M94BYTE for FSAVE_M94_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<752>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1473,6 +1514,7 @@ form FSAVE_M108BYTE for FSAVE_M108_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<864>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1486,6 +1528,7 @@ form FRSTOR_M94BYTE for FRSTOR_M94_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<752>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1499,6 +1542,7 @@ form FRSTOR_M108BYTE for FRSTOR_M108_PROT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<864>;
     implicit "FPCW" reg read_write x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -1513,6 +1557,7 @@ form FXSAVE_M512BYTE for FXSAVE {
     modes(16, 32, 64);
     features(fxsr);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<4096>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read x87 : bits<16>;
@@ -1529,6 +1574,7 @@ form FXSAVE64_M512BYTE for FXSAVE64 {
     modes(64);
     features(fxsr);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<4096>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read x87 : bits<16>;
@@ -1545,6 +1591,7 @@ form FXRSTOR_M512BYTE for FXRSTOR {
     modes(16, 32, 64);
     features(fxsr);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<4096>;
     implicit "FPCW" reg write x87 : bits<16>;
     implicit "FPSW" reg write x87 : bits<16>;
@@ -1562,6 +1609,7 @@ form FXRSTOR64_M512BYTE for FXRSTOR64 {
     modes(64);
     features(fxsr);
     lowering x87_state_image;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 address mem any : bits<4096>;
     implicit "FPCW" reg write x87 : bits<16>;
     implicit "FPSW" reg write x87 : bits<16>;

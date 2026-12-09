@@ -954,11 +954,25 @@ pub trait InsnView {
     /// instruction's explicit operands (x86 `MOVAPS m128`, legacy-SSE `m128`
     /// sources, `XSAVE`'s 64-byte area, ...). Defaulted `None`: no
     /// requirement beyond what the program itself authors. When present, every
-    /// lifting VM entry checks the operand's address before the program's first
-    /// operation and raises [`MemoryAlignmentRequirement::fault`] when it is
-    /// misaligned (and the optional waiver bit is clear), so the fault precedes
-    /// every access and state change.
+    /// lifting VM entry checks the operand's address and raises
+    /// [`MemoryAlignmentRequirement::fault`] when it is misaligned and the
+    /// optional waiver bit is clear. The check normally precedes the program.
     fn memory_alignment(&self) -> Option<MemoryAlignmentRequirement> {
+        None
+    }
+
+    /// Check the decoder's alignment requirement at the first operation
+    /// naming its operand. This lets a semantic program check instruction
+    /// enablement before checking the address, while still checking it once
+    /// before any access to that operand.
+    fn memory_alignment_on_operand_use(&self) -> bool {
+        false
+    }
+
+    /// Number of low write-mask bits that enable the alignment check. When
+    /// present, at least one of these lanes must be active. `None` leaves the
+    /// requirement in force independently of the write mask.
+    fn memory_alignment_mask_lanes(&self) -> Option<u8> {
         None
     }
 
@@ -1163,6 +1177,12 @@ pub enum RepPrefix {
 pub trait DecodedInsn: InsnView {
     type Mnemonic: Copy + Eq + Hash + Debug;
     fn mnemonic(&self) -> Self::Mnemonic;
+
+    /// Mnemonic for instruction provenance, including decoder extensions
+    /// that have no variant in the native mnemonic type.
+    fn mnemonic_label(&self) -> String {
+        format!("{:?}", self.mnemonic())
+    }
 }
 
 /// A stateless decoder for one architecture.

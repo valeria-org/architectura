@@ -93,8 +93,8 @@ fn bits_to_lanes(value: &BitVector, elem_bits: u16) -> Vec<u64> {
         .collect()
 }
 
-/// A machine with k1, RAX and MXCSR seeded; vector registers are seeded per
-/// test at the width the instruction reads them (register cells are exact).
+/// A machine with AVX-512 enabled and k1, RAX and MXCSR initialized.
+/// Each check seeds vector registers at the width the instruction reads them.
 struct Machine {
     env: ConcreteEnvironment,
 }
@@ -114,6 +114,17 @@ impl Machine {
             BitVector::from_u64(mxcsr_value as u64, 32).unwrap(),
         )
         .unwrap();
+        for (cid, value) in [
+            (regmap::CR_BASE, 0),
+            (regmap::CR_BASE + 4, (1 << 18) | (1 << 10)), // OSXSAVE, OSXMMEXCPT
+            (regmap::XCR0, 0xe7),                         // x87 and AVX-512 state
+        ] {
+            env.set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+        }
         Self { env }
     }
 

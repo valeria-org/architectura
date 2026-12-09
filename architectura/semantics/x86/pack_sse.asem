@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.pack_sse;
+import "avx_activation.asem";
 
 // Packed narrowing with signed/unsigned saturation. These explicit programs
 // reproduce the former pack_body!, pack_sse!, and pack_avx! streams from
@@ -17,6 +18,8 @@ template pack_sse(
     upper_bound: width,
     lane_count: width
 ) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src0 = read operand 0 : bits<128>;
     let src1 = read operand 1 : bits<128>;
     let result = const 0 : bits<128>;
@@ -51,6 +54,7 @@ template pack_sse(
 }
 
 template pack_avx(
+    evex: width,
     in_eb: width,
     out_eb: width,
     log2_out_eb: width,
@@ -61,6 +65,7 @@ template pack_avx(
     lower_bound: width,
     upper_bound: width
 ) {
+    expand avx_require_state(evex);
     let src0 = read operand 1 : bits<operand_width(0)>;
     let src1 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -94,10 +99,9 @@ template pack_avx(
     finish fallthrough;
 }
 
-// EVEX VPACK{SS,US}DW admit `{1toN}`: the rm source may be one dword
-// broadcast across the lanes. The word-to-byte packs have no broadcast form
-// and keep the plain fourteen-slot `pack_avx` stream.
-template pack_avx_broadcast(
+// EVEX E4NF packs read their source even when all destination lanes are
+// masked off. The dword-to-word forms allow a scalar dword broadcast.
+template pack_evex_broadcast(
     in_eb: width,
     out_eb: width,
     log2_out_eb: width,
@@ -108,6 +112,7 @@ template pack_avx_broadcast(
     lower_bound: width,
     upper_bound: width
 ) {
+    expand avx_require_state(1);
     let src0 = read operand 1 : bits<operand_width(0)>;
     static if has_broadcast {
         let scalar = read operand 2 : bits<in_eb>;
@@ -151,10 +156,16 @@ program PACKSSDW route "PACKSSDW" = pack_sse(32, 16, 4, 3, 2, 7, -32768, 32767, 
 program PACKUSWB route "PACKUSWB" = pack_sse(16, 8, 8, 7, 3, 15, 0, 255, 16);
 program PACKUSDW route "PACKUSDW" = pack_sse(32, 16, 4, 3, 2, 7, 0, 65535, 8);
 
-program VPACKSSWB route "VPACKSSWB" = pack_avx(16, 8, 3, 8, 7, 3, 15, -128, 127);
-program VPACKSSDW route "VPACKSSDW" = pack_avx_broadcast(32, 16, 4, 4, 3, 2, 7, -32768, 32767);
-program VPACKUSWB route "VPACKUSWB" = pack_avx(16, 8, 3, 8, 7, 3, 15, 0, 255);
-program VPACKUSDW route "VPACKUSDW" = pack_avx_broadcast(32, 16, 4, 4, 3, 2, 7, 0, 65535);
+program VPACKSSWB route "VPACKSSWB" = pack_avx(0, 16, 8, 3, 8, 7, 3, 15, -128, 127);
+program VPACKSSDW route "VPACKSSDW" = pack_avx(0, 32, 16, 4, 4, 3, 2, 7, -32768, 32767);
+program VPACKUSWB route "VPACKUSWB" = pack_avx(0, 16, 8, 3, 8, 7, 3, 15, 0, 255);
+program VPACKUSDW route "VPACKUSDW" = pack_avx(0, 32, 16, 4, 4, 3, 2, 7, 0, 65535);
+
+// EVEX word-to-byte packs use E4NF.nb and read the complete vector source.
+program VPACKSSWB_EVEX route "VPACKSSWB.evex" = pack_avx(1, 16, 8, 3, 8, 7, 3, 15, -128, 127);
+program VPACKSSDW_EVEX route "VPACKSSDW.evex" = pack_evex_broadcast(32, 16, 4, 4, 3, 2, 7, -32768, 32767);
+program VPACKUSWB_EVEX route "VPACKUSWB.evex" = pack_avx(1, 16, 8, 3, 8, 7, 3, 15, 0, 255);
+program VPACKUSDW_EVEX route "VPACKUSDW.evex" = pack_evex_broadcast(32, 16, 4, 4, 3, 2, 7, 0, 65535);
 
 form PACKSSWB_XMM_XMMM128 for PACKSSWB {
     decoder "Packsswb_xmm_xmmm128";
@@ -164,6 +175,11 @@ form PACKSSWB_XMM_XMMM128 for PACKSSWB {
     lowering packed_narrow;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form PACKSSDW_XMM_XMMM128 for PACKSSDW {
     decoder "Packssdw_xmm_xmmm128";
@@ -173,6 +189,11 @@ form PACKSSDW_XMM_XMMM128 for PACKSSDW {
     lowering packed_narrow;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form PACKUSWB_XMM_XMMM128 for PACKUSWB {
     decoder "Packuswb_xmm_xmmm128";
@@ -182,6 +203,11 @@ form PACKUSWB_XMM_XMMM128 for PACKUSWB {
     lowering packed_narrow;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form PACKUSDW_XMM_XMMM128 for PACKUSDW {
     decoder "Packusdw_xmm_xmmm128";
@@ -191,6 +217,11 @@ form PACKUSDW_XMM_XMMM128 for PACKUSDW {
     lowering packed_narrow;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
 }
 form VPACKSSWB_XMM_XMM_XMMM128 for VPACKSSWB {
     decoder "VEX_Vpacksswb_xmm_xmm_xmmm128";
@@ -201,6 +232,12 @@ form VPACKSSWB_XMM_XMM_XMMM128 for VPACKSSWB {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPACKSSWB_YMM_YMM_YMMM256 for VPACKSSWB {
     decoder "VEX_Vpacksswb_ymm_ymm_ymmm256";
@@ -211,8 +248,14 @@ form VPACKSSWB_YMM_YMM_YMMM256 for VPACKSSWB {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKSSWB_XMM_K1Z_XMM_XMMM128 for VPACKSSWB {
+form VPACKSSWB_XMM_K1Z_XMM_XMMM128 for VPACKSSWB_EVEX {
     decoder "EVEX_Vpacksswb_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -224,8 +267,12 @@ form VPACKSSWB_XMM_K1Z_XMM_XMMM128 for VPACKSSWB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKSSWB_YMM_K1Z_YMM_YMMM256 for VPACKSSWB {
+form VPACKSSWB_YMM_K1Z_YMM_YMMM256 for VPACKSSWB_EVEX {
     decoder "EVEX_Vpacksswb_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -237,8 +284,12 @@ form VPACKSSWB_YMM_K1Z_YMM_YMMM256 for VPACKSSWB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKSSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSWB {
+form VPACKSSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSWB_EVEX {
     decoder "EVEX_Vpacksswb_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
@@ -250,6 +301,10 @@ form VPACKSSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSWB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPACKUSWB_XMM_XMM_XMMM128 for VPACKUSWB {
     decoder "VEX_Vpackuswb_xmm_xmm_xmmm128";
@@ -260,6 +315,12 @@ form VPACKUSWB_XMM_XMM_XMMM128 for VPACKUSWB {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPACKUSWB_YMM_YMM_YMMM256 for VPACKUSWB {
     decoder "VEX_Vpackuswb_ymm_ymm_ymmm256";
@@ -270,8 +331,14 @@ form VPACKUSWB_YMM_YMM_YMMM256 for VPACKUSWB {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKUSWB_XMM_K1Z_XMM_XMMM128 for VPACKUSWB {
+form VPACKUSWB_XMM_K1Z_XMM_XMMM128 for VPACKUSWB_EVEX {
     decoder "EVEX_Vpackuswb_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -283,8 +350,12 @@ form VPACKUSWB_XMM_K1Z_XMM_XMMM128 for VPACKUSWB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKUSWB_YMM_K1Z_YMM_YMMM256 for VPACKUSWB {
+form VPACKUSWB_YMM_K1Z_YMM_YMMM256 for VPACKUSWB_EVEX {
     decoder "EVEX_Vpackuswb_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -296,8 +367,12 @@ form VPACKUSWB_YMM_K1Z_YMM_YMMM256 for VPACKUSWB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKUSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSWB {
+form VPACKUSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSWB_EVEX {
     decoder "EVEX_Vpackuswb_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
@@ -309,6 +384,10 @@ form VPACKUSWB_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSWB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPACKSSDW_XMM_XMM_XMMM128 for VPACKSSDW {
     decoder "VEX_Vpackssdw_xmm_xmm_xmmm128";
@@ -319,6 +398,12 @@ form VPACKSSDW_XMM_XMM_XMMM128 for VPACKSSDW {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPACKSSDW_YMM_YMM_YMMM256 for VPACKSSDW {
     decoder "VEX_Vpackssdw_ymm_ymm_ymmm256";
@@ -329,6 +414,12 @@ form VPACKSSDW_YMM_YMM_YMMM256 for VPACKSSDW {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPACKUSDW_XMM_XMM_XMMM128 for VPACKUSDW {
     decoder "VEX_Vpackusdw_xmm_xmm_xmmm128";
@@ -339,6 +430,12 @@ form VPACKUSDW_XMM_XMM_XMMM128 for VPACKUSDW {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPACKUSDW_YMM_YMM_YMMM256 for VPACKUSDW {
     decoder "VEX_Vpackusdw_ymm_ymm_ymmm256";
@@ -349,8 +446,14 @@ form VPACKUSDW_YMM_YMM_YMMM256 for VPACKUSDW {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKSSDW_XMM_K1Z_XMM_XMMM128 for VPACKSSDW {
+form VPACKSSDW_XMM_K1Z_XMM_XMMM128 for VPACKSSDW_EVEX {
     decoder "EVEX_Vpackssdw_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
@@ -363,8 +466,12 @@ form VPACKSSDW_XMM_K1Z_XMM_XMMM128 for VPACKSSDW {
     evex_b broadcast operand 2 bits<32> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKSSDW_YMM_K1Z_YMM_YMMM256 for VPACKSSDW {
+form VPACKSSDW_YMM_K1Z_YMM_YMMM256 for VPACKSSDW_EVEX {
     decoder "EVEX_Vpackssdw_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
@@ -377,8 +484,12 @@ form VPACKSSDW_YMM_K1Z_YMM_YMMM256 for VPACKSSDW {
     evex_b broadcast operand 2 bits<32> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKSSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSDW {
+form VPACKSSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSDW_EVEX {
     decoder "EVEX_Vpackssdw_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
@@ -391,8 +502,12 @@ form VPACKSSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKSSDW {
     evex_b broadcast operand 2 bits<32> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKUSDW_XMM_K1Z_XMM_XMMM128 for VPACKUSDW {
+form VPACKUSDW_XMM_K1Z_XMM_XMMM128 for VPACKUSDW_EVEX {
     decoder "EVEX_Vpackusdw_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
@@ -405,8 +520,12 @@ form VPACKUSDW_XMM_K1Z_XMM_XMMM128 for VPACKUSDW {
     evex_b broadcast operand 2 bits<32> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKUSDW_YMM_K1Z_YMM_YMMM256 for VPACKUSDW {
+form VPACKUSDW_YMM_K1Z_YMM_YMMM256 for VPACKUSDW_EVEX {
     decoder "EVEX_Vpackusdw_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
@@ -419,8 +538,12 @@ form VPACKUSDW_YMM_K1Z_YMM_YMMM256 for VPACKUSDW {
     evex_b broadcast operand 2 bits<32> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VPACKUSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSDW {
+form VPACKUSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSDW_EVEX {
     decoder "EVEX_Vpackusdw_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
@@ -433,4 +556,8 @@ form VPACKUSDW_ZMM_K1Z_ZMM_ZMMM512 for VPACKUSDW {
     evex_b broadcast operand 2 bits<32> optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

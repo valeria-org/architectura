@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.opmask_q;
+import "avx_activation.asem";
 
 // 64-bit AVX-512 opmask (K-register) semantics.
 //
@@ -9,6 +10,7 @@ module x86.opmask_q;
 
 // dst <- Op(operand1, operand2) at the full 64-bit mask width.
 template binary_to_dest<Op: binop>() {
+    expand avx_require_state(1);
     let lhs    = read operand 1 : bits<64>;
     let rhs    = read operand 2 : bits<64>;
     let result = binop Op(lhs, rhs) : bits<64>;
@@ -18,6 +20,7 @@ template binary_to_dest<Op: binop>() {
 
 // dst <- Op(operand1) at the full 64-bit mask width.
 template unary_to_dest<Op: unop>() {
+    expand avx_require_state(1);
     let src    = read operand 1 : bits<64>;
     let result = unop Op(src) : bits<64>;
     write operand 0 <- result;
@@ -29,6 +32,7 @@ template unary_to_dest<Op: unop>() {
 // archsem's `andnot(a, b)` is `a & ~b`, so the source operands are intentionally
 // reversed to preserve the x86 instruction's `~operand1 & operand2` order.
 template kandnq() {
+    expand avx_require_state(1);
     let src1 = read operand 1 : bits<64>;
     let src2 = read operand 2 : bits<64>;
     let result = binop andnot(src2, src1) : bits<64>;

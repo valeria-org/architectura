@@ -1,5 +1,52 @@
 language asem 1.0;
 module x86.opmask_transfer;
+import "apx_activation.asem";
+import "avx_activation.asem";
+import "privilege.asem";
+import "segmentation_arch.asem";
+
+fault KMOV_ALIGNMENT = "#AC" trigger alignment class fault;
+
+// K21 uses ordinary scalar alignment checking. Check the segment or the
+// full linear range first, then raise #AC before the data access, as in
+// Bochs. A byte transfer cannot raise #AC.
+fragment check_kmov_memory(mem: const, width: const, store: const, check_alignment: const) -> (address) {
+    let code = const 0 : bits<32>;
+    static if long_mode {
+        expand long_linear_operand(mem) -> (linear);
+        expand mask_data_linear_address(linear) -> (address);
+        let last = binop add(address, (const sub(div(width, 8), 1) : bits<64>)) : bits<64>;
+        expand non_canonical(address) -> (first_bad);
+        let first_bad = snapshot(first_bad) : bits<1>;
+        expand non_canonical(last) -> (last_bad);
+        let noncanonical = binop or(first_bad, last_bad) : bits<1>;
+        let segment = const mem_segment(mem) : bits<3>;
+        let stack_segment = cmp eq(segment, (const 2 : bits<3>));
+        let stack_fault = binop and(noncanonical, stack_segment) : bits<1>;
+        let general_fault = binop andnot(noncanonical, stack_segment) : bits<1>;
+        fault SS_FAULT when stack_fault code code;
+        fault GP when general_fault code code;
+    } else {
+        static if store {
+            let address = operand_guest_base operand mem bytes(div(width, 8)) write : bits<guest_addr_width>;
+        } else {
+            let address = operand_guest_base operand mem bytes(div(width, 8)) read : bits<guest_addr_width>;
+        }
+    }
+    static if check_alignment {
+        expand current_privilege() -> (cpl);
+        let user = cmp eq(cpl, (const 3 : bits<16>));
+        let cr0 = read reg CR0 : bits<64>;
+        let control = read reg RFLAGS_CONTROL : bits<64>;
+        let enabled = binop and(cr0[CR0.AM], control[RFLAGS_CONTROL.AC]) : bits<1>;
+        let checked = binop and(enabled, user) : bits<1>;
+        let low = trunc(address) : bits<8>;
+        let offset = binop and(low, (const sub(div(width, 8), 1) : bits<8>)) : bits<8>;
+        let misaligned = cmp ne(offset, (const 0 : bits<8>));
+        let bad = binop and(checked, misaligned) : bits<1>;
+        fault KMOV_ALIGNMENT when bad code code;
+    }
+}
 
 // KMOVB/KMOVW/KMOVD/KMOVQ — opmask transfers between K registers, GPRs, and
 // memory, migrated from the shared Pattern::Move route.
@@ -15,17 +62,46 @@ module x86.opmask_transfer;
 // right whether the source is a mask, a GPR, or memory, and extending to
 // operand 0's own width is right whether the destination is a mask (where the
 // write also clears the upper mask bits) or a GPR.
-template kmov(w: width) {
-    let value   = read operand 1 : bits<w>;
-    let widened = zext(value) : bits<operand_width(0)>;
-    write operand 0 <- widened;
+template kmov(w: width, check_alignment: width, apx: width) {
+    static if apx {
+        expand require_apx();
+    }
+    expand avx_require_state(1);
+    static if operand_is_memory(1) {
+        expand check_kmov_memory(1, w, 0, check_alignment) -> (source_address);
+        static if long_mode {
+            let value = load linear(source_address) : bits<w>;
+        } else {
+            let value = read operand 1 : bits<w>;
+        }
+    } else {
+        let value = read operand 1 : bits<w>;
+    }
+    static if operand_is_memory(0) {
+        expand check_kmov_memory(0, w, 1, check_alignment) -> (dest_address);
+        static if long_mode {
+            store linear(dest_address, value);
+        } else {
+            write operand 0 <- value;
+        }
+    } else {
+        let widened = zext(value) : bits<operand_width(0)>;
+        write operand 0 <- widened;
+    }
     finish fallthrough;
 }
 
-program KMOVB route "KMOVB" = kmov(8);
-program KMOVW route "KMOVW" = kmov(16);
-program KMOVD route "KMOVD" = kmov(32);
-program KMOVQ route "KMOVQ" = kmov(64);
+program KMOVB route "KMOVB" = kmov(8, 0, 0);
+program KMOVW route "KMOVW" = kmov(16, 1, 0);
+program KMOVD route "KMOVD" = kmov(32, 1, 0);
+program KMOVQ route "KMOVQ" = kmov(64, 1, 0);
+
+// Intel APX rev. 9 §4.2.15 adds the APX gate to the inherited opmask state
+// requirements. The EVEX prefix does not change the transfer itself.
+program APX_KMOVB route "APX_KMOVB" = kmov(8, 0, 1);
+program APX_KMOVW route "APX_KMOVW" = kmov(16, 1, 1);
+program APX_KMOVD route "APX_KMOVD" = kmov(32, 1, 1);
+program APX_KMOVQ route "APX_KMOVQ" = kmov(64, 1, 1);
 
 // Each mnemonic has four encodings: mask <- mask/memory, mask <- GPR,
 // memory <- mask, and GPR <- mask.  The `km` identity covers both a mask
@@ -42,6 +118,7 @@ form KMOVB_KR_KM for KMOVB {
     operand 1 read rm mask : bits<8>;
     alternative operand 1 mem any : bits<8>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVB_M_KR for KMOVB {
     decoder "VEX_Kmovb_m8_kr";
@@ -52,6 +129,7 @@ form KMOVB_M_KR for KMOVB {
     operand 0 write mem any : bits<8>;
     operand 1 read reg mask : bits<8>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVB_KR_R for KMOVB {
     decoder "VEX_Kmovb_kr_r32";
@@ -82,6 +160,7 @@ form KMOVW_KR_KM for KMOVW {
     operand 1 read rm mask : bits<16>;
     alternative operand 1 mem any : bits<16>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVW_M_KR for KMOVW {
     decoder "VEX_Kmovw_m16_kr";
@@ -92,6 +171,7 @@ form KMOVW_M_KR for KMOVW {
     operand 0 write mem any : bits<16>;
     operand 1 read reg mask : bits<16>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVW_KR_R for KMOVW {
     decoder "VEX_Kmovw_kr_r32";
@@ -122,6 +202,7 @@ form KMOVD_KR_KM for KMOVD {
     operand 1 read rm mask : bits<32>;
     alternative operand 1 mem any : bits<32>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVD_M_KR for KMOVD {
     decoder "VEX_Kmovd_m32_kr";
@@ -132,6 +213,7 @@ form KMOVD_M_KR for KMOVD {
     operand 0 write mem any : bits<32>;
     operand 1 read reg mask : bits<32>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVD_KR_R for KMOVD {
     decoder "VEX_Kmovd_kr_r32";
@@ -162,6 +244,7 @@ form KMOVQ_KR_KM for KMOVQ {
     operand 1 read rm mask : bits<64>;
     alternative operand 1 mem any : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVQ_M_KR for KMOVQ {
     decoder "VEX_Kmovq_m64_kr";
@@ -172,6 +255,7 @@ form KMOVQ_M_KR for KMOVQ {
     operand 0 write mem any : bits<64>;
     operand 1 read reg mask : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR3" reg read system : bits<64>;
 }
 form KMOVQ_KR_R for KMOVQ {
     decoder "VEX_Kmovq_kr_r64";
@@ -190,4 +274,318 @@ form KMOVQ_R_KR for KMOVQ {
     lowering mask_vector;
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg mask : bits<64>;
+}
+
+// APX form metadata lists the common feature. The decoder also requires
+// the width-specific AVX-512 feature or AVX10.1 (APX rev. 9 §§6.29–6.32).
+form APX_KMOVB_KK for APX_KMOVB {
+    decoder "APX_KMOVB_KK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64> value truncate to bits<8>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVB_KM for APX_KMOVB {
+    decoder "APX_KMOVB_KM";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read mem any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    address operand 1 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+
+form APX_KMOVB_MK for APX_KMOVB {
+    decoder "APX_KMOVB_MK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write mem any : bits<8>;
+    operand 1 read reg mask : bits<64> value truncate to bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+}
+
+form APX_KMOVB_KR for APX_KMOVB {
+    decoder "APX_KMOVB_KR";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<8>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVB_RK for APX_KMOVB {
+    decoder "APX_KMOVB_RK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mask : bits<64> value truncate to bits<8>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVW_KK for APX_KMOVW {
+    decoder "APX_KMOVW_KK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64> value truncate to bits<16>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVW_KM for APX_KMOVW {
+    decoder "APX_KMOVW_KM";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read mem any : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    address operand 1 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+
+form APX_KMOVW_MK for APX_KMOVW {
+    decoder "APX_KMOVW_MK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write mem any : bits<16>;
+    operand 1 read reg mask : bits<64> value truncate to bits<16>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+
+form APX_KMOVW_KR for APX_KMOVW {
+    decoder "APX_KMOVW_KR";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg gpr : bits<32> value truncate to bits<16>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVW_RK for APX_KMOVW {
+    decoder "APX_KMOVW_RK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mask : bits<64> value truncate to bits<16>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVD_KK for APX_KMOVD {
+    decoder "APX_KMOVD_KK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64> value truncate to bits<32>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVD_KM for APX_KMOVD {
+    decoder "APX_KMOVD_KM";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read mem any : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    address operand 1 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+
+form APX_KMOVD_MK for APX_KMOVD {
+    decoder "APX_KMOVD_MK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write mem any : bits<32>;
+    operand 1 read reg mask : bits<64> value truncate to bits<32>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+
+form APX_KMOVD_KR for APX_KMOVD {
+    decoder "APX_KMOVD_KR";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg gpr : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVD_RK for APX_KMOVD {
+    decoder "APX_KMOVD_RK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
+    operand 1 read reg mask : bits<64> value truncate to bits<32>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVQ_KK for APX_KMOVQ {
+    decoder "APX_KMOVQ_KK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVQ_KM for APX_KMOVQ {
+    decoder "APX_KMOVQ_KM";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read mem any : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    address operand 1 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+
+form APX_KMOVQ_MK for APX_KMOVQ {
+    decoder "APX_KMOVQ_MK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write mem any : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    address operand 0 memory sizes(32, 64) override optional;
+    implicit "CR3" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
+    implicit "CS" reg read system : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
+}
+
+form APX_KMOVQ_KR for APX_KMOVQ {
+    decoder "APX_KMOVQ_KR";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg mask : bits<64>;
+    operand 1 read reg gpr : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
+}
+
+form APX_KMOVQ_RK for APX_KMOVQ {
+    decoder "APX_KMOVQ_RK";
+    family evex;
+    modes(64);
+    features(apx_f);
+    lowering mask_vector;
+    operand 0 write reg gpr : bits<64>;
+    operand 1 read reg mask : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "CR0" reg read system : bits<64>;
 }

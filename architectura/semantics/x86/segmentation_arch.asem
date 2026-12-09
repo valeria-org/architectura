@@ -2,6 +2,11 @@ language asem 1.0;
 module x86.segmentation_arch;
 import "registers.asem";
 import "choices.asem";
+import "bound.asem";
+import "cet_ibt.asem";
+import "cet_far.asem";
+import "cet_interrupt.asem";
+import "cet_task.asem";
 // Architectural x86 segmentation sequences mutually-exclusive runtime mode guards
 // (`real` / `v86` / `protected`), GDT/LDT Accessed/Busy descriptor updates, task
 // switches, and multi-slot interrupt/call-gate stack frames.
@@ -39,10 +44,10 @@ import "choices.asem";
 // in the VMX access-rights layout. CPL is the RPL of the CS selector. IA-32e
 // mode (`IA32_EFER.LMA`, constant in 64-bit mode, an input in the other decode
 // modes, where it selects compatibility mode) changes the system structures:
-// LDT and TSS descriptors and call and interrupt gates are 16 bytes,
-// TSS-based stack switches read the 64-bit TSS, task switches are not
-// supported, and null SS selectors are admitted below CPL 3. System
-// structures are addressed with 64-bit linear addresses (`load linear` of a
+// call and interrupt gates are 16 bytes, TSS-based stack switches read the
+// 64-bit TSS, task switches are not supported, and null SS selectors are
+// admitted below CPL 3. LLDT and LTR use 16-byte descriptors only in 64-bit
+// mode. System structures use 64-bit linear addresses (`load linear` of a
 // 64-bit address), wrapped to 32 bits outside IA-32e mode. Stack accesses are
 // checked and translated through SS explicitly (`segment_address`) and then
 // made at that linear address.
@@ -68,6 +73,65 @@ fault SS_FAULT = "#SS" trigger privileged class fault;
 fault NP = "#NP" trigger privileged class fault;
 fault TS = "#TS" trigger privileged class fault;
 fault DB_TRAP = "#DB" trigger breakpoint class trap;
+fault DESCRIPTOR_GUEST_VC = "#VC" trigger software class fault;
+
+// For the given SVM descriptor instruction, bits 0..3 report effective VMX
+// descriptor-table exiting, its SVM intercept, encrypted SVM state, and
+// effective ReflectVC. VMX and SVM intercepts are mutually exclusive.
+opaque intrinsic descriptor_guest_controls {
+    identity: "x86.descriptor.guest_controls";
+    revision: 0;
+    reason: external_environment;
+    inputs: (state_selector);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// On exit, save guest state and return restored host IP. The VMX instruction
+// information input supplies identity, the register form and GPR, or the
+// address size and segment for memory. The environment fills remaining VMX
+// fields from the original decoded instruction at pc and length, including
+// any APX extended instruction information. Displacement qualification
+// follows the instruction information input. SVM identifies the instruction
+// by reason, with no descriptor-specific EXITINFO1/2.
+// The second predicate requests VMEXIT_VC with the SVM reason saved in the
+// VMSA. A disabled exit has no effect and never accesses the operand.
+opaque intrinsic descriptor_guest_exit {
+    identity: "x86.descriptor.guest_exit";
+    revision: 0;
+    reason: external_environment;
+    inputs: (predicate, predicate, state_selector, value, value, address, value);
+    outputs: (control_target unknown);
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering, registers, memory, flags, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
 
 // ── Bits and guards ─────────────────────────────────────────────────────────
 
@@ -285,11 +349,66 @@ fragment require_no_cet_or_fred() {
     require neither "architectural far transfers and event delivery model CR4.CET = CR4.FRED = 0";
 }
 
+fragment require_no_fred() {
+    let cr4 = read reg CR4 : bits<64>;
+    expand bit(64, 32, cr4) -> (fred);
+    expand not1(fred) -> (disabled);
+    require disabled "architectural IBT transfers require CR4.FRED = 0";
+}
+
+fragment require_cet_transfer_route(cr4: bits<64>, ibt: const, shadow: const) {
+    static if eq(add(ibt, shadow), 0) {
+        let cet_disabled = unop not(cr4[CR4.CET]) : bits<1>;
+        require cet_disabled "architectural transfers with CET require a CET route";
+    }
+}
+
+// IBT and shadow-stack enable are separate CET controls. The transfer's
+// shadow-stack phase depends on its source and destination privilege banks.
+fragment require_no_transfer_shadow_stack(source: bits<8>, destination: bits<8>,
+                                          transferred: bits<1>) {
+    let cr4 = read reg CR4 : bits<64>;
+    expand bit(64, 23, cr4) -> (cet);
+    let user_control = read reg IA32_U_CET : bits<64>;
+    let supervisor_control = read reg IA32_S_CET : bits<64>;
+    expand bit(64, 0, user_control) -> (user_shadow);
+    expand bit(64, 0, supervisor_control) -> (supervisor_shadow);
+    expand eqi(8, source, 3) -> (from_user);
+    expand eqi(8, destination, 3) -> (to_user);
+    let source_shadow = select(from_user, user_shadow, supervisor_shadow);
+    let destination_shadow = select(to_user, user_shadow, supervisor_shadow);
+    expand vm86() -> (vm);
+    let source_active = binop andnot(source_shadow, vm) : bits<1>;
+    let either = binop or(source_active, destination_shadow) : bits<1>;
+    let active = binop and(cet, either) : bits<1>;
+    let unsupported = binop and(transferred, active) : bits<1>;
+    expand not1(unsupported) -> (modeled);
+    require modeled "architectural IBT routes omit active far and system shadow-stack transfers";
+}
+
+// SYSRET and SYSEXIT restore SSP only when the user shadow stack is enabled.
+fragment require_no_user_return_shadow_stack() {
+    let cr4 = read reg CR4 : bits<64>;
+    expand bit(64, 23, cr4) -> (cet);
+    let user_control = read reg IA32_U_CET : bits<64>;
+    expand bit(64, 0, user_control) -> (user_shadow);
+    let active = binop and(cet, user_shadow) : bits<1>;
+    expand not1(active) -> (modeled);
+    require modeled "architectural IBT fast returns require the user shadow stack to be disabled";
+}
+
+fragment require_no_cet_task_switch(switching: bits<1>) {
+    let cr4 = read reg CR4 : bits<64>;
+    expand bit(64, 23, cr4) -> (cet);
+    let cet_switch = binop and(cet, switching) : bits<1>;
+    expand not1(cet_switch) -> (modeled);
+    require modeled "architectural task switching does not model the CET TSS extension";
+}
+
 // Whether the 64-bit `value` is not canonical for the active paging mode
 // (57-bit linear addresses with CR4.LA57, else 48-bit).
 fragment non_canonical(value: bits<64>) -> (r) {
     let cr4 = read reg CR4 : bits<64>;
-    expand bit(64, 12, cr4) -> (la57);
     let shift48 = const 16 : bits<64>;
     let up48 = binop shl(value, shift48) : bits<64>;
     let down48 = binop ashr(up48, shift48) : bits<64>;
@@ -298,10 +417,74 @@ fragment non_canonical(value: bits<64>) -> (r) {
     let up57 = binop shl(value, shift57) : bits<64>;
     let down57 = binop ashr(up57, shift57) : bits<64>;
     let wide = cmp ne(down57, value);
-    let r = select(la57, wide, narrow);
+    let r = select(cr4[CR4.LA57], wide, narrow);
+}
+
+// Intel SDM Vol. 3A §4.4. The pointer's bit 63 selects user or supervisor
+// masking and is preserved for the subsequent canonicality check.
+fragment mask_data_linear_address(address: bits<64>) -> (linear) {
+    let cr3 = read reg CR3 : bits<64>;
+    let cr4 = read reg CR4 : bits<64>;
+    let user_masking = binop or(cr3[CR3.LAM_U57], cr3[CR3.LAM_U48]) : bits<1>;
+    let enabled = select(address[63:63], cr4[CR4.LAM_SUP], user_masking);
+    let wide = select(address[63:63], cr4[CR4.LA57], cr3[CR3.LAM_U57]);
+    let mask = select(wide, (const 0x7e00000000000000 : bits<64>), (const 0x7fff000000000000 : bits<64>));
+    let sign = select(wide, address[56:56], address[47:47]);
+    let fill = select(sign, mask, (const 0 : bits<64>));
+    let preserved = binop andnot(address, mask) : bits<64>;
+    let masked = binop or(preserved, fill) : bits<64>;
+    let linear = select(enabled, masked, address);
+}
+
+// Descriptor bases use the implemented linear-address width, with no
+// dependence on the active paging width or linear address masking.
+fragment non_cpu_canonical(address: bits<64>) -> (r) {
+    expand cet_canonicalize_cpuid_ssp(address) -> (canonical);
+    let r = cmp ne(address, canonical);
 }
 
 // ── Memory ──────────────────────────────────────────────────────────────────
+
+// In 64-bit mode, only FS and GS contribute a segment base. The argument
+// uses the ES, CS, SS, DS, FS, GS order returned by mem_segment.
+fragment long_segment_base(segment: bits<3>) -> (base) {
+    let fs = cmp eq(segment, (const 4 : bits<3>));
+    let gs = cmp eq(segment, (const 5 : bits<3>));
+    let fs_base = read reg FS_BASE : bits<64>;
+    let gs_base = read reg GS_BASE : bits<64>;
+    let base = select(gs, gs_base, (const 0 : bits<64>));
+    let base = select(fs, fs_base, base);
+}
+
+fragment long_linear_operand(operand: const) -> (address) {
+    let offset = effective_offset operand operand;
+    let offset = zext(offset) : bits<64>;
+    let segment = const mem_segment(operand) : bits<3>;
+    expand long_segment_base(segment) -> (base);
+    let address = binop add(offset, base) : bits<64>;
+}
+
+// Check the addressed bytes of a long-mode memory operand before its use.
+// The decoded segment selects #SS or #GP, even when its base is zero.
+fragment require_canonical_operand(operand: const, address: value, active: bits<1>, last_byte: const) {
+    static if long_mode {
+        let linear = snapshot(address) : bits<64>;
+        expand non_canonical(linear) -> (noncanonical);
+        static if last_byte {
+            let last = binop add(linear, (const last_byte : bits<64>)) : bits<64>;
+            expand non_canonical(last) -> (bad_last);
+            let noncanonical = binop or(noncanonical, bad_last) : bits<1>;
+        }
+        let invalid = binop and(active, noncanonical) : bits<1>;
+        let segment = const mem_segment(operand) : bits<3>;
+        let stack = cmp eq(segment, (const 2 : bits<3>));
+        let stack_fault = binop and(invalid, stack) : bits<1>;
+        let general_fault = binop andnot(invalid, stack) : bits<1>;
+        let code = const 0 : bits<32>;
+        fault SS_FAULT when stack_fault code code;
+        fault GP when general_fault code code;
+    }
+}
 
 // The 64-bit linear address `base + offset` of a system structure. Outside
 // IA-32e mode linear addresses are 32 bits and wrap.
@@ -538,13 +721,17 @@ fragment write_cache(S: reg, SB: reg, base_bits: const, SL: reg, SA: reg, sel: b
 
 // Load segment `S` from a fetched code/data descriptor. The cache holds the
 // descriptor as accessed.
-fragment write_cache_from(S: reg, SB: reg, base_bits: const, SL: reg, SA: reg, sel: bits<16>, raw: bits<64>, addr: bits<64>, g: bits<1>) {
+fragment write_accessed_cache(S: reg, SB: reg, base_bits: const, SL: reg, SA: reg, sel: bits<16>, raw: bits<64>, g: bits<1>) {
     expand desc_base(raw) -> (base);
     expand desc_limit(raw) -> (limit);
     expand access_rights(raw) -> (rights);
     expand ori(32, rights, 1) -> (ar);
-    expand set_accessed(raw, addr, g);
     expand write_cache(S, SB, base_bits, SL, SA, sel, base, limit, ar, g);
+}
+
+fragment write_cache_from(S: reg, SB: reg, base_bits: const, SL: reg, SA: reg, sel: bits<16>, raw: bits<64>, addr: bits<64>, g: bits<1>) {
+    expand set_accessed(raw, addr, g);
+    expand write_accessed_cache(S, SB, base_bits, SL, SA, sel, raw, g);
 }
 
 // Real-address-mode load: selector and `selector << 4` base; the cached limit
@@ -711,18 +898,22 @@ fragment load_stack_segment(sel: bits<16>, g: bits<1>) {
 
 // LLDT (and a task switch's LDTR load): a null selector makes LDTR unusable;
 // otherwise the selector must name an LDT descriptor in the GDT that is
-// present. In IA-32e mode the descriptor is 16 bytes with a 64-bit base, and
+// present. In 64-bit mode the descriptor is 16 bytes with a 64-bit base, and
 // whether the second half's type field must be zero is the
 // implementation-defined choice 8702. `general` is #GP for LLDT and #TS in a
 // task switch; `absent` (a not-present LDT) is #NP and #TS.
-fragment load_ldtr(general: fault, absent_fault: fault, sel: bits<16>, g: bits<1>, ext: const) {
+fragment load_ldtr(general: fault, absent_fault: fault, sel: bits<16>, g: bits<1>, ext: const, guest: const) {
     expand null_selector(sel) -> (null);
     expand not1(null) -> (not_null);
     let lg = binop and(g, not_null) : bits<1>;
     expand bit(16, 2, sel) -> (ti);
     expand fault_sel(general, ti, lg, sel, ext);
     expand andi(16, sel, 0xfffb) -> (gdt_sel);
-    expand lma() -> (wide);
+    static if long_mode {
+        let wide = const 1 : bits<1>;
+    } else {
+        let wide = const 0 : bits<1>;
+    }
     expand fetch_descriptor_wide(gdt_sel, lg, wide) -> (raw, addr, outside, high);
     expand fault_sel(general, outside, lg, sel, ext);
     expand is_system(raw, 2) -> (ldt);
@@ -737,55 +928,97 @@ fragment load_ldtr(general: fault, absent_fault: fault, sel: bits<16>, g: bits<1
     expand not1(present) -> (absent);
     expand fault_sel(absent_fault, absent, lg, sel, ext);
     expand system_base(raw, high, wide) -> (base);
+    static if long_mode {
+        expand non_cpu_canonical(base) -> (base_invalid);
+        expand fault_sel(general, base_invalid, lg, sel, ext);
+        let invalid = binop and(lg, base_invalid) : bits<1>;
+        let loaded = binop andnot(g, invalid) : bits<1>;
+        let loaded_non_null = binop andnot(lg, invalid) : bits<1>;
+    } else {
+        let loaded = snapshot(g) : bits<1>;
+        let loaded_non_null = snapshot(lg) : bits<1>;
+    }
     expand desc_limit(raw) -> (limit);
     expand access_rights(raw) -> (rights);
-    expand write_guarded(LDTR, 16, sel, g);
-    expand write_guarded(LDTR_BASE, 64, base, lg);
-    expand write_guarded(LDTR_LIMIT, 32, limit, lg);
     let unusable = const 0x10000 : bits<32>;
     let ar = select(null, unusable, rights);
-    expand write_guarded(LDTR_ATTR, 32, ar, g);
+    static if guest {
+        when loaded {
+            write reg LDTR <- sel : bits<16>;
+        }
+        when loaded_non_null {
+            write reg LDTR_BASE <- base : bits<64>;
+            write reg LDTR_LIMIT <- limit : bits<32>;
+        }
+        when loaded {
+            write reg LDTR_ATTR <- ar : bits<32>;
+        }
+    } else {
+        expand write_guarded(LDTR, 16, sel, loaded);
+        expand write_guarded(LDTR_BASE, 64, base, loaded_non_null);
+        expand write_guarded(LDTR_LIMIT, 32, limit, loaded_non_null);
+        expand write_guarded(LDTR_ATTR, 32, ar, loaded);
+    }
 }
 
 // Load TR from a TSS descriptor (64-bit `base`), caching it as busy.
-fragment write_tr(sel: bits<16>, raw: bits<64>, base: bits<64>, g: bits<1>) {
+fragment write_tr(sel: bits<16>, raw: bits<64>, base: bits<64>, g: bits<1>, guest: const) {
     expand desc_limit(raw) -> (limit);
     expand access_rights(raw) -> (rights);
     expand ori(32, rights, 2) -> (ar);
-    expand write_guarded(TR, 16, sel, g);
-    expand write_guarded(TR_BASE, 64, base, g);
-    expand write_guarded(TR_LIMIT, 32, limit, g);
-    expand write_guarded(TR_ATTR, 32, ar, g);
+    static if guest {
+        when g {
+            write reg TR <- sel : bits<16>;
+            write reg TR_BASE <- base : bits<64>;
+            write reg TR_LIMIT <- limit : bits<32>;
+            write reg TR_ATTR <- ar : bits<32>;
+        }
+    } else {
+        expand write_guarded(TR, 16, sel, g);
+        expand write_guarded(TR_BASE, 64, base, g);
+        expand write_guarded(TR_LIMIT, 32, limit, g);
+        expand write_guarded(TR_ATTR, 32, ar, g);
+    }
 }
 
-// LTR: the selector must name an available TSS in the GDT (outside IA-32e
-// mode a 16- or 32-bit one; in IA-32e mode a 64-bit one, type 9, in a 16-byte
-// descriptor whose second half has a zero type field), which is marked busy
-// in memory and in the cached type.
-fragment load_tr(sel: bits<16>) {
-    let always = const 1 : bits<1>;
+// LTR: the selector must name an available TSS in the GDT. IA-32e mode
+// requires type 9. In 64-bit mode its descriptor has a second half with
+// a zero type field. The selected TSS is marked busy in memory and cache.
+fragment load_tr(sel: bits<16>, g: bits<1>, guest: const) {
     expand null_selector(sel) -> (null);
-    expand fault0(GP, null, always, 0);
+    expand fault0(GP, null, g, 0);
     expand bit(16, 2, sel) -> (ti);
-    expand fault_sel(GP, ti, always, sel, 0);
-    expand lma() -> (wide);
-    expand fetch_descriptor_wide(sel, always, wide) -> (raw, addr, outside, high);
-    expand fault_sel(GP, outside, always, sel, 0);
+    expand fault_sel(GP, ti, g, sel, 0);
+    expand lma() -> (ia32e);
+    static if long_mode {
+        let wide = const 1 : bits<1>;
+    } else {
+        let wide = const 0 : bits<1>;
+    }
+    expand fetch_descriptor_wide(sel, g, wide) -> (raw, addr, outside, high);
+    expand fault_sel(GP, outside, g, sel, 0);
     expand is_system(raw, 1) -> (tss16);
     expand is_system(raw, 9) -> (tss32);
     let legacy = binop or(tss16, tss32) : bits<1>;
     expand upper_type_nonzero(high) -> (upper);
-    expand not1(upper) -> (not_upper);
-    let ia32e = binop and(tss32, not_upper) : bits<1>;
-    let available = select(wide, ia32e, legacy);
-    expand not1(available) -> (bad);
-    expand fault_sel(GP, bad, always, sel, 0);
+    let bad_upper = binop and(wide, upper) : bits<1>;
+    let available = select(ia32e, tss32, legacy);
+    expand not1(available) -> (bad_type);
+    let bad = binop or(bad_type, bad_upper) : bits<1>;
+    expand fault_sel(GP, bad, g, sel, 0);
     expand bit(64, 47, raw) -> (present);
     expand not1(present) -> (absent);
-    expand fault_sel(NP, absent, always, sel, 0);
-    expand set_busy(raw, addr, 1, always);
+    expand fault_sel(NP, absent, g, sel, 0);
     expand system_base(raw, high, wide) -> (base);
-    expand write_tr(sel, raw, base, always);
+    static if long_mode {
+        expand non_cpu_canonical(base) -> (invalid);
+        expand fault_sel(GP, invalid, g, sel, 0);
+        let loaded = binop andnot(g, invalid) : bits<1>;
+    } else {
+        let loaded = snapshot(g) : bits<1>;
+    }
+    expand set_busy(raw, addr, 1, loaded);
+    expand write_tr(sel, raw, base, loaded, guest);
 }
 
 // ── Segment-register loads ──────────────────────────────────────────────────
@@ -886,13 +1119,14 @@ template load_far_pointer_stack() @fidelity(exact, error_codes) {
 // LGDT/LIDT at CPL 0: the limit word, then the base. 64-bit mode loads a
 // 64-bit base (m16&64); otherwise a 32-bit base, of which a 16-bit operand
 // size (`o16`) loads 24 bits.
-fragment load_table_register(BASE: reg, LIMIT: reg, o16: const) {
-    expand require_cpl0(0);
-    let image = read operand 0 : bits<operand_width(0)>;
+fragment load_table_image(BASE: reg, LIMIT: reg, o16: const, image: value, g: bits<1>, guest: const) {
     let limit = trunc(image) : bits<16>;
     expand shri(operand_width(0), image, 16) -> (base_image);
     static if long_mode {
         let base = trunc(base_image) : bits<64>;
+        expand non_cpu_canonical(base) -> (invalid);
+        expand fault0(GP, invalid, g, 0);
+        let loaded = binop andnot(g, invalid) : bits<1>;
     } else {
         let base32 = trunc(base_image) : bits<32>;
         static if o16 {
@@ -901,17 +1135,30 @@ fragment load_table_register(BASE: reg, LIMIT: reg, o16: const) {
         } else {
             let base = zext(base32) : bits<64>;
         }
+        let loaded = snapshot(g) : bits<1>;
     }
+    static if guest {
+        when loaded {
+            write reg BASE <- base : bits<64>;
+            write reg LIMIT <- limit : bits<16>;
+        }
+    } else {
+        expand write_guarded(BASE, 64, base, loaded);
+        expand write_guarded(LIMIT, 16, limit, loaded);
+    }
+}
+
+fragment load_table_register(BASE: reg, LIMIT: reg, o16: const) {
+    expand require_cpl0(0);
     let always = const 1 : bits<1>;
-    expand write_guarded(BASE, 64, base, always);
-    expand write_guarded(LIMIT, 16, limit, always);
+    let image = read operand 0 : bits<operand_width(0)>;
+    expand load_table_image(BASE, LIMIT, o16, image, always, 0);
 }
 
 // SGDT/SIDT: outside 64-bit mode the full 32-bit base is stored whatever the
 // operand size; 64-bit mode stores all 64 bits. CR4.UMIP at CPL > 0 is
 // #GP(0).
-fragment store_table_register(BASE: reg, LIMIT: reg) {
-    expand umip_check();
+fragment table_register_image(BASE: reg, LIMIT: reg) -> (image) {
     let base64 = read reg BASE : bits<64>;
     static if long_mode {
         let limit = read reg LIMIT : bits<16>;
@@ -924,6 +1171,11 @@ fragment store_table_register(BASE: reg, LIMIT: reg) {
     let limit_wide = zext(limit) : bits<operand_width(0)>;
     expand shli(operand_width(0), base, 16) -> (base_field);
     let image = binop or(base_field, limit_wide) : bits<operand_width(0)>;
+}
+
+fragment store_table_register(BASE: reg, LIMIT: reg) {
+    expand umip_check();
+    expand table_register_image(BASE, LIMIT) -> (image);
     write operand 0 <- image;
 }
 
@@ -934,9 +1186,7 @@ fragment store_table_register(BASE: reg, LIMIT: reg) {
 // later processors and undefined on earlier ones: the implementation-defined
 // choice 8701 selects the clearing behaviour, else the upper half is
 // unspecified.
-fragment store_selector_register(SELECTOR: reg) {
-    expand protected_mode_only();
-    expand umip_check();
+fragment selector_register_image(SELECTOR: reg) -> (value) {
     let selector = read reg SELECTOR : bits<16>;
     static if operand_is_register(0) {
         static if operand_width(0) >= 32 {
@@ -958,6 +1208,12 @@ fragment store_selector_register(SELECTOR: reg) {
     } else {
         let value = snapshot(selector) : bits<16>;
     }
+}
+
+fragment store_selector_register(SELECTOR: reg) {
+    expand protected_mode_only();
+    expand umip_check();
+    expand selector_register_image(SELECTOR) -> (value);
     write operand 0 <- value;
 }
 
@@ -967,7 +1223,7 @@ template load_ldtr_instruction() @fidelity(exact, error_codes) {
     expand require_cpl0(0);
     let selector = read operand 0 : bits<16>;
     let always = const 1 : bits<1>;
-    expand load_ldtr(GP, NP, selector, always, 0);
+    expand load_ldtr(GP, NP, selector, always, 0, 0);
     finish fallthrough;
 }
 
@@ -976,7 +1232,8 @@ template load_tr_instruction() @fidelity(exact, error_codes) {
     expand protected_mode_only();
     expand require_cpl0(0);
     let selector = read operand 0 : bits<16>;
-    expand load_tr(selector);
+    let always = const 1 : bits<1>;
+    expand load_tr(selector, always, 0);
     finish fallthrough;
 }
 
@@ -1141,31 +1398,53 @@ fragment push64_far_return(rsp: bits<64>, cs: bits<16>, ret: bits<64>, g: bits<1
 }
 
 // SS:RSP, CS:RIP pushed in 8-byte slots.
-fragment push64_stack_far_return(rsp: bits<64>, ss: bits<16>, old_rsp: bits<64>, cs: bits<16>, ret: bits<64>, g: bits<1>, code: bits<32>) -> (low) {
+fragment push64_switched_selector(at: bits<64>, selector: bits<16>, cpl: bits<8>, g: bits<1>) {
+    opaque () = cet_far_ordinary_stack_write_if(at, selector, cpl, g) : bits<1>;
+    let zero_fills = choose FAR_PUSH_SELECTOR_ZERO_FILL;
+    let fill = binop and(g, zero_fills) : bits<1>;
+    expand addi(64, at, 2) -> (upper);
+    let zero = const 0 : bits<48>;
+    opaque () = cet_far_ordinary_stack_write_if(upper, zero, cpl, fill) : bits<1>;
+}
+
+fragment push64_stack_far_return(rsp: bits<64>, ss: bits<16>, old_rsp: bits<64>, cs: bits<16>, ret: bits<64>, g: bits<1>, code: bits<32>, cpl: bits<8>, shadow: const) -> (low) {
     expand push64_extent(rsp, 32, g, code) -> (low);
     expand addi(64, low, 24) -> (ss_at);
-    expand push64_selector(ss_at, ss, g);
     expand addi(64, low, 16) -> (rsp_at);
-    expand push64_value(rsp_at, old_rsp, g);
     expand addi(64, low, 8) -> (cs_at);
-    expand push64_selector(cs_at, cs, g);
-    expand addi(64, low, 0) -> (ret_at);
-    expand push64_value(ret_at, ret, g);
+    static if shadow {
+        expand push64_switched_selector(ss_at, ss, cpl, g);
+        opaque () = cet_far_ordinary_stack_write_if(rsp_at, old_rsp, cpl, g) : bits<1>;
+        expand push64_switched_selector(cs_at, cs, cpl, g);
+        opaque () = cet_far_ordinary_stack_write_if(low, ret, cpl, g) : bits<1>;
+    } else {
+        expand push64_selector(ss_at, ss, g);
+        expand push64_value(rsp_at, old_rsp, g);
+        expand push64_selector(cs_at, cs, g);
+        expand push64_value(low, ret, g);
+    }
 }
 
 // SS:RSP, RFLAGS, CS:RIP pushed in 8-byte slots (IA-32e event delivery).
-fragment push64_interrupt_frame(rsp: bits<64>, ss: bits<16>, old_rsp: bits<64>, rflags: bits<64>, cs: bits<16>, ret: bits<64>, g: bits<1>, code: bits<32>) -> (low) {
+fragment push64_interrupt_frame(rsp: bits<64>, ss: bits<16>, old_rsp: bits<64>, rflags: bits<64>, cs: bits<16>, ret: bits<64>, g: bits<1>, code: bits<32>, cpl: bits<8>, shadow: const) -> (low) {
     expand push64_extent(rsp, 40, g, code) -> (low);
     expand addi(64, low, 32) -> (ss_at);
-    expand push64_selector(ss_at, ss, g);
     expand addi(64, low, 24) -> (rsp_at);
-    expand push64_value(rsp_at, old_rsp, g);
     expand addi(64, low, 16) -> (flags_at);
-    expand push64_value(flags_at, rflags, g);
     expand addi(64, low, 8) -> (cs_at);
-    expand push64_selector(cs_at, cs, g);
-    expand addi(64, low, 0) -> (ret_at);
-    expand push64_value(ret_at, ret, g);
+    static if shadow {
+        expand push64_switched_selector(ss_at, ss, cpl, g);
+        opaque () = cet_far_ordinary_stack_write_if(rsp_at, old_rsp, cpl, g) : bits<1>;
+        opaque () = cet_far_ordinary_stack_write_if(flags_at, rflags, cpl, g) : bits<1>;
+        expand push64_switched_selector(cs_at, cs, cpl, g);
+        opaque () = cet_far_ordinary_stack_write_if(low, ret, cpl, g) : bits<1>;
+    } else {
+        expand push64_selector(ss_at, ss, g);
+        expand push64_value(rsp_at, old_rsp, g);
+        expand push64_value(flags_at, rflags, g);
+        expand push64_selector(cs_at, cs, g);
+        expand push64_value(low, ret, g);
+    }
 }
 
 // `esp - bytes` for the current SS: with its B bit clear only SP changes
@@ -1191,30 +1470,38 @@ fragment stack_offset(esp: bits<32>) -> (r) {
 
 // A `bits`-wide store onto a just-switched-to stack at 32-bit offset
 // `offset`: a limit violation is `#SS(code)` (the new SS selector).
-fragment push_new_stack_at(offset: bits<32>, v: bits<bits>, bits: const, g: bits<1>, code: bits<32>) {
+fragment push_new_stack_at(offset: bits<32>, v: bits<bits>, bits: const, g: bits<1>, code: bits<32>, shadow: const) {
     let lin = segment_address ss(offset) : bits<guest_addr_width> data bits<bits> access write when g code code;
-    store_cond linear(lin, v, g);
+    static if shadow {
+        // The freshly validated SS cache describes the destination stack.
+        let ar = read reg SS_ATTR : bits<32>;
+        let cpl = zext(ar[6:5]) : bits<8>;
+        let address = zext(lin) : bits<64>;
+        opaque () = cet_far_ordinary_stack_write_if(address, v, cpl, g) : bits<1>;
+    } else {
+        store_cond linear(lin, v, g);
+    }
 }
 
 // A push onto a just-switched-to stack at ESP-style `esp` (the access uses SP
 // alone where the new SS's B bit is clear).
-fragment push_new_stack(esp: bits<32>, v: bits<slot>, slot: const, g: bits<1>, code: bits<32>) {
+fragment push_new_stack(esp: bits<32>, v: bits<slot>, slot: const, g: bits<1>, code: bits<32>, shadow: const) {
     expand stack_offset(esp) -> (offset);
-    expand push_new_stack_at(offset, v, slot, g, code);
+    expand push_new_stack_at(offset, v, slot, g, code, shadow);
 }
 
 // A selector pushed onto a just-switched-to stack in a `slot`-bit slot; a
 // slot wider than 16 bits (`wide`) carries the key 8602 padding.
-fragment push_new_stack_selector(esp: bits<32>, sel: bits<16>, slot: const, wide: const, g: bits<1>, code: bits<32>) {
+fragment push_new_stack_selector(esp: bits<32>, sel: bits<16>, slot: const, wide: const, g: bits<1>, code: bits<32>, shadow: const) {
     expand stack_offset(esp) -> (offset);
-    expand push_new_stack_at(offset, sel, 16, g, code);
+    expand push_new_stack_at(offset, sel, 16, g, code, shadow);
     static if wide {
         let zero_fills = choose FAR_PUSH_SELECTOR_ZERO_FILL;
         let fill = binop and(g, zero_fills) : bits<1>;
         expand addi(32, offset, 2) -> (upper_esp);
         expand stack_offset(upper_esp) -> (upper);
         let zero = const 0 : bits<sub(slot, 16)>;
-        expand push_new_stack_at(upper, zero, sub(slot, 16), fill, code);
+        expand push_new_stack_at(upper, zero, sub(slot, 16), fill, code, shadow);
     }
 }
 
@@ -1255,11 +1542,20 @@ fragment enters_64(raw: bits<64>) -> (r) {
     let r = binop and(ia32e, l) : bits<1>;
 }
 
+// FRED disallows entering compatibility code at CPL 0, including a
+// conforming segment. The caller supplies the effective IA-32e FRED bit.
+fragment fred_denies_compatibility(fred: bits<1>, level: bits<8>, raw: bits<64>) -> (denied) {
+    expand eqi(8, level, 0) -> (cpl0);
+    let fred_supervisor = binop and(fred, cpl0) : bits<1>;
+    let denied = binop andnot(fred_supervisor, raw[53:53]) : bits<1>;
+}
+
 // The descriptor checks shared by RETF/IRET for the returned-to CS: null is
 // #GP(0); outside the table, not code, RPL < CPL, conforming with DPL > RPL,
-// nonconforming with DPL != RPL, or (IA-32e) L = D = 1 is #GP(sel); not
-// present is #NP(sel).
-fragment return_cs(sel: bits<16>, level: bits<8>, g: bits<1>) -> (raw, addr) {
+// nonconforming with DPL != RPL, or (IA-32e) L = D = 1 is #GP(sel). FRED
+// also raises #GP(sel) for an outer return or an entry to CPL 0 compatibility
+// code. These checks precede #NP(sel) for an absent descriptor.
+fragment return_cs(sel: bits<16>, level: bits<8>, fred: bits<1>, g: bits<1>) -> (raw, addr) {
     expand null_selector(sel) -> (null);
     expand fault0(GP, null, g, 0);
     expand fetch_descriptor(sel, g) -> (raw, addr, outside);
@@ -1279,6 +1575,11 @@ fragment return_cs(sel: bits<16>, level: bits<8>, g: bits<1>) -> (raw, addr) {
     let bad_type = binop or(not_code, ld) : bits<1>;
     let bad_inner = binop or(bad_type, inner) : bits<1>;
     let bad = binop or(bad_inner, privilege) : bits<1>;
+    let outer = cmp ugt(rpl, level);
+    let fred_outer = binop and(fred, outer) : bits<1>;
+    expand fred_denies_compatibility(fred, level, raw) -> (fred_compatibility);
+    let fred_denied = binop or(fred_outer, fred_compatibility) : bits<1>;
+    let bad = binop or(bad, fred_denied) : bits<1>;
     expand fault_sel(GP, bad, g, sel, 0);
     expand bit(64, 47, raw) -> (present);
     expand not1(present) -> (absent);
@@ -1290,7 +1591,7 @@ fragment return_cs(sel: bits<16>, level: bits<8>, g: bits<1>) -> (raw, addr) {
 // = that RPL, and present (#SS(sel)). A null SS is #GP(0), except, when
 // `null_admissible` (`null_ok` is "returning to 64-bit code"), a null SS
 // whose RPL is that RPL and not 3 is admitted and loaded unusable. Loads SS.
-fragment return_ss(sel: bits<16>, rpl: bits<8>, null_admissible: const, null_ok: bits<1>, g: bits<1>) {
+fragment check_return_ss(sel: bits<16>, rpl: bits<8>, null_admissible: const, null_ok: bits<1>, g: bits<1>) -> (raw, addr, dg, ng) {
     expand null_selector(sel) -> (null);
     expand rpl_of(sel) -> (srpl);
     let rpl_bad = cmp ne(srpl, rpl);
@@ -1320,8 +1621,12 @@ fragment return_ss(sel: bits<16>, rpl: bits<8>, null_admissible: const, null_ok:
     expand bit(64, 47, raw) -> (present);
     expand not1(present) -> (absent);
     expand fault_sel(SS_FAULT, absent, dg, sel, 0);
-    expand write_cache_from(SS, SS_BASE, 32, SS_LIMIT, SS_ATTR, sel, raw, addr, dg);
     let ng = binop and(g, null) : bits<1>;
+}
+
+fragment return_ss(sel: bits<16>, rpl: bits<8>, null_admissible: const, null_ok: bits<1>, g: bits<1>) {
+    expand check_return_ss(sel, rpl, null_admissible, null_ok, g) -> (raw, addr, dg, ng);
+    expand write_cache_from(SS, SS_BASE, 32, SS_LIMIT, SS_ATTR, sel, raw, addr, dg);
     expand null_ss_load(sel, ng);
 }
 
@@ -1500,7 +1805,7 @@ fragment merge_tss_word(new32: bits<1>, w32: bits<32>, w16: bits<16>) -> (r) {
 // are committed before the incoming segment descriptors are checked; a fault
 // there is raised with the new task's state in place. The TSS T bit raises
 // the debug trap after the switch.
-fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: const, from_iret: const, eip: const, g: bits<1>, ext: const) -> (new_eip) {
+fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: const, from_iret: const, eip: const, g: bits<1>, ext: const, shadow: const, ibt: const) -> (new_eip) {
     // New TSS limit: at least 67h (32-bit) or 2Bh (16-bit).
     expand dtype(raw) -> (new_type);
     expand bit(64, 3, new_type) -> (new32);
@@ -1517,6 +1822,11 @@ fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: c
 
     // Outgoing task.
     let old_sel = read reg TR : bits<16>;
+    static if shadow {
+        expand cet_task_check(from_iret, old_sel, sel, new_limit, new32, g, ext) -> (cet);
+        expand cpl() -> (source_cpl);
+        expand vm86() -> (source_vm86);
+    }
     let old_base64 = read reg TR_BASE : bits<64>;
     let old_base = trunc(old_base64) : bits<32>;
     let old_ar = read reg TR_ATTR : bits<32>;
@@ -1551,6 +1861,12 @@ fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: c
     let old_fs = read reg FS : bits<16>;
     let old_gs = read reg GS : bits<16>;
     let eip32 = const and(eip, 0xffffffff) : bits<32>;
+    static if shadow {
+        let old_offset = zext(eip32) : bits<64>;
+        let old_cs_base = read reg CS_BASE : bits<32>;
+        let source64 = const 0 : bits<1>;
+        expand far_shadow_lip(old_offset, old_cs_base, source64) -> (old_lip);
+    }
     expand tss_at(old_base, 0x20) -> (eip_at);
     store_cond linear(eip_at, eip32, o32);
     expand tss_at(old_base, 0x24) -> (flags_at);
@@ -1643,6 +1959,18 @@ fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: c
     let trap_word = select(new32, trap_32, zero16);
     expand bit(16, 0, trap_word) -> (trap_bit);
 
+    static if shadow {
+        expand bit(32, 17, new_flags) -> (destination_vm86);
+        expand rpl_of(new_cs) -> (destination_rpl);
+        let destination_cpl = select(destination_vm86, (const 3 : bits<8>), destination_rpl);
+        expand cet_task_outgoing(from_call, from_iret, source_cpl, source_vm86, destination_cpl,
+                                 old_cs, old_lip, cet)
+            -> (saved_cs, saved_lip, saved_ssp, push_frame, verify_frame, save_pl3, clear_old);
+        expand cet_task_commit_outgoing(saved_ssp, save_pl3, clear_old);
+        expand not1(destination_vm86) -> (destination_protected);
+        expand cet_far_shadow_active(destination_cpl, destination_protected) -> (destination_shadow);
+        expand write_guarded(SHSTK_ENABLED, 1, destination_shadow, g);
+    }
     static if from_call {
         expand ori(32, new_flags, 0x4000) -> (new_flags);
         expand tss_at(new_base, 0) -> (link_at);
@@ -1655,7 +1983,7 @@ fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: c
     }
     // TR, CR0.TS, CR3.
     let tr_base = zext(new_base) : bits<64>;
-    expand write_tr(sel, raw, tr_base, g);
+    expand write_tr(sel, raw, tr_base, g, 0);
     let cr0 = read reg CR0 : bits<64>;
     expand ori(64, cr0, 8) -> (cr0_ts);
     expand write_guarded(CR0, 64, cr0_ts, g);
@@ -1680,10 +2008,11 @@ fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: c
     expand write_guarded(DS, 16, new_ds, g);
     expand write_guarded(FS, 16, new_fs, g);
     expand write_guarded(GS, 16, new_gs, g);
-    // Commit point: faults after this are raised in the new task.
+    // Commit point: faults after this are raised in the new task. Fault
+    // delivery still needs the incoming EIP, which the trap IR cannot carry.
     commit;
 
-    expand load_ldtr(TS, TS, new_ldt, g, ext);
+    expand load_ldtr(TS, TS, new_ldt, g, ext, 0);
     expand bit(32, 17, new_flags) -> (vm);
     let gv = binop and(g, vm) : bits<1>;
     expand not1(vm) -> (not_vm);
@@ -1719,6 +2048,15 @@ fragment switch_tasks(sel: bits<16>, raw: bits<64>, addr: bits<64>, from_call: c
     expand load_data_at(TS, ES, ES_BASE, 32, ES_LIMIT, ES_ATTR, new_es, new_cpl, gp, ext);
     expand load_data_at(TS, FS, FS_BASE, 64, FS_LIMIT, FS_ATTR, new_fs, new_cpl, gp, ext);
     expand load_data_at(TS, GS, GS_BASE, 64, GS_LIMIT, GS_ATTR, new_gs, new_cpl, gp, ext);
+    static if shadow {
+        let new_offset = zext(new_eip) : bits<64>;
+        let new_cs_base = read reg CS_BASE : bits<32>;
+        let destination64 = const 0 : bits<1>;
+        expand far_shadow_lip(new_offset, new_cs_base, destination64) -> (new_lip);
+        expand cet_task_incoming(from_iret, ibt, sel, new_base, destination_cpl, destination_vm86,
+                                 new_cs, new_lip, saved_cs, saved_lip, saved_ssp,
+                                 push_frame, verify_frame, cet, ext);
+    }
     let cs_limit = read reg CS_LIMIT : bits<32>;
     expand check_eip(32, new_eip, cs_limit, g, ext);
     let debug = binop and(g, trap_bit) : bits<1>;
@@ -1742,13 +2080,12 @@ fragment far_pointer_operand() -> (offset, selector) {
 
 // Push CS:(E)IP for a far CALL in `slot`-bit slots on the current stack
 // where `g` holds.
-fragment push_far_return(sp: bits<addr_width>, old_cs: bits<16>, slot: const, wide: const, g: bits<1>) {
+fragment stage_far_return(sp: bits<addr_width>, old_cs: bits<16>, slot: const, wide: const, g: bits<1>) -> (ip_slot) {
     expand sp_sub(sp, shr(slot, 3)) -> (cs_slot);
     expand push_selector(cs_slot, old_cs, slot, wide, g, 0);
     expand sp_sub(cs_slot, shr(slot, 3)) -> (ip_slot);
     let ret = const and(next_addr, mask(slot)) : bits<slot>;
     expand push_at(ip_slot, ret, slot, g, 0);
-    expand write_stack_pointer(ip_slot, g);
 }
 
 // Parameter `n` of an inter-privilege call through a `slot`-bit gate, read
@@ -1761,9 +2098,9 @@ fragment copy_parameter(old_esp: bits<addr_width>, n: const, slot: const, params
 }
 
 // Push a copied parameter below `top`, which moves only where it is copied.
-fragment push_parameter(top: inout bits<32>, value: bits<slot>, slot: const, copied: bits<1>, code: bits<32>) {
+fragment push_parameter(top: inout bits<32>, value: bits<slot>, slot: const, copied: bits<1>, code: bits<32>, shadow: const) {
     expand esp_sub(top, shr(slot, 3)) -> (below);
-    expand push_new_stack(below, value, slot, copied, code);
+    expand push_new_stack(below, value, slot, copied, code, shadow);
     let top = select(copied, below, top);
 }
 
@@ -1773,7 +2110,7 @@ fragment push_parameter(top: inout bits<32>, value: bits<slot>, slot: const, cop
 // limit violations are #SS(new SS). The parameters are read from the old
 // stack before it is switched; ESP is the TSS's (32 bits whatever the code
 // size), and the pushes address the new SS by its own B bit.
-fragment legacy_more_privilege(mg: bits<1>, cdpl: bits<8>, params: bits<64>, gate32: bits<1>, old_cs: bits<16>, sp: bits<addr_width>) {
+fragment legacy_more_privilege(mg: bits<1>, cdpl: bits<8>, params: bits<64>, gate32: bits<1>, old_cs: bits<16>, sp: bits<addr_width>, shadow: const) -> (after) {
     expand legacy_tss_stack(cdpl, mg, 0) -> (new_ss, new_esp, ss_raw, ss_addr);
     let old_ss = read reg SS : bits<16>;
     let old_esp = snapshot(sp) : bits<addr_width>;
@@ -1851,100 +2188,114 @@ fragment legacy_more_privilege(mg: bits<1>, cdpl: bits<8>, params: bits<64>, gat
     let w16 = binop and(mg, gate16) : bits<1>;
     // 16-bit gate: SS, ESP, the parameters (highest first), CS, EIP.
     expand esp_sub(new_esp, 2) -> (ss_slot16);
-    expand push_new_stack_selector(ss_slot16, old_ss, 16, 0, w16, code);
+    expand push_new_stack_selector(ss_slot16, old_ss, 16, 0, w16, code, shadow);
     expand esp_sub(ss_slot16, 2) -> (top16);
     let esp_value16 = trunc(old_esp32) : bits<16>;
-    expand push_new_stack(top16, esp_value16, 16, w16, code);
-    expand push_parameter(inout top16, p16_31, 16, c16_31, code);
-    expand push_parameter(inout top16, p16_30, 16, c16_30, code);
-    expand push_parameter(inout top16, p16_29, 16, c16_29, code);
-    expand push_parameter(inout top16, p16_28, 16, c16_28, code);
-    expand push_parameter(inout top16, p16_27, 16, c16_27, code);
-    expand push_parameter(inout top16, p16_26, 16, c16_26, code);
-    expand push_parameter(inout top16, p16_25, 16, c16_25, code);
-    expand push_parameter(inout top16, p16_24, 16, c16_24, code);
-    expand push_parameter(inout top16, p16_23, 16, c16_23, code);
-    expand push_parameter(inout top16, p16_22, 16, c16_22, code);
-    expand push_parameter(inout top16, p16_21, 16, c16_21, code);
-    expand push_parameter(inout top16, p16_20, 16, c16_20, code);
-    expand push_parameter(inout top16, p16_19, 16, c16_19, code);
-    expand push_parameter(inout top16, p16_18, 16, c16_18, code);
-    expand push_parameter(inout top16, p16_17, 16, c16_17, code);
-    expand push_parameter(inout top16, p16_16, 16, c16_16, code);
-    expand push_parameter(inout top16, p16_15, 16, c16_15, code);
-    expand push_parameter(inout top16, p16_14, 16, c16_14, code);
-    expand push_parameter(inout top16, p16_13, 16, c16_13, code);
-    expand push_parameter(inout top16, p16_12, 16, c16_12, code);
-    expand push_parameter(inout top16, p16_11, 16, c16_11, code);
-    expand push_parameter(inout top16, p16_10, 16, c16_10, code);
-    expand push_parameter(inout top16, p16_9, 16, c16_9, code);
-    expand push_parameter(inout top16, p16_8, 16, c16_8, code);
-    expand push_parameter(inout top16, p16_7, 16, c16_7, code);
-    expand push_parameter(inout top16, p16_6, 16, c16_6, code);
-    expand push_parameter(inout top16, p16_5, 16, c16_5, code);
-    expand push_parameter(inout top16, p16_4, 16, c16_4, code);
-    expand push_parameter(inout top16, p16_3, 16, c16_3, code);
-    expand push_parameter(inout top16, p16_2, 16, c16_2, code);
-    expand push_parameter(inout top16, p16_1, 16, c16_1, code);
-    expand push_parameter(inout top16, p16_0, 16, c16_0, code);
+    expand push_new_stack(top16, esp_value16, 16, w16, code, shadow);
+    expand push_parameter(inout top16, p16_31, 16, c16_31, code, shadow);
+    expand push_parameter(inout top16, p16_30, 16, c16_30, code, shadow);
+    expand push_parameter(inout top16, p16_29, 16, c16_29, code, shadow);
+    expand push_parameter(inout top16, p16_28, 16, c16_28, code, shadow);
+    expand push_parameter(inout top16, p16_27, 16, c16_27, code, shadow);
+    expand push_parameter(inout top16, p16_26, 16, c16_26, code, shadow);
+    expand push_parameter(inout top16, p16_25, 16, c16_25, code, shadow);
+    expand push_parameter(inout top16, p16_24, 16, c16_24, code, shadow);
+    expand push_parameter(inout top16, p16_23, 16, c16_23, code, shadow);
+    expand push_parameter(inout top16, p16_22, 16, c16_22, code, shadow);
+    expand push_parameter(inout top16, p16_21, 16, c16_21, code, shadow);
+    expand push_parameter(inout top16, p16_20, 16, c16_20, code, shadow);
+    expand push_parameter(inout top16, p16_19, 16, c16_19, code, shadow);
+    expand push_parameter(inout top16, p16_18, 16, c16_18, code, shadow);
+    expand push_parameter(inout top16, p16_17, 16, c16_17, code, shadow);
+    expand push_parameter(inout top16, p16_16, 16, c16_16, code, shadow);
+    expand push_parameter(inout top16, p16_15, 16, c16_15, code, shadow);
+    expand push_parameter(inout top16, p16_14, 16, c16_14, code, shadow);
+    expand push_parameter(inout top16, p16_13, 16, c16_13, code, shadow);
+    expand push_parameter(inout top16, p16_12, 16, c16_12, code, shadow);
+    expand push_parameter(inout top16, p16_11, 16, c16_11, code, shadow);
+    expand push_parameter(inout top16, p16_10, 16, c16_10, code, shadow);
+    expand push_parameter(inout top16, p16_9, 16, c16_9, code, shadow);
+    expand push_parameter(inout top16, p16_8, 16, c16_8, code, shadow);
+    expand push_parameter(inout top16, p16_7, 16, c16_7, code, shadow);
+    expand push_parameter(inout top16, p16_6, 16, c16_6, code, shadow);
+    expand push_parameter(inout top16, p16_5, 16, c16_5, code, shadow);
+    expand push_parameter(inout top16, p16_4, 16, c16_4, code, shadow);
+    expand push_parameter(inout top16, p16_3, 16, c16_3, code, shadow);
+    expand push_parameter(inout top16, p16_2, 16, c16_2, code, shadow);
+    expand push_parameter(inout top16, p16_1, 16, c16_1, code, shadow);
+    expand push_parameter(inout top16, p16_0, 16, c16_0, code, shadow);
     expand esp_sub(top16, 2) -> (cs_slot16);
-    expand push_new_stack_selector(cs_slot16, old_cs, 16, 0, w16, code);
+    expand push_new_stack_selector(cs_slot16, old_cs, 16, 0, w16, code, shadow);
     expand esp_sub(cs_slot16, 2) -> (ip_slot16);
     let ret16 = const and(next_addr, mask(16)) : bits<16>;
-    expand push_new_stack(ip_slot16, ret16, 16, w16, code);
-    expand write_esp(ip_slot16, w16);
+    expand push_new_stack(ip_slot16, ret16, 16, w16, code, shadow);
     let w32 = binop and(mg, gate32) : bits<1>;
     // 32-bit gate: SS, ESP, the parameters (highest first), CS, EIP.
     expand esp_sub(new_esp, 4) -> (ss_slot32);
-    expand push_new_stack_selector(ss_slot32, old_ss, 32, 1, w32, code);
+    expand push_new_stack_selector(ss_slot32, old_ss, 32, 1, w32, code, shadow);
     expand esp_sub(ss_slot32, 4) -> (top32);
-    expand push_new_stack(top32, old_esp32, 32, w32, code);
-    expand push_parameter(inout top32, p32_31, 32, c32_31, code);
-    expand push_parameter(inout top32, p32_30, 32, c32_30, code);
-    expand push_parameter(inout top32, p32_29, 32, c32_29, code);
-    expand push_parameter(inout top32, p32_28, 32, c32_28, code);
-    expand push_parameter(inout top32, p32_27, 32, c32_27, code);
-    expand push_parameter(inout top32, p32_26, 32, c32_26, code);
-    expand push_parameter(inout top32, p32_25, 32, c32_25, code);
-    expand push_parameter(inout top32, p32_24, 32, c32_24, code);
-    expand push_parameter(inout top32, p32_23, 32, c32_23, code);
-    expand push_parameter(inout top32, p32_22, 32, c32_22, code);
-    expand push_parameter(inout top32, p32_21, 32, c32_21, code);
-    expand push_parameter(inout top32, p32_20, 32, c32_20, code);
-    expand push_parameter(inout top32, p32_19, 32, c32_19, code);
-    expand push_parameter(inout top32, p32_18, 32, c32_18, code);
-    expand push_parameter(inout top32, p32_17, 32, c32_17, code);
-    expand push_parameter(inout top32, p32_16, 32, c32_16, code);
-    expand push_parameter(inout top32, p32_15, 32, c32_15, code);
-    expand push_parameter(inout top32, p32_14, 32, c32_14, code);
-    expand push_parameter(inout top32, p32_13, 32, c32_13, code);
-    expand push_parameter(inout top32, p32_12, 32, c32_12, code);
-    expand push_parameter(inout top32, p32_11, 32, c32_11, code);
-    expand push_parameter(inout top32, p32_10, 32, c32_10, code);
-    expand push_parameter(inout top32, p32_9, 32, c32_9, code);
-    expand push_parameter(inout top32, p32_8, 32, c32_8, code);
-    expand push_parameter(inout top32, p32_7, 32, c32_7, code);
-    expand push_parameter(inout top32, p32_6, 32, c32_6, code);
-    expand push_parameter(inout top32, p32_5, 32, c32_5, code);
-    expand push_parameter(inout top32, p32_4, 32, c32_4, code);
-    expand push_parameter(inout top32, p32_3, 32, c32_3, code);
-    expand push_parameter(inout top32, p32_2, 32, c32_2, code);
-    expand push_parameter(inout top32, p32_1, 32, c32_1, code);
-    expand push_parameter(inout top32, p32_0, 32, c32_0, code);
+    expand push_new_stack(top32, old_esp32, 32, w32, code, shadow);
+    expand push_parameter(inout top32, p32_31, 32, c32_31, code, shadow);
+    expand push_parameter(inout top32, p32_30, 32, c32_30, code, shadow);
+    expand push_parameter(inout top32, p32_29, 32, c32_29, code, shadow);
+    expand push_parameter(inout top32, p32_28, 32, c32_28, code, shadow);
+    expand push_parameter(inout top32, p32_27, 32, c32_27, code, shadow);
+    expand push_parameter(inout top32, p32_26, 32, c32_26, code, shadow);
+    expand push_parameter(inout top32, p32_25, 32, c32_25, code, shadow);
+    expand push_parameter(inout top32, p32_24, 32, c32_24, code, shadow);
+    expand push_parameter(inout top32, p32_23, 32, c32_23, code, shadow);
+    expand push_parameter(inout top32, p32_22, 32, c32_22, code, shadow);
+    expand push_parameter(inout top32, p32_21, 32, c32_21, code, shadow);
+    expand push_parameter(inout top32, p32_20, 32, c32_20, code, shadow);
+    expand push_parameter(inout top32, p32_19, 32, c32_19, code, shadow);
+    expand push_parameter(inout top32, p32_18, 32, c32_18, code, shadow);
+    expand push_parameter(inout top32, p32_17, 32, c32_17, code, shadow);
+    expand push_parameter(inout top32, p32_16, 32, c32_16, code, shadow);
+    expand push_parameter(inout top32, p32_15, 32, c32_15, code, shadow);
+    expand push_parameter(inout top32, p32_14, 32, c32_14, code, shadow);
+    expand push_parameter(inout top32, p32_13, 32, c32_13, code, shadow);
+    expand push_parameter(inout top32, p32_12, 32, c32_12, code, shadow);
+    expand push_parameter(inout top32, p32_11, 32, c32_11, code, shadow);
+    expand push_parameter(inout top32, p32_10, 32, c32_10, code, shadow);
+    expand push_parameter(inout top32, p32_9, 32, c32_9, code, shadow);
+    expand push_parameter(inout top32, p32_8, 32, c32_8, code, shadow);
+    expand push_parameter(inout top32, p32_7, 32, c32_7, code, shadow);
+    expand push_parameter(inout top32, p32_6, 32, c32_6, code, shadow);
+    expand push_parameter(inout top32, p32_5, 32, c32_5, code, shadow);
+    expand push_parameter(inout top32, p32_4, 32, c32_4, code, shadow);
+    expand push_parameter(inout top32, p32_3, 32, c32_3, code, shadow);
+    expand push_parameter(inout top32, p32_2, 32, c32_2, code, shadow);
+    expand push_parameter(inout top32, p32_1, 32, c32_1, code, shadow);
+    expand push_parameter(inout top32, p32_0, 32, c32_0, code, shadow);
     expand esp_sub(top32, 4) -> (cs_slot32);
-    expand push_new_stack_selector(cs_slot32, old_cs, 32, 1, w32, code);
+    expand push_new_stack_selector(cs_slot32, old_cs, 32, 1, w32, code, shadow);
     expand esp_sub(cs_slot32, 4) -> (ip_slot32);
     let ret32 = const and(next_addr, mask(32)) : bits<32>;
-    expand push_new_stack(ip_slot32, ret32, 32, w32, code);
-    expand write_esp(ip_slot32, w32);
+    expand push_new_stack(ip_slot32, ret32, 32, w32, code, shadow);
+    let after = select(gate32, ip_slot32, ip_slot16);
 }
 
 // Push CS:(E)IP in operand-size slots.
-fragment push_far_return_operand(sp: bits<addr_width>, old_cs: bits<16>, g: bits<1>) {
+fragment stage_far_return_operand(sp: bits<addr_width>, old_cs: bits<16>, g: bits<1>) -> (after) {
     static if dst_width_eq(16) {
-        expand push_far_return(sp, old_cs, 16, 0, g);
+        expand stage_far_return(sp, old_cs, 16, 0, g) -> (after);
     } else {
-        expand push_far_return(sp, old_cs, dst_width, 1, g);
+        expand stage_far_return(sp, old_cs, dst_width, 1, g) -> (after);
+    }
+}
+
+fragment far_shadow_lip(offset: bits<64>, base: bits<32>, mode64: bits<1>) -> (lip) {
+    let base64 = zext(base) : bits<64>;
+    let sum = binop add(base64, offset) : bits<64>;
+    let low = trunc(sum) : bits<32>;
+    let legacy = zext(low) : bits<64>;
+    let lip = select(mode64, offset, legacy);
+}
+
+fragment set_effective_far_shadow(cpl: bits<8>, transfer: bits<1>) {
+    expand cet_far_shadow_enabled(cpl) -> (enabled);
+    when transfer {
+        write reg SHSTK_ENABLED <- enabled : bits<1>;
     }
 }
 
@@ -1961,8 +2312,9 @@ fragment push_far_return_operand(sp: bits<addr_width>, old_cs: bits<16>, g: bits
 //   the TSS (`legacy_more_privilege`; in IA-32e mode the 64-bit TSS's RSPn
 //   with a null SS and 8-byte slots, no parameters).
 // * A task gate or TSS (outside IA-32e mode): `SWITCH-TASKS`, nested for CALL.
-template far_jump_call(call: width) @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template far_jump_call(call: width, ibt: width, shadow: width) {
+    let cr4 = read reg CR4 : bits<64>;
+    expand require_cet_transfer_route(cr4, ibt, shadow);
     expand far_pointer_operand() -> (offset, selector);
     let always = const 1 : bits<1>;
     let offset64 = zext(offset) : bits<64>;
@@ -1980,7 +2332,8 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
         let limit = read reg CS_LIMIT : bits<32>;
         expand check_eip(32, eip, limit, real_or_v86, 0);
         static if call {
-            expand push_far_return_operand(sp, old_cs, real_or_v86);
+            expand stage_far_return_operand(sp, old_cs, real_or_v86) -> (real_sp);
+            expand write_stack_pointer(real_sp, real_or_v86);
         }
         expand real_mode_load(CS, CS_BASE, 32, selector, real);
         expand v86_load(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, selector, v86);
@@ -1988,6 +2341,7 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
 
     // Protected and IA-32e mode.
     expand lma() -> (ia32e);
+    let fred = binop and(cr4[CR4.FRED], ia32e) : bits<1>;
     expand not1(ia32e) -> (not_ia32e);
     expand cpl() -> (level);
     expand null_selector(selector) -> (null);
@@ -2029,6 +2383,8 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
     expand long_and_default(raw) -> (ld_raw);
     let ld = binop and(ld_raw, ia32e) : bits<1>;
     let code_bad = binop or(ld, code_privilege_bad) : bits<1>;
+    expand fred_denies_compatibility(fred, level, raw) -> (compatibility_disallowed);
+    let code_bad = binop or(code_bad, compatibility_disallowed) : bits<1>;
     expand fault_sel(GP, code_bad, cg, selector, 0);
     expand bit(64, 47, raw) -> (code_present);
     expand not1(code_present) -> (code_absent);
@@ -2039,17 +2395,51 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
     expand andi(64, offset64, 0xffffffff) -> (low_offset);
     let code_target = select(to64, offset64, low_offset);
     expand check_target(code_target, raw, to64, cg);
+    static if shadow {
+        static if long_mode {
+            let source64 = const 1 : bits<1>;
+            let old_cs_base = const 0 : bits<32>;
+        } else {
+            let source64 = const 0 : bits<1>;
+            let old_cs_base = read reg CS_BASE : bits<32>;
+        }
+        let old_ss_ar = read reg SS_ATTR : bits<32>;
+        let old_ss_dpl = zext(old_ss_ar[6:5]) : bits<8>;
+    }
     static if call {
-        expand push_far_return_operand(sp, old_cs, cg);
+        static if shadow {
+        } else {
+            static if ibt {
+                expand require_no_transfer_shadow_stack(level, level, cg);
+            }
+        }
+        expand stage_far_return_operand(sp, old_cs, cg) -> (code_sp);
+        static if shadow {
+            let old_offset = const and(next_addr, mask(dst_width)) : bits<64>;
+            expand far_shadow_lip(old_offset, old_cs_base, source64) -> (old_lip);
+            expand cet_far_call_same(level, old_cs, old_lip, to64, cg) -> (code_ssp, code_shadow);
+        } else {
+            expand write_stack_pointer(code_sp, cg);
+        }
     }
     let level16 = zext(level) : bits<16>;
     expand andi(16, selector, 0xfffc) -> (base_sel);
     let new_cs = binop or(base_sel, level16) : bits<16>;
     expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, new_cs, raw, addr, cg);
+    static if shadow {
+        static if call {
+            expand write_stack_pointer(code_sp, cg);
+            expand cet_far_commit_ssp(code_ssp, code_shadow);
+        }
+    }
     let target = select(cg, code_target, target);
 
     // ── call gate ──
     let gg = binop and(pg, gate) : bits<1>;
+    // Under FRED the gate faults before checking presence or fetching the
+    // second half of its descriptor.
+    expand fault_sel(GP, fred, gg, selector, 0);
+    let gg = binop andnot(gg, fred) : bits<1>;
     let gate_low = cmp ult(target_dpl, level);
     let gate_rpl = cmp ugt(rpl, target_dpl);
     let gate_bad_privilege = binop or(gate_low, gate_rpl) : bits<1>;
@@ -2125,20 +2515,42 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
         expand not1(cconf) -> (nonconf);
         let inner = cmp ult(cdpl, level);
         let more = binop and(nonconf, inner) : bits<1>;
+        let new_cpl = select(more, cdpl, level);
+        static if shadow {
+        } else {
+            static if ibt {
+                expand require_no_transfer_shadow_stack(level, new_cpl, gg2);
+            }
+        }
         let more_legacy = binop and(more, not_ia32e) : bits<1>;
         let mg = binop and(gg2, more_legacy) : bits<1>;
         expand not1(more) -> (not_more);
         let same_legacy = binop and(not_more, not_ia32e) : bits<1>;
         let sg = binop and(gg2, same_legacy) : bits<1>;
+        expand not1(gate_c) -> (gate_narrow);
+        let sg16 = binop and(sg, gate_narrow) : bits<1>;
+        let sg32 = binop and(sg, gate_c) : bits<1>;
         static if long_mode {
+            let sp16 = snapshot(sp) : bits<addr_width>;
+            let sp32 = snapshot(sp) : bits<addr_width>;
+            let legacy_switched = const 0 : bits<32>;
         } else {
             // Same privilege: push CS:EIP in gate-size slots.
-            expand not1(gate_c) -> (gate_narrow);
-            let sg16 = binop and(sg, gate_narrow) : bits<1>;
-            expand push_far_return(sp, old_cs, 16, 0, sg16);
-            let sg32 = binop and(sg, gate_c) : bits<1>;
-            expand push_far_return(sp, old_cs, 32, 1, sg32);
-            expand legacy_more_privilege(mg, cdpl, params, gate_c, old_cs, sp);
+            expand stage_far_return(sp, old_cs, 16, 0, sg16) -> (sp16);
+            static if shadow {
+            } else {
+                expand write_stack_pointer(sp16, sg16);
+            }
+            expand stage_far_return(sp, old_cs, 32, 1, sg32) -> (sp32);
+            static if shadow {
+            } else {
+                expand write_stack_pointer(sp32, sg32);
+            }
+            expand legacy_more_privilege(mg, cdpl, params, gate_c, old_cs, sp, shadow) -> (legacy_switched);
+            static if shadow {
+            } else {
+                expand write_esp(legacy_switched, mg);
+            }
         }
         // IA-32e: 8-byte slots on the 64-bit stack; no parameters.
         let more_wide = binop and(more, ia32e) : bits<1>;
@@ -2149,24 +2561,48 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
         let ret64 = const next_addr : bits<64>;
         let same_code = const 0 : bits<32>;
         expand push64_far_return(old_rsp, old_cs, ret64, swg, same_code) -> (same_rsp);
-        expand write_rsp64(same_rsp, swg);
+        static if shadow {
+        } else {
+            expand write_rsp64(same_rsp, swg);
+        }
         // More privilege: RSP from the 64-bit TSS's RSPn, SS null with RPL =
         // the new CPL.
         expand tss64_stack(cdpl, mwg, 0) -> (tss_rsp);
         let null_ss = zext(cdpl) : bits<16>;
         let ss_code = const 0 : bits<32>;
         let old_ss = read reg SS : bits<16>;
-        expand push64_stack_far_return(tss_rsp, old_ss, old_rsp, old_cs, ret64, mwg, ss_code) -> (switched_rsp);
+        expand push64_stack_far_return(tss_rsp, old_ss, old_rsp, old_cs, ret64, mwg, ss_code, new_cpl, shadow) -> (switched_rsp);
+        static if shadow {
+            let narrow_offset = const and(next_addr, mask(16)) : bits<64>;
+            let gate_offset = select(gate_c, ret64, narrow_offset);
+            expand far_shadow_lip(gate_offset, old_cs_base, source64) -> (old_lip);
+            let gate_same = binop and(gg2, not_more) : bits<1>;
+            let gate_switch = binop and(gg2, more) : bits<1>;
+            expand cet_far_call_same(level, old_cs, old_lip, ia32e, gate_same) -> (same_ssp, same_shadow);
+            expand cet_far_call_switch(level, new_cpl, old_ss_dpl, old_cs, old_lip, ia32e, ia32e, gate_switch)
+                -> (switched_ssp, switched_shadow, saved_pl3_ssp, save_pl3);
+            static if long_mode {
+            } else {
+                expand write_stack_pointer(sp16, sg16);
+                expand write_stack_pointer(sp32, sg32);
+                expand write_esp(legacy_switched, mg);
+            }
+            expand write_rsp64(same_rsp, swg);
+        }
         expand write_rsp64(switched_rsp, mwg);
         expand null_ss_load(null_ss, mwg);
-        // CS RPL becomes the new CPL (DPL for more privilege, CPL otherwise).
-        let new_cpl = select(more, cdpl, level);
     } else {
         let new_cpl = snapshot(level) : bits<8>;
     }
     let new_cpl16 = zext(new_cpl) : bits<16>;
     let gate_cs = binop or(gate_target_sel, new_cpl16) : bits<16>;
     expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, gate_cs, craw, caddr, gg2);
+    static if shadow {
+        static if call {
+            expand cet_far_commit_ssp(same_ssp, same_shadow);
+            expand cet_far_commit_call_switch(switched_ssp, switched_shadow, saved_pl3_ssp, save_pl3);
+        }
+    }
     let target = select(gg2, gate_target, target);
 
     // ── task gate / TSS (outside IA-32e mode) ──
@@ -2210,12 +2646,25 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
         // One switch for both: the TSS descriptor is the gate's or the
         // target's.
         let switching = binop or(tg, sg_tss) : bits<1>;
+        static if and(ibt, xor(shadow, 1)) {
+            expand require_no_cet_task_switch(switching);
+        }
         let switch_sel = select(tg, tss_sel, selector);
         let switch_raw = select(tg, td_raw, raw);
         let switch_addr = select(tg, td_addr, addr);
-        expand switch_tasks(switch_sel, switch_raw, switch_addr, call, 0, and(next_addr, mask(addr_width)), switching, 0) -> (task_eip32);
+        expand switch_tasks(switch_sel, switch_raw, switch_addr, call, 0, and(next_addr, mask(addr_width)), switching, 0, shadow, ibt) -> (task_eip32);
         let task_eip = zext(task_eip32) : bits<64>;
         let target = select(switching, task_eip, target);
+    }
+    static if shadow {
+        let destination = select(gg2, new_cpl, level);
+        let transfer = binop or(cg, gg2) : bits<1>;
+        expand set_effective_far_shadow(destination, transfer);
+    }
+    static if ibt {
+        let destination = select(gg2, new_cpl16, level16);
+        let transfer = binop or(cg, gg2) : bits<1>;
+        expand cet_ibt_arm_destination(destination, transfer);
     }
     static if call {
         call indirect(target) mode dynamic link next_instruction timing before_transfer;
@@ -2232,7 +2681,7 @@ template far_jump_call(call: width) @fidelity(exact, error_codes) {
 // pops SS:ESP from the released stack (`return_ss`, null admissible when
 // returning to 64-bit code), releases the immediate again on the new stack
 // and nulls the data segments the new level may not use.
-fragment far_return_body(release: const) {
+fragment far_return_body(release: const, ibt: const, shadow: const, fred: bits<1>) {
     let sp = read reg RSP : bits<addr_width>;
     let always = const 1 : bits<1>;
     expand pop_at(sp, 0, dst_width, always, 0) -> (ip_slot);
@@ -2257,8 +2706,14 @@ fragment far_return_body(release: const) {
 
     // Protected and IA-32e mode.
     expand cpl() -> (level);
-    expand return_cs(cs, level, protected) -> (raw, addr);
+    expand return_cs(cs, level, fred, protected) -> (raw, addr);
     expand rpl_of(cs) -> (rpl);
+    static if shadow {
+    } else {
+        static if ibt {
+            expand require_no_transfer_shadow_stack(level, rpl, protected);
+        }
+    }
     let outer = cmp ugt(rpl, level);
     let og = binop and(protected, outer) : bits<1>;
     expand not1(outer) -> (not_outer);
@@ -2266,15 +2721,36 @@ fragment far_return_body(release: const) {
     expand enters_64(raw) -> (to64);
     // Same level.
     expand check_target(ip, raw, to64, same);
+    static if shadow {
+        expand desc_base(raw) -> (new_cs_base);
+        expand far_shadow_lip(ip, new_cs_base, to64) -> (target_lip);
+        expand cet_far_ret_same(level, cs, target_lip, to64, same) -> (same_ssp, same_shadow);
+    }
     expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, addr, same);
+    static if shadow {
+        expand cet_far_commit_ssp(same_ssp, same_shadow);
+    }
     expand write_stack_pointer(after, same);
     // Outer level: ESP and SS follow the released bytes.
     expand pop_at(after, 0, dst_width, og, 0) -> (esp_slot);
     expand pop_at(after, shr(dst_width, 3), dst_width, og, 0) -> (ss_slot);
     let new_ss = trunc(ss_slot) : bits<16>;
-    expand return_ss(new_ss, rpl, 1, to64, og);
-    expand check_target(ip, raw, to64, og);
-    expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, addr, og);
+    static if shadow {
+        expand check_return_ss(new_ss, rpl, 1, to64, og) -> (ss_raw, ss_addr, ss_desc, ss_null);
+        expand check_target(ip, raw, to64, og);
+        expand cet_far_ret_switch(level, rpl, cs, target_lip, to64, og)
+            -> (outer_ssp, outer_shadow, token, release_token);
+        expand set_accessed(ss_raw, ss_addr, ss_desc);
+        expand set_accessed(raw, addr, og);
+        expand cet_far_commit_ret_switch(level, outer_ssp, outer_shadow, token, release_token);
+        expand write_accessed_cache(SS, SS_BASE, 32, SS_LIMIT, SS_ATTR, new_ss, ss_raw, ss_desc);
+        expand null_ss_load(new_ss, ss_null);
+        expand write_accessed_cache(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, og);
+    } else {
+        expand return_ss(new_ss, rpl, 1, to64, og);
+        expand check_target(ip, raw, to64, og);
+        expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, addr, og);
+    }
     // The popped operand-size ESP at the address width: 64-bit mode and a
     // 16-bit slot only widen; a 32-bit slot outside 64-bit mode narrows to a
     // 16- or 32-bit address width.
@@ -2290,15 +2766,21 @@ fragment far_return_body(release: const) {
     expand addi(addr_width, new_esp_popped, release) -> (new_esp);
     expand write_stack_pointer(new_esp, og);
     expand nullify_data_segments(rpl, og);
+    static if shadow {
+        expand set_effective_far_shadow(rpl, protected);
+    }
     return ip mode dynamic;
 }
 
-template far_return() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template far_return(ibt: width, shadow: width) {
+    let cr4 = read reg CR4 : bits<64>;
+    expand require_cet_transfer_route(cr4, ibt, shadow);
+    expand lma() -> (ia32e);
+    let fred = binop and(cr4[CR4.FRED], ia32e) : bits<1>;
     static if operand_count >= 1 {
-        expand far_return_body(imm_of_operand(0));
+        expand far_return_body(imm_of_operand(0), ibt, shadow, fred);
     } else {
-        expand far_return_body(0);
+        expand far_return_body(0, ibt, shadow, fred);
     }
 }
 
@@ -2340,7 +2822,9 @@ fragment protected_iret_flags(old: bits<32>, flags: bits<32>, level: bits<8>, wi
 // 16-bit IRET under CR4.VME), the NT task return, the return to
 // virtual-8086 mode, and the protected same/outer-privilege return. Returns
 // the 64-bit target.
-fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>, old: bits<32>, level: bits<8>, legacy: bits<1>) -> (legacy_target) {
+fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>, old: bits<32>,
+                                 level: bits<8>, legacy: bits<1>, ibt: const,
+                                 shadow: const) -> (legacy_target) {
     expand pe() -> (pe_bit);
     expand vm86() -> (vm);
     expand not1(pe_bit) -> (real);
@@ -2438,6 +2922,10 @@ fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>,
     }
     let v86_flags = binop or(v86_kept, v86_loaded) : bits<32>;
     expand write_eflags(v86_flags, vg);
+    static if shadow {
+        let unprotected = binop or(real, vmode) : bits<1>;
+        expand write_guarded(SHSTK_ENABLED, 1, (const 0 : bits<1>), unprotected);
+    }
 
     // ── task return (NT = 1) ──
     let tr_base64 = read reg TR_BASE : bits<64>;
@@ -2455,7 +2943,10 @@ fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>,
     expand bit(64, 47, link_raw) -> (link_present);
     expand not1(link_present) -> (link_absent);
     expand fault_sel(NP, link_absent, task, link, 0);
-    expand switch_tasks(link, link_raw, link_addr, 0, 1, and(next_addr, mask(addr_width)), task, 0) -> (task_eip);
+    static if and(ibt, xor(shadow, 1)) {
+        expand require_no_cet_task_switch(task);
+    }
+    expand switch_tasks(link, link_raw, link_addr, 0, 1, and(next_addr, mask(addr_width)), task, 0, shadow, ibt) -> (task_eip);
 
     // ── protected-mode return (NT = 0) ──
     // Return to virtual-8086 mode: a 32-bit image with VM set at CPL 0.
@@ -2470,6 +2961,22 @@ fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>,
     expand not1(to_v86_any) -> (not_to_v86);
     let pm = binop and(normal, not_to_v86) : bits<1>;
     static if wide {
+        static if add(ibt, shadow) {
+            // IRETD checks the raw CPL3 controls before restoring the rest
+            // of the virtual-8086 frame, where CET cannot be enabled.
+            expand bit(64, 23, cr4) -> (cet);
+            let user_control = read reg IA32_U_CET : bits<64>;
+            expand bit(64, 0, user_control) -> (user_shadow);
+            let user_ibt = user_control[IA32_U_CET.ENDBR_EN];
+            let user_cet = binop or(user_shadow, user_ibt) : bits<1>;
+            let enabled = binop and(cet, user_cet) : bits<1>;
+            expand fault0(GP, enabled, to_v86, 0);
+        }
+        // Intel checks the new v8086 code limit before the extended frame.
+        let v86_limit = const 0xffff : bits<32>;
+        static if shadow {
+            expand check_eip(32, eip, v86_limit, to_v86, 0);
+        }
         expand pop_at(sp, 12, 32, to_v86, 0) -> (v86_esp_slot);
         expand pop_at(sp, 16, 32, to_v86, 0) -> (v86_ss_slot);
         let v86_ss = trunc(v86_ss_slot) : bits<16>;
@@ -2481,9 +2988,24 @@ fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>,
         let v86_fs = trunc(v86_fs_slot) : bits<16>;
         expand pop_at(sp, 32, 32, to_v86, 0) -> (v86_gs_slot);
         let v86_gs = trunc(v86_gs_slot) : bits<16>;
-        // The virtual-8086 CS being loaded has the limit FFFFh.
-        let v86_limit = const 0xffff : bits<32>;
-        expand check_eip(32, eip, v86_limit, to_v86, 0);
+        static if shadow {
+            let destination = const 3 : bits<8>;
+            let no = const 0 : bits<1>;
+            let yes = const 1 : bits<1>;
+            let target_lip = const 0 : bits<64>;
+            expand cet_interrupt_iret(level, destination, cs, target_lip, no, no, yes, to_v86)
+                -> (next_ssp, load_shadow, token, release_token);
+            expand cet_far_commit_ret_switch(level, next_ssp, load_shadow, token, release_token);
+            expand write_guarded(SHSTK_ENABLED, 1, no, to_v86);
+        } else {
+            expand check_eip(32, eip, v86_limit, to_v86, 0);
+            static if ibt {
+                // A successful V86 return can still release the supervisor's
+                // shadow-stack token.
+                let destination = const 3 : bits<8>;
+                expand require_no_transfer_shadow_stack(level, destination, to_v86);
+            }
+        }
         expand write_eflags(flags, to_v86);
         expand v86_load(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, to_v86);
         expand v86_load(SS, SS_BASE, 32, SS_LIMIT, SS_ATTR, v86_ss, to_v86);
@@ -2496,7 +3018,8 @@ fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>,
         expand andi(32, eip, 0xffff) -> (v86_eip);
         let target = select(to_v86, v86_eip, target);
     }
-    expand return_cs(cs, level, pm) -> (raw, addr);
+    let no_fred = const 0 : bits<1>;
+    expand return_cs(cs, level, no_fred, pm) -> (raw, addr);
     expand rpl_of(cs) -> (rpl);
     let outer = cmp ugt(rpl, level);
     let og = binop and(pm, outer) : bits<1>;
@@ -2506,10 +3029,31 @@ fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>,
     expand pop_at(sp, mul(4, shr(size, 3)), size, og, 0) -> (ss_slot);
     let new_ss = trunc(ss_slot) : bits<16>;
     let no_null = const 0 : bits<1>;
-    expand return_ss(new_ss, rpl, 0, no_null, og);
-    expand desc_limit(raw) -> (code_limit);
-    expand check_eip(32, eip, code_limit, pm, 0);
-    expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, addr, pm);
+    static if shadow {
+        expand check_return_ss(new_ss, rpl, 0, no_null, og) -> (ss_raw, ss_addr, ss_desc, ss_null);
+        expand desc_limit(raw) -> (code_limit);
+        expand check_eip(32, eip, code_limit, pm, 0);
+        let no = const 0 : bits<1>;
+        let ip = zext(eip) : bits<64>;
+        expand desc_base(raw) -> (new_cs_base);
+        expand far_shadow_lip(ip, new_cs_base, no) -> (target_lip);
+        expand cet_interrupt_iret(level, rpl, cs, target_lip, no, no, no, pm)
+            -> (next_ssp, load_shadow, token, release_token);
+        expand set_accessed(ss_raw, ss_addr, ss_desc);
+        expand set_accessed(raw, addr, pm);
+        expand cet_far_commit_ret_switch(level, next_ssp, load_shadow, token, release_token);
+        expand write_accessed_cache(SS, SS_BASE, 32, SS_LIMIT, SS_ATTR, new_ss, ss_raw, ss_desc);
+        expand write_accessed_cache(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, pm);
+        expand set_effective_far_shadow(rpl, pm);
+    } else {
+        expand return_ss(new_ss, rpl, 0, no_null, og);
+        expand desc_limit(raw) -> (code_limit);
+        expand check_eip(32, eip, code_limit, pm, 0);
+        static if ibt {
+            expand require_no_transfer_shadow_stack(level, rpl, pm);
+        }
+        expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, addr, pm);
+    }
     expand protected_iret_flags(old, flags, level, wide) -> (merged);
     expand write_eflags(merged, pm);
     expand write_stack_pointer(after, same);
@@ -2528,14 +3072,16 @@ fragment legacy_interrupt_return(size: const, wide: const, sp: bits<addr_width>,
 // IRET/IRETD/IRETQ with a `size`-bit image (`wide`: 32 or 64 bits). NMI unblocking is visible even
 // when IRET faults. In IA-32e mode NT is #GP(0), and an IRET begun in 64-bit
 // mode always pops SS:RSP; outside IA-32e mode `legacy_interrupt_return`.
-template interrupt_return(size: width, wide: width) @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template interrupt_return(size: width, wide: width, ibt: width, shadow: width) {
+    let cr4 = read reg CR4 : bits<64>;
+    expand require_cet_transfer_route(cr4, ibt, shadow);
     let unblocked = const 0 : bits<1>;
     let always = const 1 : bits<1>;
     expand write_guarded(NMI_BLOCKED, 1, unblocked, always);
     commit;
 
     expand lma() -> (ia32e);
+    let fred = binop and(cr4[CR4.FRED], ia32e) : bits<1>;
     expand not1(ia32e) -> (not_ia32e);
     expand eflag_bit(14) -> (nt);
     expand eflags() -> (old);
@@ -2549,7 +3095,7 @@ template interrupt_return(size: width, wide: width) @fidelity(exact, error_codes
     static if long_mode {
         let legacy_target = const 0 : bits<64>;
     } else {
-        expand legacy_interrupt_return(size, wide, sp, old, level, not_ia32e) -> (legacy_target);
+        expand legacy_interrupt_return(size, wide, sp, old, level, not_ia32e, ibt, shadow) -> (legacy_target);
     }
 
     let ia = binop and(ia32e, not_nt) : bits<1>;
@@ -2560,7 +3106,7 @@ template interrupt_return(size: width, wide: width) @fidelity(exact, error_codes
     expand pop_at(sp, shr(size, 2), size, ia, 0) -> (flags_slot);
     let flags_image = snapshot(flags_slot) : bits<size>;
     let flags = resize(flags_image) : bits<32>;
-    expand return_cs(cs, level, ia) -> (raw, addr);
+    expand return_cs(cs, level, fred, ia) -> (raw, addr);
     expand rpl_of(cs) -> (rpl);
     let outer = cmp ugt(rpl, level);
     // SS:RSP is popped for an outer return, and by any IRET begun in 64-bit
@@ -2577,9 +3123,34 @@ template interrupt_return(size: width, wide: width) @fidelity(exact, error_codes
     expand pop_at(sp, mul(4, shr(size, 3)), size, pg, 0) -> (ss_slot);
     let new_ss = trunc(ss_slot) : bits<16>;
     expand bit(64, 53, raw) -> (to64);
-    expand return_ss(new_ss, rpl, 1, to64, pg);
-    expand check_target(ip, raw, to64, ia);
-    expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, addr, ia);
+    static if shadow {
+        expand check_return_ss(new_ss, rpl, 1, to64, pg) -> (ss_raw, ss_addr, ss_desc, ss_null);
+        expand check_target(ip, raw, to64, ia);
+        let no = const 0 : bits<1>;
+        expand desc_base(raw) -> (new_cs_base);
+        expand far_shadow_lip(ip, new_cs_base, to64) -> (target_lip);
+        expand cet_interrupt_iret(level, rpl, cs, target_lip, ia32e, to64, no, ia)
+            -> (next_ssp, load_shadow, token, release_token);
+        // Same-stack IRET validates and restores the frame under FRED too.
+        // Defer only a return that would attempt to release a busy token.
+        let fred_token_release = binop and(fred, release_token) : bits<1>;
+        let modeled_shadow = unop not(fred_token_release) : bits<1>;
+        require modeled_shadow "architectural IRET with FRED and a change of shadow stack requires defined token-release semantics";
+        expand set_accessed(ss_raw, ss_addr, ss_desc);
+        expand set_accessed(raw, addr, ia);
+        expand cet_far_commit_ret_switch(level, next_ssp, load_shadow, token, release_token);
+        expand write_accessed_cache(SS, SS_BASE, 32, SS_LIMIT, SS_ATTR, new_ss, ss_raw, ss_desc);
+        expand null_ss_load(new_ss, ss_null);
+        expand write_accessed_cache(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, ia);
+        expand set_effective_far_shadow(rpl, ia);
+    } else {
+        expand return_ss(new_ss, rpl, 1, to64, pg);
+        expand check_target(ip, raw, to64, ia);
+        static if ibt {
+            expand require_no_transfer_shadow_stack(level, rpl, ia);
+        }
+        expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, cs, raw, addr, ia);
+    }
     expand protected_iret_flags(old, flags, level, wide) -> (merged);
     expand write_eflags(merged, ia);
     expand addi(addr_width, sp, mul(3, shr(size, 3))) -> (after);
@@ -2609,7 +3180,7 @@ template interrupt_return(size: width, wide: width) @fidelity(exact, error_codes
 // LAR/LSL/VERR/VERW share the selector checks: not null, inside its table,
 // and (unless conforming code) DPL >= CPL and DPL >= RPL. `valid` is the
 // instruction's type rule; ZF reports the result.
-fragment query_descriptor(selector: bits<16>) -> (raw, ok, code, data, rw, user) {
+fragment query_descriptor(selector: bits<16>) -> (raw, addr, ok, code, data, rw, user) {
     expand null_selector(selector) -> (null);
     expand not1(null) -> (not_null);
     expand fetch_descriptor(selector, not_null) -> (raw, addr, outside);
@@ -2643,7 +3214,7 @@ fragment or_system_type(acc: inout bits<1>, raw: bits<64>, ty: const) {
 template verify_segment(write: width) @fidelity(exact, error_codes) {
     expand protected_mode_only();
     let selector = read operand 0 : bits<16>;
-    expand query_descriptor(selector) -> (raw, ok, code, data, rw, user);
+    expand query_descriptor(selector) -> (raw, addr, ok, code, data, rw, user);
     static if write {
         let valid = binop and(data, rw) : bits<1>;
     } else {
@@ -2655,26 +3226,50 @@ template verify_segment(write: width) @fidelity(exact, error_codes) {
     finish fallthrough;
 }
 
-// Write a LAR/LSL result (`value`, 16 or 32 bits as `operand_width(0)` caps
-// it at 32) only where ZF is set: otherwise the destination is unmodified. In
-// 64-bit mode a 32-bit write would zero-extend, so with ZF clear the whole
-// register is unmodified.
-fragment write_query_result(ok: bits<1>, value: bits<32>) {
-    static if operand_width(0) >= 64 {
-        let wide = zext(value) : bits<64>;
-        let old = read operand 0 : bits<64>;
-        let result = select(ok, wide, old);
-        write operand 0 <- result;
+// Intel LSL validates the upper half of the 16-byte system descriptors in
+// IA-32e mode. AMD does so for LAR and LSL on LDT/TSS in 64-bit mode, and
+// for LAR on call gates in both IA-32e submodes. QEMU examines the low half.
+fragment query_extended_descriptor(selector: bits<16>, addr: bits<64>, ok: bits<1>, raw: bits<64>, system: bits<1>, ia32e: bits<1>, lar: const) -> (valid) {
+    let policy = choose DESCRIPTOR_QUERY_UPPER;
+    let amd = cmp eq(policy, (const 1 : bits<2>));
+    static if lar {
+        static if long_mode {
+            let check = snapshot(amd) : bits<1>;
+        } else {
+            expand is_system(raw, 0xc) -> (call_gate);
+            let check = binop and(amd, call_gate) : bits<1>;
+        }
     } else {
         static if long_mode {
-            let wide = zext(value) : bits<64>;
-            let old = read reg RAX[operand 0 from 0 count 16] : bits<64>;
-            let result = select(ok, wide, old);
-            write reg RAX[operand 0 from 0 count 16] <- result : bits<64>;
+            let check = cmp ne(policy, (const 2 : bits<2>));
         } else {
-            let old = read operand 0 : bits<32>;
-            let result = select(ok, value, old);
-            write operand 0 <- result;
+            let check = cmp eq(policy, (const 0 : bits<2>));
+        }
+    }
+    let wide_system = binop and(system, ia32e) : bits<1>;
+    let inspect = binop and(wide_system, check) : bits<1>;
+    let fetch = binop and(inspect, ok) : bits<1>;
+    expand fetch_upper(selector, addr, (const 0 : bits<1>), fetch) -> (high, outside);
+    let reserved = cmp ne(high[44:40], (const 0 : bits<5>));
+    let bad_upper = binop or(outside, reserved) : bits<1>;
+    let fail = binop and(fetch, bad_upper) : bits<1>;
+    let valid = binop andnot(ok, fail) : bits<1>;
+}
+
+// Only write the destination where ZF is set, including the zero extension
+// of an r32 write in 64-bit mode.
+fragment write_query_result(ok: bits<1>, value: bits<32>) {
+    when ok {
+        static if operand_width(0) >= 64 {
+            let result = zext(value) : bits<64>;
+            write decoded operand 0 <- result : bits<64> parent bits<64> preserve;
+        } else {
+            static if dst_width_eq(32) {
+                write decoded operand 0 <- value : bits<32> parent bits<64> zero_extend;
+            } else {
+                let result = trunc(value) : bits<16>;
+                write decoded operand 0 <- result : bits<16> parent bits<64> preserve;
+            }
         }
     }
 }
@@ -2685,7 +3280,7 @@ fragment write_query_result(ok: bits<1>, value: bits<32>) {
 template load_access_rights() @fidelity(exact, error_codes) {
     expand protected_mode_only();
     let selector = read operand 1 : bits<16>;
-    expand query_descriptor(selector) -> (raw, ok, code, data, rw, user);
+    expand query_descriptor(selector) -> (raw, addr, ok, code, data, rw, user);
     let legacy = const 0 : bits<1>;
     expand or_system_type(inout legacy, raw, 1);
     expand or_system_type(inout legacy, raw, 2);
@@ -2704,30 +3299,32 @@ template load_access_rights() @fidelity(exact, error_codes) {
     let system = select(ia32e, ia32e_types, legacy);
     let valid = binop or(user, system) : bits<1>;
     let ok = binop and(ok, valid) : bits<1>;
-    write flag zero <- ok;
+    expand query_extended_descriptor(selector, addr, ok, raw, system, ia32e, 1) -> (visible);
+    write flag zero <- visible;
     expand shri(64, raw, 32) -> (high64);
     let high = trunc(high64) : bits<32>;
     expand andi(32, high, 0xf0ff00) -> (rights);
     static if operand_width(0) >= 32 {
-        // Bits 19:16 of the result are undefined.
-        let undefined = choose unspecified : bits<4>;
-        let undefined_wide = zext(undefined) : bits<32>;
-        expand shli(32, undefined_wide, 16) -> (undefined_field);
-        let value = binop or(rights, undefined_field) : bits<32>;
-        expand write_query_result(ok, value);
+        let policy = choose LAR_LIMIT_FIELD;
+        let copies_limit = cmp eq(policy, (const 1 : bits<2>));
+        let clears_limit = cmp eq(policy, (const 2 : bits<2>));
+        let unspecified = choose unspecified : bits<4>;
+        let default_field = select(clears_limit, (const 0 : bits<4>), unspecified);
+        let field = select(copies_limit, high[19:16], default_field);
+        let field_wide = zext(field) : bits<32>;
+        expand shli(32, field_wide, 16) -> (limit_field);
+        let value = binop or(rights, limit_field) : bits<32>;
     } else {
-        let value = trunc(rights) : bits<16>;
-        let old = read operand 0 : bits<16>;
-        let result = select(ok, value, old);
-        write operand 0 <- result;
+        let value = snapshot(rights) : bits<32>;
     }
+    expand write_query_result(visible, value);
     finish fallthrough;
 }
 
 template load_segment_limit() @fidelity(exact, error_codes) {
     expand protected_mode_only();
     let selector = read operand 1 : bits<16>;
-    expand query_descriptor(selector) -> (raw, ok, code, data, rw, user);
+    expand query_descriptor(selector) -> (raw, addr, ok, code, data, rw, user);
     let legacy = const 0 : bits<1>;
     expand or_system_type(inout legacy, raw, 1);
     expand or_system_type(inout legacy, raw, 2);
@@ -2742,16 +3339,10 @@ template load_segment_limit() @fidelity(exact, error_codes) {
     let system = select(ia32e, ia32e_types, legacy);
     let valid = binop or(user, system) : bits<1>;
     let ok = binop and(ok, valid) : bits<1>;
-    write flag zero <- ok;
+    expand query_extended_descriptor(selector, addr, ok, raw, system, ia32e, 0) -> (visible);
+    write flag zero <- visible;
     expand desc_limit(raw) -> (limit);
-    static if operand_width(0) >= 32 {
-        expand write_query_result(ok, limit);
-    } else {
-        let value = trunc(limit) : bits<16>;
-        let old = read operand 0 : bits<16>;
-        let result = select(ok, value, old);
-        write operand 0 <- result;
-    }
+    expand write_query_result(visible, limit);
     finish fallthrough;
 }
 
@@ -2816,36 +3407,35 @@ fragment push_real_frame(sp: bits<addr_width>, flags: bits<16>, old_cs: bits<16>
 // The inter-privilege frame on the new stack in `slot`-bit slots through a
 // `slot`-bit gate (`wg`): from virtual-8086 mode (`vg`) GS, FS, DS, ES first;
 // then SS, ESP, EFLAGS, CS, EIP.
-fragment push_inter_frame(new_esp: bits<32>, sels_gs: bits<16>, sels_fs: bits<16>, sels_ds: bits<16>, sels_es: bits<16>, from_vm: bits<1>, old_ss: bits<16>, old_esp32: bits<32>, image: bits<32>, old_cs: bits<16>, saved32: bits<32>, slot: const, wide: const, wg: bits<1>, vg: bits<1>, code: bits<32>) {
+fragment stage_inter_frame(new_esp: bits<32>, sels_gs: bits<16>, sels_fs: bits<16>, sels_ds: bits<16>, sels_es: bits<16>, from_vm: bits<1>, old_ss: bits<16>, old_esp32: bits<32>, image: bits<32>, old_cs: bits<16>, saved32: bits<32>, slot: const, wide: const, wg: bits<1>, vg: bits<1>, code: bits<32>, shadow: const) -> (ip_slot) {
     expand esp_sub(new_esp, shr(slot, 3)) -> (gs_slot);
-    expand push_new_stack_selector(gs_slot, sels_gs, slot, wide, vg, code);
+    expand push_new_stack_selector(gs_slot, sels_gs, slot, wide, vg, code, shadow);
     expand esp_sub(gs_slot, shr(slot, 3)) -> (fs_slot);
-    expand push_new_stack_selector(fs_slot, sels_fs, slot, wide, vg, code);
+    expand push_new_stack_selector(fs_slot, sels_fs, slot, wide, vg, code, shadow);
     expand esp_sub(fs_slot, shr(slot, 3)) -> (ds_slot);
-    expand push_new_stack_selector(ds_slot, sels_ds, slot, wide, vg, code);
+    expand push_new_stack_selector(ds_slot, sels_ds, slot, wide, vg, code, shadow);
     expand esp_sub(ds_slot, shr(slot, 3)) -> (es_slot);
-    expand push_new_stack_selector(es_slot, sels_es, slot, wide, vg, code);
+    expand push_new_stack_selector(es_slot, sels_es, slot, wide, vg, code, shadow);
     // Where not from virtual-8086 mode those four slots are not pushed.
     let top = select(from_vm, es_slot, new_esp);
     expand esp_sub(top, shr(slot, 3)) -> (ss_slot);
-    expand push_new_stack_selector(ss_slot, old_ss, slot, wide, wg, code);
+    expand push_new_stack_selector(ss_slot, old_ss, slot, wide, wg, code, shadow);
     expand esp_sub(ss_slot, shr(slot, 3)) -> (esp_slot);
     let esp_value = resize(old_esp32) : bits<slot>;
-    expand push_new_stack(esp_slot, esp_value, slot, wg, code);
+    expand push_new_stack(esp_slot, esp_value, slot, wg, code, shadow);
     expand esp_sub(esp_slot, shr(slot, 3)) -> (flags_slot);
     let flags_value = resize(image) : bits<slot>;
-    expand push_new_stack(flags_slot, flags_value, slot, wg, code);
+    expand push_new_stack(flags_slot, flags_value, slot, wg, code, shadow);
     expand esp_sub(flags_slot, shr(slot, 3)) -> (cs_slot);
-    expand push_new_stack_selector(cs_slot, old_cs, slot, wide, wg, code);
+    expand push_new_stack_selector(cs_slot, old_cs, slot, wide, wg, code, shadow);
     expand esp_sub(cs_slot, shr(slot, 3)) -> (ip_slot);
     let ip_value = resize(saved32) : bits<slot>;
-    expand push_new_stack(ip_slot, ip_value, slot, wg, code);
-    expand write_esp(ip_slot, wg);
+    expand push_new_stack(ip_slot, ip_value, slot, wg, code, shadow);
 }
 
 // The intra-privilege frame EFLAGS, CS, EIP on the current stack in
 // `slot`-bit slots.
-fragment push_intra_frame(sp: bits<addr_width>, image: bits<32>, old_cs: bits<16>, saved32: bits<32>, slot: const, wide: const, wg: bits<1>, ext: const) {
+fragment stage_intra_frame(sp: bits<addr_width>, image: bits<32>, old_cs: bits<16>, saved32: bits<32>, slot: const, wide: const, wg: bits<1>, ext: const) -> (ip_slot) {
     expand sp_sub(sp, shr(slot, 3)) -> (flags_slot);
     let flags_value = resize(image) : bits<slot>;
     expand push_at(flags_slot, flags_value, slot, wg, ext);
@@ -2854,12 +3444,12 @@ fragment push_intra_frame(sp: bits<addr_width>, image: bits<32>, old_cs: bits<16
     expand sp_sub(cs_slot, shr(slot, 3)) -> (ip_slot);
     let ip_value = resize(saved32) : bits<slot>;
     expand push_at(ip_slot, ip_value, slot, wg, ext);
-    expand write_stack_pointer(ip_slot, wg);
 }
 
 // Delivery outside IA-32e mode (guard `g`) of `vector`, saving `saved`.
 // Returns the 64-bit target, selected over `target` where `g` holds.
-fragment legacy_deliver(vector: const, int_n: const, software: const, is_fault: const, ext: const, saved: const, g: bits<1>, target: inout bits<64>) {
+fragment legacy_deliver(vector: const, int_n: const, software: const, is_fault: const,
+                        ext: const, saved: const, g: bits<1>, ibt: const, shadow: const, target: inout bits<64>) {
     expand pe() -> (pe_bit);
     expand vm86() -> (vm);
     expand not1(pe_bit) -> (real_mode);
@@ -2871,6 +3461,11 @@ fragment legacy_deliver(vector: const, int_n: const, software: const, is_fault: 
     let prot = binop and(g, protected_mode) : bits<1>;
     let old_cs = read reg CS : bits<16>;
     let sp = read reg RSP : bits<addr_width>;
+    static if shadow {
+        let old_cs_base = read reg CS_BASE : bits<32>;
+        let old_ss_ar = read reg SS_ATTR : bits<32>;
+        let old_ss_dpl = zext(old_ss_ar[6:5]) : bits<8>;
+    }
 
     // ── real-address mode: the IVT ──
     let idt_base = read reg IDTR_BASE : bits<64>;
@@ -3016,7 +3611,10 @@ fragment legacy_deliver(vector: const, int_n: const, software: const, is_fault: 
     expand bit(64, 47, td_raw) -> (tss_present);
     expand not1(tss_present) -> (tss_absent);
     expand fault_sel(NP, tss_absent, tg, tss_sel, ext);
-    expand switch_tasks(tss_sel, td_raw, td_addr, 1, 0, and(saved, mask(addr_width)), tg, ext) -> (task_eip32);
+    static if and(ibt, xor(shadow, 1)) {
+        expand require_no_cet_task_switch(tg);
+    }
+    expand switch_tasks(tss_sel, td_raw, td_addr, 1, 0, and(saved, mask(addr_width)), tg, ext, shadow, ibt) -> (task_eip32);
     let task_eip = zext(task_eip32) : bits<64>;
     let target = select(tg, task_eip, target);
 
@@ -3062,6 +3660,13 @@ fragment legacy_deliver(vector: const, int_n: const, software: const, is_fault: 
     // switching stacks, pushing the frame, or zeroing V86 data segments.
     let eip_over = cmp ugt(gate_eip, code_limit);
     expand fault0(GP, eip_over, ig, ext);
+    let new_cpl = select(more, cdpl, level);
+    static if shadow {
+    } else {
+        static if ibt {
+            expand require_no_transfer_shadow_stack(level, new_cpl, ig);
+        }
+    }
     expand pushed_eflags(is_fault) -> (image);
     let saved32 = const and(saved, 0xffffffff) : bits<32>;
     let inter = binop and(more, not_vm) : bits<1>;
@@ -3086,10 +3691,18 @@ fragment legacy_deliver(vector: const, int_n: const, software: const, is_fault: 
     expand not1(gate32) -> (gate16_size);
     let wg16 = binop and(switch_g, gate16_size) : bits<1>;
     let vg16 = binop and(from_vm, gate16_size) : bits<1>;
-    expand push_inter_frame(new_esp, old_gs, old_fs, old_ds, old_es, from_vm, old_ss, old_esp32, image, old_cs, saved32, 16, 0, wg16, vg16, ss_code);
+    expand stage_inter_frame(new_esp, old_gs, old_fs, old_ds, old_es, from_vm, old_ss, old_esp32, image, old_cs, saved32, 16, 0, wg16, vg16, ss_code, shadow) -> (switched16);
+    static if shadow {
+    } else {
+        expand write_esp(switched16, wg16);
+    }
     let wg32 = binop and(switch_g, gate32) : bits<1>;
     let vg32 = binop and(from_vm, gate32) : bits<1>;
-    expand push_inter_frame(new_esp, old_gs, old_fs, old_ds, old_es, from_vm, old_ss, old_esp32, image, old_cs, saved32, 32, 1, wg32, vg32, ss_code);
+    expand stage_inter_frame(new_esp, old_gs, old_fs, old_ds, old_es, from_vm, old_ss, old_esp32, image, old_cs, saved32, 32, 1, wg32, vg32, ss_code, shadow) -> (switched32);
+    static if shadow {
+    } else {
+        expand write_esp(switched32, wg32);
+    }
     let zero16 = const 0 : bits<16>;
     expand null_load(GS, GS_ATTR, zero16, from_vm);
     expand null_load(FS, FS_ATTR, zero16, from_vm);
@@ -3098,24 +3711,50 @@ fragment legacy_deliver(vector: const, int_n: const, software: const, is_fault: 
 
     // Intra-privilege: EFLAGS, CS, EIP on the current stack.
     let ig16 = binop and(intra_g, gate16_size) : bits<1>;
-    expand push_intra_frame(sp, image, old_cs, saved32, 16, 0, ig16, ext);
+    expand stage_intra_frame(sp, image, old_cs, saved32, 16, 0, ig16, ext) -> (same16);
+    static if shadow {
+    } else {
+        expand write_stack_pointer(same16, ig16);
+    }
     let ig32 = binop and(intra_g, gate32) : bits<1>;
-    expand push_intra_frame(sp, image, old_cs, saved32, 32, 1, ig32, ext);
+    expand stage_intra_frame(sp, image, old_cs, saved32, 32, 1, ig32, ext) -> (same32);
+    static if shadow {
+        let legacy = const 0 : bits<1>;
+        let ist = const 0 : bits<3>;
+        let ist_ssp = const 0 : bits<64>;
+        let old_offset = zext(saved32) : bits<64>;
+        expand far_shadow_lip(old_offset, old_cs_base, legacy) -> (old_lip);
+        expand cet_interrupt_enter(level, new_cpl, old_ss_dpl, old_cs, old_lip, vm, legacy, ist, ist_ssp, ig)
+            -> (shadow_sp, load_shadow, saved_pl3_ssp, save_pl3);
+        expand write_esp(switched16, wg16);
+        expand write_esp(switched32, wg32);
+        expand write_stack_pointer(same16, ig16);
+        expand write_stack_pointer(same32, ig32);
+    } else {
+        expand write_stack_pointer(same32, ig32);
+    }
     // CS (RPL = the new CPL), EFLAGS.
-    let new_cpl = select(more, cdpl, level);
     let new_cpl16 = zext(new_cpl) : bits<16>;
     expand andi(16, new_sel, 0xfffc) -> (base_sel);
     let new_cs = binop or(base_sel, new_cpl16) : bits<16>;
     expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, new_cs, craw, caddr, ig);
+    static if shadow {
+        expand cet_far_commit_call_switch(shadow_sp, load_shadow, saved_pl3_ssp, save_pl3);
+        expand set_effective_far_shadow(new_cpl, ig);
+    }
     expand clear_eflags(0x34100, ig);
     let ig_if = binop and(ig, interrupt_gate) : bits<1>;
     expand clear_eflags(0x200, ig_if);
+    static if ibt {
+        expand cet_ibt_arm_destination(new_cpl16, ig);
+    }
     let target = select(ig, gate_eip, target);
 }
 
 // Delivery in IA-32e mode (guard `g`) of `vector` through a 16-byte 64-bit
 // gate.
-fragment ia32e_deliver(vector: const, software: const, is_fault: const, ext: const, saved: const, g: bits<1>, target: inout bits<64>) {
+fragment ia32e_deliver(vector: const, software: const, is_fault: const, ext: const,
+                       saved: const, g: bits<1>, ibt: const, shadow: const, target: inout bits<64>) {
     let idt_code = const add(add(shl(vector, 3), 2), ext) : bits<32>;
     let idt_base = read reg IDTR_BASE : bits<64>;
     let idt_limit16 = read reg IDTR_LIMIT : bits<16>;
@@ -3171,6 +3810,7 @@ fragment ia32e_deliver(vector: const, software: const, is_fault: const, ext: con
     expand not1(conforming) -> (nonconf);
     let inner = cmp ult(cdpl, level);
     let more = binop and(nonconf, inner) : bits<1>;
+    let new_cpl = select(more, cdpl, level);
     expand shri(64, gate, 32) -> (ist_field);
     expand andi(64, ist_field, 7) -> (ist64);
     let ist = trunc(ist64) : bits<8>;
@@ -3180,6 +3820,10 @@ fragment ia32e_deliver(vector: const, software: const, is_fault: const, ext: con
     let switches = binop or(more, uses_ist) : bits<1>;
     let tss_g = binop and(ig, switches) : bits<1>;
     expand tss64_stack_ist(cdpl, ist, tss_g, ext) -> (tss_rsp);
+    static if shadow {
+        let shadow_ist = trunc(ist) : bits<3>;
+        expand cet_interrupt_read_ist(new_cpl, shadow_ist, ig) -> (ist_ssp);
+    }
     let old_rsp = read reg RSP : bits<64>;
     let new_rsp = select(switches, tss_rsp, old_rsp);
     expand andi(64, new_rsp, 0xfffffffffffffff0) -> (aligned);
@@ -3197,58 +3841,99 @@ fragment ia32e_deliver(vector: const, software: const, is_fault: const, ext: con
     let handler = binop or(handler_low, off_high) : bits<64>;
     expand non_canonical(handler) -> (nc);
     expand fault0(GP, nc, ig, ext);
-    expand push64_interrupt_frame(aligned, old_ss, old_rsp, rflags, old_cs, rip, ig, stack_code) -> (pushed);
+    static if shadow {
+    } else {
+        static if ibt {
+            expand require_no_transfer_shadow_stack(level, new_cpl, ig);
+        }
+    }
+    expand push64_interrupt_frame(aligned, old_ss, old_rsp, rflags, old_cs, rip, ig, stack_code, new_cpl, shadow) -> (pushed);
+    static if shadow {
+        static if long_mode {
+            let old_lip = snapshot(rip) : bits<64>;
+        } else {
+            let old_cs_base = read reg CS_BASE : bits<32>;
+            let source64 = const 0 : bits<1>;
+            expand far_shadow_lip(rip, old_cs_base, source64) -> (old_lip);
+        }
+        let old_ss_ar = read reg SS_ATTR : bits<32>;
+        let old_ss_dpl = zext(old_ss_ar[6:5]) : bits<8>;
+        let source_vm86 = const 0 : bits<1>;
+        let ia32e = const 1 : bits<1>;
+        expand cet_interrupt_enter(level, new_cpl, old_ss_dpl, old_cs, old_lip, source_vm86, ia32e, shadow_ist, ist_ssp, ig)
+            -> (shadow_sp, load_shadow, saved_pl3_ssp, save_pl3);
+    }
     expand write_rsp64(pushed, ig);
     let mg = binop and(ig, more) : bits<1>;
     let null_ss = zext(cdpl) : bits<16>;
     expand null_ss_load(null_ss, mg);
-    let new_cpl = select(more, cdpl, level);
     let new_cpl16 = zext(new_cpl) : bits<16>;
     expand andi(16, new_sel, 0xfffc) -> (base_sel);
     let new_cs = binop or(base_sel, new_cpl16) : bits<16>;
     expand write_cache_from(CS, CS_BASE, 32, CS_LIMIT, CS_ATTR, new_cs, craw, caddr, ig);
+    static if shadow {
+        expand cet_far_commit_call_switch(shadow_sp, load_shadow, saved_pl3_ssp, save_pl3);
+        expand set_effective_far_shadow(new_cpl, ig);
+    }
     expand clear_eflags(0x34100, ig);
     let ig_if = binop and(ig, int64) : bits<1>;
     expand clear_eflags(0x200, ig_if);
+    static if ibt {
+        expand cet_ibt_arm_destination(new_cpl16, ig);
+    }
     let target = select(ig, handler, target);
 }
 
 // Deliver `vector` where `cond` holds; returns the 64-bit handler address.
-fragment deliver(vector: const, int_n: const, software: const, is_fault: const, ext: const, saved: const, cond: bits<1>) -> (handler) {
+fragment deliver(vector: const, int_n: const, software: const, is_fault: const,
+                 ext: const, saved: const, cond: bits<1>, ibt: const, shadow: const) -> (handler) {
     let handler = const 0 : bits<64>;
     expand lma() -> (ia32e);
     static if long_mode {
     } else {
         expand not1(ia32e) -> (not_ia32e);
         let lg = binop and(cond, not_ia32e) : bits<1>;
-        expand legacy_deliver(vector, int_n, software, is_fault, ext, saved, lg, inout handler);
+        expand legacy_deliver(vector, int_n, software, is_fault, ext, saved, lg, ibt, shadow, inout handler);
     }
     let ia = binop and(cond, ia32e) : bits<1>;
-    expand ia32e_deliver(vector, software, is_fault, ext, saved, ia, inout handler);
+    expand ia32e_deliver(vector, software, is_fault, ext, saved, ia, ibt, shadow, inout handler);
+}
+
+fragment require_event_delivery_mode(ibt: const, shadow: const) {
+    static if shadow {
+        expand require_no_fred();
+    } else {
+        static if ibt {
+            expand require_no_fred();
+        } else {
+            expand require_no_cet_or_fred();
+        }
+    }
 }
 
 // INT n (`int_n`: the only event the virtual-8086 IOPL/VME rules intercept),
 // INT3, INT1 (EXT = 1, no gate DPL check): unconditional traps saving the
 // next instruction's address.
-template software_interrupt(vector: width, int_n: width, software: width) @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template software_interrupt(vector: width, int_n: width, software: width,
+                            ibt: width, shadow: width) {
+    expand require_event_delivery_mode(ibt, shadow);
     let always = const 1 : bits<1>;
-    expand deliver(vector, int_n, software, 0, sub(1, software), next_addr, always) -> (handler);
+    expand deliver(vector, int_n, software, 0, sub(1, software), next_addr, always, ibt, shadow) -> (handler);
     jump indirect(handler) mode dynamic;
 }
 
-template interrupt_n() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template interrupt_n(ibt: width, shadow: width) {
+    expand require_event_delivery_mode(ibt, shadow);
     let always = const 1 : bits<1>;
-    expand deliver(and(imm_of_operand(0), 0xff), 1, 1, 0, 0, next_addr, always) -> (handler);
+    expand deliver(and(imm_of_operand(0), 0xff), 1, 1, 0, 0, next_addr, always, ibt, shadow) -> (handler);
     jump indirect(handler) mode dynamic;
 }
 
 // INTO: the overflow trap (vector 4) where OF is set.
-template interrupt_on_overflow() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template interrupt_on_overflow(ibt: width, shadow: width) {
+    expand require_event_delivery_mode(ibt, shadow);
     let overflow = read flag overflow;
-    expand deliver(4, 0, 1, 0, 0, next_addr, overflow) -> (handler);
+    expand deliver(4, 0, 1, 0, 0, next_addr, overflow, ibt, shadow) -> (handler);
     let fallthrough = const next_addr : bits<64>;
     let target = select(overflow, handler, fallthrough);
     jump indirect(target) mode dynamic;
@@ -3257,8 +3942,8 @@ template interrupt_on_overflow() @fidelity(exact, error_codes) {
 // BOUND: the signed index against the two operand-size bounds; out of range
 // is the #BR fault (vector 5, EXT = 1, RF = 1 pushed, the BOUND's own address
 // saved).
-template bound_check() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template bound_check(ibt: width, shadow: width) {
+    expand require_event_delivery_mode(ibt, shadow);
     let index = read operand 0 : bits<dst_width>;
     let bounds = read operand 1 : bits<mul(2, dst_width)>;
     let lower = trunc(bounds) : bits<dst_width>;
@@ -3267,7 +3952,8 @@ template bound_check() @fidelity(exact, error_codes) {
     let below = cmp slt(index, lower);
     let above = cmp sgt(index, upper);
     let out = binop or(below, above) : bits<1>;
-    expand deliver(5, 0, 0, 1, 1, insn_addr, out) -> (handler);
+    expand bound_clear_status(out);
+    expand deliver(5, 0, 0, 1, 1, insn_addr, out, ibt, shadow) -> (handler);
     let fallthrough = const next_addr : bits<64>;
     let target = select(out, handler, fallthrough);
     jump indirect(target) mode dynamic;
@@ -3377,12 +4063,96 @@ fragment ia32e_vendor_check() {
     expand trap(UD, ud, always);
 }
 
+// Fast system transfers support three shadow-stack policies: disabled (0),
+// Intel (1), and AMD (2). FRED uses a separate event delivery and return path.
+fragment require_fast_system_mode(ibt: const, shadow: const) {
+    static if add(ibt, shadow) {
+        expand require_no_fred();
+    } else {
+        expand require_no_cet_or_fred();
+    }
+}
+
+// FRED makes SYSEXIT and SYSRET invalid in both IA-32e submodes. This
+// opcode fault precedes privilege, address, and CET-profile checks.
+fragment check_fast_exit_mode(ibt: const, shadow: const) {
+    let cr4 = read reg CR4 : bits<64>;
+    expand lma() -> (ia32e);
+    let fred = binop and(cr4[CR4.FRED], ia32e) : bits<1>;
+    let always = const 1 : bits<1>;
+    expand trap(UD, fred, always);
+    expand require_cet_transfer_route(cr4, ibt, shadow);
+}
+
+fragment fast_shadow_master(shadow: const) -> (enabled) {
+    let cr4 = read reg CR4 : bits<64>;
+    expand bit(64, 23, cr4) -> (cet);
+    expand pe() -> (protected);
+    let cet_protected = binop and(cet, protected) : bits<1>;
+    static if eq(shadow, 2) {
+        // AMD's shadow-stack enable also requires CR0.PG.
+        let cr0 = read reg CR0 : bits<64>;
+        expand bit(64, 31, cr0) -> (paging);
+        let enabled = binop and(cet_protected, paging) : bits<1>;
+    } else {
+        let enabled = snapshot(cet_protected) : bits<1>;
+    }
+}
+
+fragment fast_sysenter_ia32e_check(shadow: const) {
+    static if eq(shadow, 2) {
+        expand lma() -> (ia32e);
+        let always = const 1 : bits<1>;
+        expand trap(UD, ia32e, always);
+    } else {
+        expand ia32e_vendor_check();
+    }
+}
+
+// Save the sampled source privilege's SSP before resetting the supervisor
+// SSP. Fast entry never claims a supervisor shadow-stack token.
+fragment fast_enter_shadow(source: bits<8>, ia32e: bits<1>, g: bits<1>, shadow: const) {
+    expand fast_shadow_master(shadow) -> (master);
+    let user_control = read reg IA32_U_CET : bits<64>;
+    let supervisor_control = read reg IA32_S_CET : bits<64>;
+    expand bit(64, 0, user_control) -> (user_shadow);
+    expand bit(64, 0, supervisor_control) -> (supervisor_shadow);
+    expand eqi(8, source, 3) -> (from_user);
+    let source_control = select(from_user, user_shadow, supervisor_shadow);
+    let source_enabled = binop and(master, source_control) : bits<1>;
+    let destination_enabled = binop and(master, supervisor_shadow) : bits<1>;
+    let old_ssp = read reg SSP : bits<64>;
+    static if eq(shadow, 1) {
+        expand cet_canonicalize_cpuid_ssp(old_ssp) -> (canonical);
+        let saved = select(ia32e, canonical, old_ssp);
+    } else {
+        let saved = snapshot(old_ssp) : bits<64>;
+    }
+    let save = binop and(source_enabled, g) : bits<1>;
+    let clear = binop and(destination_enabled, g) : bits<1>;
+    expand write_guarded(IA32_PL3_SSP, 64, saved, save);
+    expand write_guarded(SSP, 64, (const 0 : bits<64>), clear);
+    expand write_guarded(SHSTK_ENABLED, 1, destination_enabled, g);
+}
+
+// The return goes to CPL 3 without reading or releasing a supervisor token.
+fragment fast_exit_shadow(g: bits<1>, shadow: const) {
+    expand fast_shadow_master(shadow) -> (master);
+    let control = read reg IA32_U_CET : bits<64>;
+    expand bit(64, 0, control) -> (user_shadow);
+    let destination_enabled = binop and(master, user_shadow) : bits<1>;
+    let enabled = binop and(destination_enabled, g) : bits<1>;
+    let restored = read reg IA32_PL3_SSP : bits<64>;
+    expand write_guarded(SSP, 64, restored, enabled);
+    expand write_guarded(SHSTK_ENABLED, 1, destination_enabled, g);
+}
+
 // SYSENTER: #GP(0) in real-address mode or with a null SYSENTER_CS; VM and
 // IF cleared; RSP/RIP from SYSENTER_ESP/EIP (low 32 bits outside IA-32e
 // mode); CS = SYSENTER_CS (64-bit code in IA-32e mode), SS = CS + 8.
-template sysenter() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
-    expand ia32e_vendor_check();
+template sysenter(ibt: width, shadow: width) @fidelity(exact, error_codes) {
+    expand require_fast_system_mode(ibt, shadow);
+    expand fast_sysenter_ia32e_check(shadow);
     expand msr_sysenter_cs() -> (cs_msr64);
     let cs_msr = trunc(cs_msr64) : bits<16>;
     expand msr_sysenter_esp() -> (esp);
@@ -3393,8 +4163,20 @@ template sysenter() @fidelity(exact, error_codes) {
     let bad = binop or(real, null) : bits<1>;
     let always = const 1 : bits<1>;
     expand fault0(GP, bad, always, 0);
+    static if shadow {
+        expand cpl() -> (source);
+    } else {
+        static if ibt {
+            expand cpl() -> (source);
+            let destination = const 0 : bits<8>;
+            expand require_no_transfer_shadow_stack(source, destination, always);
+        }
+    }
     expand flags_with(0x20200, 0, always);
     expand lma() -> (ia32e);
+    static if shadow {
+        expand fast_enter_shadow(source, ia32e, always, shadow);
+    }
     expand andi(64, esp, 0xffffffff) -> (esp_low);
     let rsp = select(ia32e, esp, esp_low);
     expand write_rsp64(rsp, always);
@@ -3406,6 +4188,10 @@ template sysenter() @fidelity(exact, error_codes) {
     let code32 = const 0xc09b : bits<32>;
     let cs_ar = select(ia32e, code64, code32);
     expand load_flat(cs, cs_ar, ss, 0xc093, always);
+    static if ibt {
+        let supervisor = const 0 : bits<16>;
+        expand cet_ibt_arm_destination(supervisor, always);
+    }
     jump indirect(rip) mode dynamic;
 }
 
@@ -3413,9 +4199,9 @@ template sysenter() @fidelity(exact, error_codes) {
 // SYSENTER_CS, at CPL > 0, or (SYSEXITQ) with a non-canonical new RSP (RCX)
 // or RIP (RDX); CS = SYSENTER_CS + 16 (+32 for SYSEXITQ) with RPL 3, SS = CS
 // + 8.
-template sysexit(wide: width) @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
-    expand ia32e_vendor_check();
+template sysexit(wide: width, ibt: width, shadow: width) @fidelity(exact, error_codes) {
+    expand check_fast_exit_mode(ibt, shadow);
+    expand fast_sysenter_ia32e_check(shadow);
     expand msr_sysenter_cs() -> (cs_msr64);
     let cs_msr = trunc(cs_msr64) : bits<16>;
     expand pe() -> (pe_bit);
@@ -3435,6 +4221,13 @@ template sysexit(wide: width) @fidelity(exact, error_codes) {
     }
     let always = const 1 : bits<1>;
     expand fault0(GP, bad, always, 0);
+    static if shadow {
+        expand fast_exit_shadow(always, shadow);
+    } else {
+        static if ibt {
+            expand require_no_user_return_shadow_stack();
+        }
+    }
     static if wide {
         let rsp = snapshot(rcx) : bits<64>;
         let rip = snapshot(rdx) : bits<64>;
@@ -3461,10 +4254,19 @@ template sysexit(wide: width) @fidelity(exact, error_codes) {
 // key 8712), RFLAGS masked by FMASK (and RF cleared on both vendors), RIP =
 // the target MSR (LSTAR, or CSTAR for `compat`), CS/SS from STAR[47:32].
 // #UD with EFER.SCE clear.
-fragment syscall64(g: bits<1>, compat: const) -> (target) {
+fragment syscall64(g: bits<1>, compat: const, ibt: const, shadow: const) -> (target) {
     expand sce() -> (enabled);
     expand not1(enabled) -> (disabled);
     expand trap(UD, disabled, g);
+    static if shadow {
+        expand cpl() -> (source);
+    } else {
+        static if ibt {
+            expand cpl() -> (source);
+            let destination = const 0 : bits<8>;
+            expand require_no_transfer_shadow_stack(source, destination, g);
+        }
+    }
     expand msr_star() -> (star);
     static if compat {
         expand msr_cstar() -> (target);
@@ -3488,33 +4290,50 @@ fragment syscall64(g: bits<1>, compat: const) -> (target) {
     let keep = binop xor(fmask, all) : bits<32>;
     let masked = binop and(without_rf, keep) : bits<32>;
     expand write_eflags(masked, g);
+    static if shadow {
+        let ia32e = const 1 : bits<1>;
+        expand fast_enter_shadow(source, ia32e, g, shadow);
+    }
     expand shri(64, star, 32) -> (star_high);
     let selector = trunc(star_high) : bits<16>;
     expand andi(16, selector, 0xfffc) -> (cs);
     expand addi(16, selector, 8) -> (ss);
     let cs_ar = const 0xa09b : bits<32>;
     expand load_flat(cs, cs_ar, ss, 0xc093, g);
+    static if ibt {
+        let supervisor = const 0 : bits<16>;
+        expand cet_ibt_arm_destination(supervisor, g);
+    }
 }
 
 // AMD's SYSCALL outside 64-bit mode: #UD in real-address mode; in legacy mode
 // ECX = next EIP, EFLAGS.VM/IF/RF cleared, EIP = STAR[31:0], CS/SS from
 // STAR[47:32] as 32-bit flat segments; in compatibility mode the 64-bit-mode
 // SYSCALL with CSTAR's target.
-fragment syscall_legacy() -> (target) {
+fragment syscall_legacy(ibt: const, shadow: const) -> (target) {
     expand pe() -> (pe_bit);
     expand not1(pe_bit) -> (real);
     let always = const 1 : bits<1>;
     expand trap(UD, real, always);
     expand lma() -> (ia32e);
     expand not1(ia32e) -> (legacy);
-    expand syscall64(ia32e, 1) -> (compat_target);
+    expand syscall64(ia32e, 1, ibt, shadow) -> (compat_target);
     expand sce() -> (enabled);
     expand not1(enabled) -> (disabled);
     expand trap(UD, disabled, legacy);
     expand msr_star() -> (star);
     let next = const and(next_addr, 0xffffffff) : bits<32>;
     expand write_guarded(RCX, 32, next, legacy);
+    static if shadow {
+        expand cpl() -> (source);
+    }
     expand flags_with(0x30200, 0, legacy);
+    static if shadow {
+        // AMD APM Vol. 2 §18.7 describes these effects for SYSCALL. Vol. 3
+        // omits them in legacy-mode pseudocode. Bochs applies them in both modes.
+        let no_ia32e = const 0 : bits<1>;
+        expand fast_enter_shadow(source, no_ia32e, legacy, shadow);
+    }
     expand andi(64, star, 0xffffffff) -> (eip);
     expand shri(64, star, 32) -> (star_high);
     let selector = trunc(star_high) : bits<16>;
@@ -3522,30 +4341,40 @@ fragment syscall_legacy() -> (target) {
     expand addi(16, selector, 8) -> (ss);
     let cs_ar = const 0xc09b : bits<32>;
     expand load_flat(cs, cs_ar, ss, 0xc093, legacy);
+    static if ibt {
+        let supervisor = const 0 : bits<16>;
+        expand cet_ibt_arm_destination(supervisor, legacy);
+    }
     let target = select(ia32e, compat_target, eip);
 }
 
-template syscall() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template syscall(ibt: width, shadow: width) @fidelity(exact, error_codes) {
     static if long_mode {
+        expand require_fast_system_mode(ibt, shadow);
         let always = const 1 : bits<1>;
-        expand syscall64(always, 0) -> (target);
+        expand syscall64(always, 0, ibt, shadow) -> (target);
     } else {
-        expand syscall_legacy() -> (target);
+        static if shadow {
+            expand require_no_fred();
+            expand syscall_legacy(ibt, shadow) -> (target);
+        } else {
+            expand require_no_cet_or_fred();
+            expand syscall_legacy(0, 0) -> (target);
+        }
     }
     jump indirect(target) mode dynamic;
 }
 
-template syscall_amd_legacy() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
-    expand syscall_legacy() -> (target);
+template syscall_amd_legacy(ibt: width, shadow: width) @fidelity(exact, error_codes) {
+    expand require_fast_system_mode(ibt, shadow);
+    expand syscall_legacy(ibt, shadow) -> (target);
     jump indirect(target) mode dynamic;
 }
 
 // SYSRET/SYSRETQ in 64-bit mode: #UD with EFER.SCE clear, #GP(0) at CPL > 0
 // or (SYSRETQ) a non-canonical RCX; RFLAGS = (R11 & 3C7FD7h) | 2; CS from
 // STAR[63:48] (+16 for SYSRETQ) with RPL 3, SS = STAR[63:48] + 8 with RPL 3.
-fragment sysret64(wide: const) -> (rip) {
+fragment sysret64(wide: const, ibt: const, shadow: const) -> (rip) {
     expand sce() -> (enabled);
     expand not1(enabled) -> (disabled);
     let always = const 1 : bits<1>;
@@ -3561,6 +4390,13 @@ fragment sysret64(wide: const) -> (rip) {
         let bad = snapshot(user) : bits<1>;
     }
     expand fault0(GP, bad, always, 0);
+    static if shadow {
+        expand fast_exit_shadow(always, shadow);
+    } else {
+        static if ibt {
+            expand require_no_user_return_shadow_stack();
+        }
+    }
     static if wide {
         let rip = snapshot(rcx) : bits<64>;
     } else {
@@ -3593,7 +4429,7 @@ fragment sysret64(wide: const) -> (rip) {
 // does not admit this form and raises #UD outside 64-bit mode); EIP = ECX,
 // EFLAGS.IF = 1, CS = STAR[63:48] with RPL 3 (32-bit flat code), SS =
 // STAR[63:48] + 8 with RPL 3.
-fragment sysret_legacy() -> (eip) {
+fragment sysret_legacy(shadow: const) -> (eip) {
     expand sce() -> (enabled);
     expand not1(enabled) -> (disabled);
     let always = const 1 : bits<1>;
@@ -3605,6 +4441,9 @@ fragment sysret_legacy() -> (eip) {
     expand nei(8, level, 0) -> (user);
     let bad = binop or(real, user) : bits<1>;
     expand fault0(GP, bad, always, 0);
+    static if shadow {
+        expand fast_exit_shadow(always, shadow);
+    }
     let rcx = read reg RCX : bits<64>;
     expand andi(64, rcx, 0xffffffff) -> (eip);
     expand flags_with(0, 0x200, always);
@@ -3619,19 +4458,20 @@ fragment sysret_legacy() -> (eip) {
     expand load_flat_sysret(cs, cs_ar, ss, 0xc0f3, only, always);
 }
 
-template sysret(wide: width) @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
+template sysret(wide: width, ibt: width, shadow: width) @fidelity(exact, error_codes) {
     static if long_mode {
-        expand sysret64(wide) -> (target);
+        expand check_fast_exit_mode(ibt, shadow);
+        expand sysret64(wide, ibt, shadow) -> (target);
     } else {
-        expand sysret_legacy() -> (target);
+        expand check_fast_exit_mode(0, shadow);
+        expand sysret_legacy(shadow) -> (target);
     }
     jump indirect(target) mode dynamic;
 }
 
-template sysret_amd_legacy() @fidelity(exact, error_codes) {
-    expand require_no_cet_or_fred();
-    expand sysret_legacy() -> (target);
+template sysret_amd_legacy(ibt: width, shadow: width) @fidelity(exact, error_codes) {
+    expand check_fast_exit_mode(ibt, shadow);
+    expand sysret_legacy(shadow) -> (target);
     jump indirect(target) mode dynamic;
 }
 
@@ -3687,6 +4527,130 @@ template store_tr() @fidelity(exact, error_codes) {
     finish fallthrough;
 }
 
+// Decode and privilege faults win over both Intel and AMD intercepts.
+fragment descriptor_admission(selectors: const, load: const) -> (valid) {
+    static if selectors {
+        static if long_mode {
+            let unavailable = const 0 : bits<1>;
+        } else {
+            expand pe() -> (protected);
+            expand vm86() -> (vm);
+            let unavailable = binop or((unop not(protected) : bits<1>), vm) : bits<1>;
+            fault UD when unavailable;
+        }
+    } else {
+        let unavailable = const 0 : bits<1>;
+    }
+    expand cpl() -> (level);
+    expand nei(8, level, 0) -> (unprivileged);
+    static if load {
+        let restricted = snapshot(unprivileged) : bits<1>;
+    } else {
+        let cr4 = read reg CR4 : bits<64>;
+        let restricted = binop and(cr4[11:11], unprivileged) : bits<1>;
+    }
+    let gp = binop andnot(restricted, unavailable) : bits<1>;
+    fault GP when gp code (const 0 : bits<32>);
+    let faulted = binop or(unavailable, gp) : bits<1>;
+    let valid = unop not(faulted) : bits<1>;
+}
+
+fragment descriptor_intercept(vmx_code: const, svm_code: const, valid: bits<1>) -> (local, exit, reflected, reason) {
+    let svm_reason = const svm_code : bits<32>;
+    opaque (state) = descriptor_guest_controls(svm_reason) : bits<8>;
+    let vmx = binop and(valid, state[0:0]) : bits<1>;
+    let svm = binop and(valid, state[1:1]) : bits<1>;
+    let encrypted = binop and(svm, state[2:2]) : bits<1>;
+    let reflected = binop and(encrypted, state[3:3]) : bits<1>;
+    let guest_vc = binop andnot(encrypted, state[3:3]) : bits<1>;
+    fault DESCRIPTOR_GUEST_VC when guest_vc code svm_reason;
+    let svm_exit = binop andnot(svm, guest_vc) : bits<1>;
+    let exit = binop or(vmx, svm_exit) : bits<1>;
+    let intercept = binop or(vmx, svm) : bits<1>;
+    let local = binop andnot(valid, intercept) : bits<1>;
+    let reason = select(vmx, (const vmx_code : bits<32>), (const 0 : bits<32>));
+    let reason = select(svm_exit, svm_reason, reason);
+}
+
+fragment exit_descriptor_guest(identity: const, exit: bits<1>, reflected: bits<1>, reason: bits<32>) -> (host_ip) {
+    let instruction_info = const shl(identity, 28) : bits<32>;
+    // The x86 decoder folds RIP/EIP-relative operands into their
+    // displacement and leaves the decoded base absent.
+    static if operand_is_memory(0) {
+        let addressing_info = const add(shl(shr(address_size, 5), 7), shl(mem_segment(0), 15)) : bits<32>;
+        let instruction_info = binop or(instruction_info, addressing_info) : bits<32>;
+        let qualification = const mem_disp(0) : bits<64>;
+    } else {
+        let register_info = const add(0x400, shl(and(operand_reg_num(0), 15), 3)) : bits<32>;
+        let instruction_info = binop or(instruction_info, register_info) : bits<32>;
+        let qualification = const 0 : bits<64>;
+    }
+    let pc = const insn_addr : bits<64>;
+    let length = const sub(next_addr, insn_addr) : bits<8>;
+    opaque (host_ip) = descriptor_guest_exit(exit, reflected, reason, instruction_info, qualification, pc, length) : bits<64>;
+}
+
+template descriptor_table_guest(load: width, idt: width, o16: width, svm: width, identity: width) {
+    expand descriptor_admission(0, load) -> (valid);
+    expand descriptor_intercept(46, svm, valid) -> (local, exit, reflected, reason);
+    let offset = effective_offset operand 0;
+    static if load {
+        let image = load_cond(offset, local) : bits<operand_width(0)>;
+        static if idt {
+            expand load_table_image(IDTR_BASE, IDTR_LIMIT, o16, image, local, 1);
+        } else {
+            expand load_table_image(GDTR_BASE, GDTR_LIMIT, o16, image, local, 1);
+        }
+    } else {
+        static if idt {
+            expand table_register_image(IDTR_BASE, IDTR_LIMIT) -> (register_image);
+        } else {
+            expand table_register_image(GDTR_BASE, GDTR_LIMIT) -> (register_image);
+        }
+        store_cond(offset, register_image, local);
+    }
+    expand exit_descriptor_guest(identity, exit, reflected, reason) -> (host_ip);
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
+template descriptor_selector_guest(load: width, tr: width, svm: width, identity: width) {
+    expand descriptor_admission(1, load) -> (valid);
+    expand descriptor_intercept(47, svm, valid) -> (local, exit, reflected, reason);
+    static if load {
+        static if operand_is_memory(0) {
+            let offset = effective_offset operand 0;
+            let selector = load_cond(offset, local) : bits<16>;
+        } else {
+            let selector = read operand 0 : bits<16>;
+        }
+        static if tr {
+            expand load_tr(selector, local, 1);
+        } else {
+            expand load_ldtr(GP, NP, selector, local, 0, 1);
+        }
+    } else {
+        static if tr {
+            expand selector_register_image(TR) -> (image);
+        } else {
+            expand selector_register_image(LDTR) -> (image);
+        }
+        static if operand_is_memory(0) {
+            let offset = effective_offset operand 0;
+            store_cond(offset, image, local);
+        } else {
+            when local {
+                static if dst_width_eq(32) {
+                    write decoded operand 0 <- image : bits<32> parent bits<64> zero_extend;
+                } else {
+                    write decoded operand 0 <- image : bits<operand_width(0)> parent bits<64> preserve;
+                }
+            }
+        }
+    }
+    expand exit_descriptor_guest(identity, exit, reflected, reason) -> (host_ip);
+    branch exit to indirect(host_ip) mode dynamic;
+}
+
 // Routes are selected by the x86 lifter when the consumer chooses
 // `SegmentationModel::Architectural` and the instruction executes in a
 // segmented mode or in 64-bit mode. `MOV.sreg.arch` is MOV with a segment
@@ -3709,26 +4673,99 @@ program SLDT_ARCH route "SLDT.arch" = store_ldtr();
 program STR_ARCH route "STR.arch" = store_tr();
 program LLDT_ARCH route "LLDT.arch" = load_ldtr_instruction();
 program LTR_ARCH route "LTR.arch" = load_tr_instruction();
+program LGDT_GUEST route "LGDT.arch.guest" = descriptor_table_guest(1, 0, 0, 0x6B, 2);
+program LGDT_O16_GUEST route "LGDT.arch.o16.guest" = descriptor_table_guest(1, 0, 1, 0x6B, 2);
+program LIDT_GUEST route "LIDT.arch.guest" = descriptor_table_guest(1, 1, 0, 0x6A, 3);
+program LIDT_O16_GUEST route "LIDT.arch.o16.guest" = descriptor_table_guest(1, 1, 1, 0x6A, 3);
+program SGDT_GUEST route "SGDT.arch.guest" = descriptor_table_guest(0, 0, 0, 0x67, 0);
+program SIDT_GUEST route "SIDT.arch.guest" = descriptor_table_guest(0, 1, 0, 0x66, 1);
+program SLDT_GUEST route "SLDT.arch.guest" = descriptor_selector_guest(0, 0, 0x68, 0);
+program STR_GUEST route "STR.arch.guest" = descriptor_selector_guest(0, 1, 0x69, 1);
+program LLDT_GUEST route "LLDT.arch.guest" = descriptor_selector_guest(1, 0, 0x6C, 2);
+program LTR_GUEST route "LTR.arch.guest" = descriptor_selector_guest(1, 1, 0x6D, 3);
 program LAR_ARCH route "LAR.arch" = load_access_rights();
 program LSL_ARCH route "LSL.arch" = load_segment_limit();
 program VERR_ARCH route "VERR.arch" = verify_segment(0);
 program VERW_ARCH route "VERW.arch" = verify_segment(1);
-program JMPF_ARCH route "JMPF.arch" = far_jump_call(0);
-program CALLF_ARCH route "CALLF.arch" = far_jump_call(1);
-program RETF_ARCH route "RETF.arch" = far_return();
-program IRET_ARCH route "IRET.arch" = interrupt_return(16, 0);
-program IRETD_ARCH route "IRETD.arch" = interrupt_return(32, 1);
-program IRETQ_ARCH route "IRETQ.arch" = interrupt_return(64, 1);
-program INT_ARCH route "INT.arch" = interrupt_n();
-program INT3_ARCH route "INT3.arch" = software_interrupt(3, 0, 1);
-program INT1_ARCH route "INT1.arch" = software_interrupt(1, 0, 0);
-program INTO_ARCH route "INTO.arch" = interrupt_on_overflow();
-program BOUND_ARCH route "BOUND.arch" = bound_check();
-program SYSENTER_ARCH route "SYSENTER.arch" = sysenter();
-program SYSEXIT_ARCH route "SYSEXIT.arch" = sysexit(0);
-program SYSEXITQ_ARCH route "SYSEXITQ.arch" = sysexit(1);
-program SYSCALL_ARCH route "SYSCALL.arch" = syscall();
-program SYSCALL_AMD_LEGACY_ARCH route "SYSCALL_AMD_LEGACY.arch" = syscall_amd_legacy();
-program SYSRET_ARCH route "SYSRET.arch" = sysret(0);
-program SYSRETQ_ARCH route "SYSRETQ.arch" = sysret(1);
-program SYSRET_AMD_LEGACY_ARCH route "SYSRET_AMD_LEGACY.arch" = sysret_amd_legacy();
+program JMPF_ARCH @fidelity(exact, error_codes) route "JMPF.arch" = far_jump_call(0, 0, 0);
+program CALLF_ARCH @fidelity(exact, error_codes) route "CALLF.arch" = far_jump_call(1, 0, 0);
+program JMPF_ARCH_IBT @fidelity(exact, error_codes) route "JMPF.arch.ibt" = far_jump_call(0, 1, 0);
+program CALLF_ARCH_IBT @fidelity(exact, error_codes) route "CALLF.arch.ibt" = far_jump_call(1, 1, 0);
+program JMPF_ARCH_SHADOW route "JMPF.arch.shadow" = far_jump_call(0, 0, 1);
+program JMPF_ARCH_SHADOW_IBT route "JMPF.arch.shadow.ibt" = far_jump_call(0, 1, 1);
+program CALLF_ARCH_SHADOW route "CALLF.arch.shadow" = far_jump_call(1, 0, 1);
+program CALLF_ARCH_SHADOW_IBT route "CALLF.arch.shadow.ibt" = far_jump_call(1, 1, 1);
+program RETF_ARCH @fidelity(exact, error_codes) route "RETF.arch" = far_return(0, 0);
+program IRET_ARCH @fidelity(exact, error_codes) route "IRET.arch" = interrupt_return(16, 0, 0, 0);
+program IRETD_ARCH @fidelity(exact, error_codes) route "IRETD.arch" = interrupt_return(32, 1, 0, 0);
+program IRETQ_ARCH @fidelity(exact, error_codes) route "IRETQ.arch" = interrupt_return(64, 1, 0, 0);
+program RETF_ARCH_IBT @fidelity(exact, error_codes) route "RETF.arch.ibt" = far_return(1, 0);
+program RETF_ARCH_SHADOW route "RETF.arch.shadow" = far_return(0, 1);
+program RETF_ARCH_SHADOW_IBT route "RETF.arch.shadow.ibt" = far_return(1, 1);
+program IRET_ARCH_IBT @fidelity(exact, error_codes) route "IRET.arch.ibt" = interrupt_return(16, 0, 1, 0);
+program IRETD_ARCH_IBT @fidelity(exact, error_codes) route "IRETD.arch.ibt" = interrupt_return(32, 1, 1, 0);
+program IRETQ_ARCH_IBT @fidelity(exact, error_codes) route "IRETQ.arch.ibt" = interrupt_return(64, 1, 1, 0);
+program IRET_ARCH_SHADOW route "IRET.arch.shadow" = interrupt_return(16, 0, 0, 1);
+program IRETD_ARCH_SHADOW route "IRETD.arch.shadow" = interrupt_return(32, 1, 0, 1);
+program IRETQ_ARCH_SHADOW route "IRETQ.arch.shadow" = interrupt_return(64, 1, 0, 1);
+program IRET_ARCH_SHADOW_IBT route "IRET.arch.shadow.ibt" = interrupt_return(16, 0, 1, 1);
+program IRETD_ARCH_SHADOW_IBT route "IRETD.arch.shadow.ibt" = interrupt_return(32, 1, 1, 1);
+program IRETQ_ARCH_SHADOW_IBT route "IRETQ.arch.shadow.ibt" = interrupt_return(64, 1, 1, 1);
+program INT_ARCH @fidelity(exact, error_codes) route "INT.arch" = interrupt_n(0, 0);
+program INT3_ARCH @fidelity(exact, error_codes) route "INT3.arch" = software_interrupt(3, 0, 1, 0, 0);
+program INT1_ARCH @fidelity(exact, error_codes) route "INT1.arch" = software_interrupt(1, 0, 0, 0, 0);
+program INTO_ARCH @fidelity(exact, error_codes) route "INTO.arch" = interrupt_on_overflow(0, 0);
+program INT_ARCH_IBT @fidelity(exact, error_codes) route "INT.arch.ibt" = interrupt_n(1, 0);
+program INT3_ARCH_IBT @fidelity(exact, error_codes) route "INT3.arch.ibt" = software_interrupt(3, 0, 1, 1, 0);
+program INT1_ARCH_IBT @fidelity(exact, error_codes) route "INT1.arch.ibt" = software_interrupt(1, 0, 0, 1, 0);
+program INTO_ARCH_IBT @fidelity(exact, error_codes) route "INTO.arch.ibt" = interrupt_on_overflow(1, 0);
+program BOUND_ARCH @fidelity(exact, error_codes) route "BOUND.arch" = bound_check(0, 0);
+program BOUND_ARCH_IBT @fidelity(exact, error_codes) route "BOUND.arch.ibt" = bound_check(1, 0);
+program INT_ARCH_SHADOW route "INT.arch.shadow" = interrupt_n(0, 1);
+program INT_ARCH_SHADOW_IBT route "INT.arch.shadow.ibt" = interrupt_n(1, 1);
+program INT3_ARCH_SHADOW route "INT3.arch.shadow" = software_interrupt(3, 0, 1, 0, 1);
+program INT3_ARCH_SHADOW_IBT route "INT3.arch.shadow.ibt" = software_interrupt(3, 0, 1, 1, 1);
+program INT1_ARCH_SHADOW route "INT1.arch.shadow" = software_interrupt(1, 0, 0, 0, 1);
+program INT1_ARCH_SHADOW_IBT route "INT1.arch.shadow.ibt" = software_interrupt(1, 0, 0, 1, 1);
+program INTO_ARCH_SHADOW route "INTO.arch.shadow" = interrupt_on_overflow(0, 1);
+program INTO_ARCH_SHADOW_IBT route "INTO.arch.shadow.ibt" = interrupt_on_overflow(1, 1);
+program BOUND_ARCH_SHADOW route "BOUND.arch.shadow" = bound_check(0, 1);
+program BOUND_ARCH_SHADOW_IBT route "BOUND.arch.shadow.ibt" = bound_check(1, 1);
+program SYSENTER_ARCH route "SYSENTER.arch" = sysenter(0, 0);
+program SYSENTER_ARCH_IBT route "SYSENTER.arch.ibt" = sysenter(1, 0);
+program SYSENTER_ARCH_SHADOW route "SYSENTER.arch.shadow" = sysenter(0, 1);
+program SYSENTER_ARCH_SHADOW_IBT route "SYSENTER.arch.shadow.ibt" = sysenter(1, 1);
+program SYSENTER_ARCH_SHADOW_AMD route "SYSENTER.arch.shadow.amd" = sysenter(0, 2);
+program SYSENTER_ARCH_SHADOW_AMD_IBT route "SYSENTER.arch.shadow.amd.ibt" = sysenter(1, 2);
+program SYSEXIT_ARCH route "SYSEXIT.arch" = sysexit(0, 0, 0);
+program SYSEXITQ_ARCH route "SYSEXITQ.arch" = sysexit(1, 0, 0);
+program SYSEXIT_ARCH_IBT route "SYSEXIT.arch.ibt" = sysexit(0, 1, 0);
+program SYSEXITQ_ARCH_IBT route "SYSEXITQ.arch.ibt" = sysexit(1, 1, 0);
+program SYSEXIT_ARCH_SHADOW route "SYSEXIT.arch.shadow" = sysexit(0, 0, 1);
+program SYSEXITQ_ARCH_SHADOW route "SYSEXITQ.arch.shadow" = sysexit(1, 0, 1);
+program SYSEXIT_ARCH_SHADOW_IBT route "SYSEXIT.arch.shadow.ibt" = sysexit(0, 1, 1);
+program SYSEXITQ_ARCH_SHADOW_IBT route "SYSEXITQ.arch.shadow.ibt" = sysexit(1, 1, 1);
+program SYSEXIT_ARCH_SHADOW_AMD route "SYSEXIT.arch.shadow.amd" = sysexit(0, 0, 2);
+program SYSEXIT_ARCH_SHADOW_AMD_IBT route "SYSEXIT.arch.shadow.amd.ibt" = sysexit(0, 1, 2);
+program SYSEXITQ_ARCH_SHADOW_AMD route "SYSEXITQ.arch.shadow.amd" = sysexit(1, 0, 2);
+program SYSEXITQ_ARCH_SHADOW_AMD_IBT route "SYSEXITQ.arch.shadow.amd.ibt" = sysexit(1, 1, 2);
+program SYSCALL_ARCH route "SYSCALL.arch" = syscall(0, 0);
+program SYSCALL_ARCH_IBT route "SYSCALL.arch.ibt" = syscall(1, 0);
+program SYSCALL_ARCH_SHADOW route "SYSCALL.arch.shadow" = syscall(0, 1);
+program SYSCALL_ARCH_SHADOW_IBT route "SYSCALL.arch.shadow.ibt" = syscall(1, 1);
+program SYSCALL_ARCH_SHADOW_AMD route "SYSCALL.arch.shadow.amd" = syscall(0, 2);
+program SYSCALL_ARCH_SHADOW_AMD_IBT route "SYSCALL.arch.shadow.amd.ibt" = syscall(1, 2);
+program SYSCALL_AMD_LEGACY_ARCH route "SYSCALL_AMD_LEGACY.arch" = syscall_amd_legacy(0, 0);
+program SYSCALL_AMD_LEGACY_ARCH_SHADOW route "SYSCALL_AMD_LEGACY.arch.shadow" = syscall_amd_legacy(0, 2);
+program SYSCALL_AMD_LEGACY_ARCH_SHADOW_IBT route "SYSCALL_AMD_LEGACY.arch.shadow.ibt" = syscall_amd_legacy(1, 2);
+program SYSRET_ARCH route "SYSRET.arch" = sysret(0, 0, 0);
+program SYSRETQ_ARCH route "SYSRETQ.arch" = sysret(1, 0, 0);
+program SYSRET_ARCH_IBT route "SYSRET.arch.ibt" = sysret(0, 1, 0);
+program SYSRETQ_ARCH_IBT route "SYSRETQ.arch.ibt" = sysret(1, 1, 0);
+program SYSRET_ARCH_SHADOW route "SYSRET.arch.shadow" = sysret(0, 0, 1);
+program SYSRETQ_ARCH_SHADOW route "SYSRETQ.arch.shadow" = sysret(1, 0, 1);
+program SYSRET_ARCH_SHADOW_IBT route "SYSRET.arch.shadow.ibt" = sysret(0, 1, 1);
+program SYSRETQ_ARCH_SHADOW_IBT route "SYSRETQ.arch.shadow.ibt" = sysret(1, 1, 1);
+program SYSRET_AMD_LEGACY_ARCH route "SYSRET_AMD_LEGACY.arch" = sysret_amd_legacy(0, 0);
+program SYSRET_AMD_LEGACY_ARCH_SHADOW route "SYSRET_AMD_LEGACY.arch.shadow" = sysret_amd_legacy(0, 2);
+program SYSRET_AMD_LEGACY_ARCH_SHADOW_IBT route "SYSRET_AMD_LEGACY.arch.shadow.ibt" = sysret_amd_legacy(1, 2);

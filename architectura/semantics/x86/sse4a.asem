@@ -1,24 +1,49 @@
 language asem 1.0;
 module x86.sse4a;
+import "choices.asem";
+import "avx_activation.asem";
 
-// AMD SSE4a: EXTRQ, INSERTQ, MOVNTSS, MOVNTSD.
-//
-// EXTRQ/INSERTQ operate entirely within the low 64 bits of an XMM register and
-// are controlled by a 6-bit field length and a 6-bit field index. Both control
-// values are masked to 6 bits, and a length of zero selects the full 64-bit
-// field rather than an empty one -- the AMD APM specifies the field width as
-// `length MOD 64` with zero meaning 64, which is why the mask below is built
-// from `64 - effective_length` rather than from the raw length.
-//
-// Each has two encodings that differ only in where the control values come
-// from: an immediate pair, or the low bytes of the second XMM operand (bits
-// 5:0 for the length and bits 13:8 for the index).
+// AMD APM Vol. 4 specifies legacy SSE state checks for all four SSE4a instructions.
+
+// AMD APM Vol. 4 defines zero length as 64. The low qword is undefined
+// if the field extends past bit 63, so zero length is valid only at index 0.
+fragment sse4a_field(raw_length: bits<64>, raw_index: bits<64>) -> (index, mask, valid) {
+    let control_mask = const 63 : bits<64>;
+    let length = binop and(raw_length, control_mask) : bits<64>;
+    let index = binop and(raw_index, control_mask) : bits<64>;
+    let full_width = const 64 : bits<64>;
+    let full_field = cmp eq(length, (const 0 : bits<64>));
+    let effective = select(full_field, full_width, length);
+    let shift = binop sub(full_width, effective) : bits<64>;
+    let mask = binop lshr((const -1 : bits<64>), shift) : bits<64>;
+    let end = binop add(index, effective) : bits<64>;
+    let valid = cmp ule(end, full_width);
+}
+
+fragment sse4a_write_field(old: bits<128>, clipped: bits<64>, valid: bits<1>) {
+    let clip_invalid = choose SSE4A_TRUNCATES_INVALID_FIELDS;
+    let use_clipped = binop or(valid, clip_invalid) : bits<1>;
+    let undefined_low = choose unspecified : bits<64>;
+    let low = select(use_clipped, clipped, undefined_low);
+
+    let policy = choose SSE4A_HIGH_QWORD_POLICY;
+    let preserve = cmp eq(policy, (const 1 : bits<2>));
+    let clear = cmp eq(policy, (const 2 : bits<2>));
+    let undefined_high = choose unspecified : bits<64>;
+    let high = select(preserve, old[127:64], undefined_high);
+    let high = select(clear, (const 0 : bits<64>), high);
+    let high = zext(high) : bits<128>;
+    let high = binop shl(high, (const 64 : bits<128>)) : bits<128>;
+    let low = zext(low) : bits<128>;
+    let result = binop or(low, high) : bits<128>;
+    write operand 0 <- result;
+}
 
 // dst[63:0] <- (dst[63:0] >> index) & mask(length)
 template extrq() {
-    let source = read operand 0 : bits<128>;
-    let source = trunc(source) : bits<64>;
-    let six = const 63 : bits<64>;
+    expand sse_require_state();
+    let destination = read operand 0 : bits<128>;
+    let source = trunc(destination) : bits<64>;
 
     static if operand_count >= 3 {
         let raw_length = read operand 1 : bits<64>;
@@ -31,39 +56,20 @@ template extrq() {
         let raw_index = binop lshr(control, eight) : bits<64>;
     }
 
-    let length = binop and(raw_length, six) : bits<64>;
-    let index = binop and(raw_index, six) : bits<64>;
-
-    // A zero length means the whole 64-bit field, so the mask is built from
-    // `64 - effective_length`; a raw `(1 << length) - 1` would give zero here.
-    let zero = const 0 : bits<64>;
-    let is_zero = cmp eq(length, zero);
-    let sixty_four = const 64 : bits<64>;
-    let effective = select(is_zero, sixty_four, length);
-    let shift = binop sub(sixty_four, effective) : bits<64>;
-    let all_ones = const -1 : bits<64>;
-    let mask = binop lshr(all_ones, shift) : bits<64>;
-
+    expand sse4a_field(raw_length, raw_index) -> (index, mask, valid);
     let shifted = binop lshr(source, index) : bits<64>;
     let field = binop and(shifted, mask) : bits<64>;
-
-    let result = zext(field) : bits<128>;
-    let upper = choose unspecified : bits<64>;
-    let upper = zext(upper) : bits<128>;
-    let place = const 64 : bits<128>;
-    let upper = binop shl(upper, place) : bits<128>;
-    let result = binop or(result, upper) : bits<128>;
-    write operand 0 <- result;
+    expand sse4a_write_field(destination, field, valid);
     finish fallthrough;
 }
 
 // dst[63:0] <- dst[63:0] with the field at `index` replaced by src[length-1:0]
 template insertq() {
-    let data = read operand 0 : bits<128>;
-    let data = trunc(data) : bits<64>;
+    expand sse_require_state();
+    let destination = read operand 0 : bits<128>;
+    let data = trunc(destination) : bits<64>;
     let source = read operand 1 : bits<128>;
     let source_low = trunc(source) : bits<64>;
-    let six = const 63 : bits<64>;
 
     static if operand_count >= 4 {
         let raw_length = read operand 2 : bits<64>;
@@ -72,26 +78,11 @@ template insertq() {
         // The register form takes both controls from the *high* half of the
         // second operand: length in bits 69:64 and index in bits 77:72 of the
         // 128-bit source, which is bits 5:0 and 13:8 of its upper qword.
-        let high = read operand 1 : bits<128>;
-        let sixty_four = const 64 : bits<128>;
-        let high = binop lshr(high, sixty_four) : bits<128>;
-        let high = trunc(high) : bits<64>;
-        let eight = const 8 : bits<64>;
-        let raw_length = snapshot(high) : bits<64>;
-        let raw_index = binop lshr(high, eight) : bits<64>;
+        let raw_length = snapshot(source[127:64]) : bits<64>;
+        let raw_index = binop lshr(raw_length, (const 8 : bits<64>)) : bits<64>;
     }
 
-    let length = binop and(raw_length, six) : bits<64>;
-    let index = binop and(raw_index, six) : bits<64>;
-
-    let zero = const 0 : bits<64>;
-    let is_zero = cmp eq(length, zero);
-    let sixty_four_w = const 64 : bits<64>;
-    let effective = select(is_zero, sixty_four_w, length);
-    let shift = binop sub(sixty_four_w, effective) : bits<64>;
-    let all_ones = const -1 : bits<64>;
-    let mask = binop lshr(all_ones, shift) : bits<64>;
-
+    expand sse4a_field(raw_length, raw_index) -> (index, mask, valid);
     let field_mask = binop shl(mask, index) : bits<64>;
     let keep_mask = unop not(field_mask) : bits<64>;
     let kept = binop and(data, keep_mask) : bits<64>;
@@ -99,13 +90,7 @@ template insertq() {
     let inserted = binop shl(source_bits, index) : bits<64>;
     let merged = binop or(kept, inserted) : bits<64>;
 
-    let result = zext(merged) : bits<128>;
-    let upper = choose unspecified : bits<64>;
-    let upper = zext(upper) : bits<128>;
-    let place = const 64 : bits<128>;
-    let upper = binop shl(upper, place) : bits<128>;
-    let result = binop or(result, upper) : bits<128>;
-    write operand 0 <- result;
+    expand sse4a_write_field(destination, merged, valid);
     finish fallthrough;
 }
 
@@ -140,7 +125,7 @@ opaque intrinsic movntss_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
+            address_width: range(32, 64);
             data_width: exact(32);
             endian: little;
             class: normal_data;
@@ -178,7 +163,7 @@ opaque intrinsic movntsd_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
+            address_width: range(32, 64);
             data_width: exact(64);
             endian: little;
             class: normal_data;
@@ -204,7 +189,8 @@ opaque intrinsic movntsd_store {
 }
 
 template movntss() {
-    let address = effective_address operand 0;
+    expand sse_require_state();
+    let address = operand_guest_base operand 0 bytes(4) write : bits<guest_addr_width>;
     let source = read operand 1 : bits<128>;
     let low = trunc(source) : bits<32>;
     opaque () = movntss_store(address, low) : bits<1>;
@@ -212,7 +198,8 @@ template movntss() {
 }
 
 template movntsd() {
-    let address = effective_address operand 0;
+    expand sse_require_state();
+    let address = operand_guest_base operand 0 bytes(8) write : bits<guest_addr_width>;
     let source = read operand 1 : bits<128>;
     let low = trunc(source) : bits<64>;
     opaque () = movntsd_store(address, low) : bits<1>;
@@ -235,6 +222,8 @@ form EXTRQ_XMM_IMM8_IMM8 for EXTRQ {
     operand 2 read imm any : bits<8>;
     immediate operand 1 unsigned priority 0;
     immediate operand 2 unsigned priority 0;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form EXTRQ_XMM_XMM for EXTRQ {
     decoder "Extrq_xmm_xmm";
@@ -244,6 +233,8 @@ form EXTRQ_XMM_XMM for EXTRQ {
     lowering bit_extract;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form INSERTQ_XMM_XMM_IMM8_IMM8 for INSERTQ {
     decoder "Insertq_xmm_xmm_imm8_imm8";
@@ -257,6 +248,8 @@ form INSERTQ_XMM_XMM_IMM8_IMM8 for INSERTQ {
     operand 3 read imm any : bits<8>;
     immediate operand 2 unsigned priority 0;
     immediate operand 3 unsigned priority 0;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form INSERTQ_XMM_XMM for INSERTQ {
     decoder "Insertq_xmm_xmm";
@@ -266,6 +259,8 @@ form INSERTQ_XMM_XMM for INSERTQ {
     lowering bit_insert;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVNTSS_M32_XMM for MOVNTSS {
     decoder "Movntss_m32_xmm";
@@ -276,6 +271,8 @@ form MOVNTSS_M32_XMM for MOVNTSS {
     operand 0 write mem any : bits<32>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVNTSD_M64_XMM for MOVNTSD {
     decoder "Movntsd_m64_xmm";
@@ -286,4 +283,6 @@ form MOVNTSD_M64_XMM for MOVNTSD {
     operand 0 write mem any : bits<64>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }

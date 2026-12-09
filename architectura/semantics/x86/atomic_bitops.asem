@@ -1,14 +1,14 @@
 language asem 1.0;
 module x86.atomic_bitops;
 import "atomic_alu.asem";
+import "scalar_shifts_bitops.asem";
 
 // Locked x86 BTS/BTR/BTC memory forms use one access-wide, indivisible
 // sequentially-consistent event.  The register-index forms first derive the
 // signed word displacement at the operand width, sign-extend (or truncate) it
 // to the address size and add it there, then select the bit in that
 // operand-sized word.  The immediate forms stay within the decoded word.
-// ZF follows the same preservation policy as the unlocked forms in
-// scalar_shifts_bitops.asem. QEMU TCG preserves it for all three locked forms.
+// The status flag policy is shared with the unlocked bit tests.
 
 // The bit offset is a signed index into a bit string (SDM BT, Table 3-2): the
 // word is at `EA + (opsize/8) * (offset SAR log2(opsize))`. The displacement is
@@ -42,18 +42,7 @@ template locked_bts() {
             let update_mask = const 0 : bits<dst_width>;
             let update = snapshot(bit_mask) : bits<dst_width>;
             let old = atomic_rmw or(word_address, update) using x86_atomic_event : bits<dst_width>;
-            let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-            let selected = binop and(shifted_old, one) : bits<dst_width>;
-            let zero = const 0 : bits<dst_width>;
-            let carry_bit = cmp ne(selected, zero);
-            flags {
-                carry     <- carry_bit;
-                zero      <- preserve;
-                sign      <- undefined;
-                overflow  <- undefined;
-                aux_carry <- undefined;
-                parity    <- undefined;
-            }
+            expand bit_test_flags(old, bit_index);
             finish fallthrough;
         } else {
             static if dst_width_eq(32) {
@@ -77,18 +66,7 @@ template locked_bts() {
                 let update_mask = const 0 : bits<dst_width>;
                 let update = snapshot(bit_mask) : bits<dst_width>;
                 let old = atomic_rmw or(word_address, update) using x86_atomic_event : bits<dst_width>;
-                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-                let selected = binop and(shifted_old, one) : bits<dst_width>;
-                let zero = const 0 : bits<dst_width>;
-                let carry_bit = cmp ne(selected, zero);
-                flags {
-                    carry     <- carry_bit;
-                    zero      <- preserve;
-                    sign      <- undefined;
-                    overflow  <- undefined;
-                    aux_carry <- undefined;
-                    parity    <- undefined;
-                }
+                expand bit_test_flags(old, bit_index);
                 finish fallthrough;
             } else {
                 let address = effective_address operand 0;
@@ -111,18 +89,7 @@ template locked_bts() {
                 let update_mask = const 0 : bits<dst_width>;
                 let update = snapshot(bit_mask) : bits<dst_width>;
                 let old = atomic_rmw or(word_address, update) using x86_atomic_event : bits<dst_width>;
-                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-                let selected = binop and(shifted_old, one) : bits<dst_width>;
-                let zero = const 0 : bits<dst_width>;
-                let carry_bit = cmp ne(selected, zero);
-                flags {
-                    carry     <- carry_bit;
-                    zero      <- preserve;
-                    sign      <- undefined;
-                    overflow  <- undefined;
-                    aux_carry <- undefined;
-                    parity    <- undefined;
-                }
+                expand bit_test_flags(old, bit_index);
                 finish fallthrough;
             }
         }
@@ -136,18 +103,7 @@ template locked_bts() {
         let update_mask = const 0 : bits<dst_width>;
         let update = snapshot(bit_mask) : bits<dst_width>;
         let old = atomic_rmw or(address, update) using x86_atomic_event : bits<dst_width>;
-        let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-        let selected = binop and(shifted_old, one) : bits<dst_width>;
-        let zero = const 0 : bits<dst_width>;
-        let carry_bit = cmp ne(selected, zero);
-        flags {
-            carry     <- carry_bit;
-            zero      <- preserve;
-            sign      <- undefined;
-            overflow  <- undefined;
-            aux_carry <- undefined;
-            parity    <- undefined;
-        }
+        expand bit_test_flags(old, bit_index);
         finish fallthrough;
     }
 }
@@ -175,18 +131,7 @@ template locked_btr() {
             let update_mask = const -1 : bits<dst_width>;
             let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
             let old = atomic_rmw and(word_address, update) using x86_atomic_event : bits<dst_width>;
-            let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-            let selected = binop and(shifted_old, one) : bits<dst_width>;
-            let zero = const 0 : bits<dst_width>;
-            let carry_bit = cmp ne(selected, zero);
-            flags {
-                carry     <- carry_bit;
-                zero      <- preserve;
-                sign      <- undefined;
-                overflow  <- undefined;
-                aux_carry <- undefined;
-                parity    <- undefined;
-            }
+            expand bit_test_flags(old, bit_index);
             finish fallthrough;
         } else {
             static if dst_width_eq(32) {
@@ -210,18 +155,7 @@ template locked_btr() {
                 let update_mask = const -1 : bits<dst_width>;
                 let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
                 let old = atomic_rmw and(word_address, update) using x86_atomic_event : bits<dst_width>;
-                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-                let selected = binop and(shifted_old, one) : bits<dst_width>;
-                let zero = const 0 : bits<dst_width>;
-                let carry_bit = cmp ne(selected, zero);
-                flags {
-                    carry     <- carry_bit;
-                    zero      <- preserve;
-                    sign      <- undefined;
-                    overflow  <- undefined;
-                    aux_carry <- undefined;
-                    parity    <- undefined;
-                }
+                expand bit_test_flags(old, bit_index);
                 finish fallthrough;
             } else {
                 let address = effective_address operand 0;
@@ -244,18 +178,7 @@ template locked_btr() {
                 let update_mask = const -1 : bits<dst_width>;
                 let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
                 let old = atomic_rmw and(word_address, update) using x86_atomic_event : bits<dst_width>;
-                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-                let selected = binop and(shifted_old, one) : bits<dst_width>;
-                let zero = const 0 : bits<dst_width>;
-                let carry_bit = cmp ne(selected, zero);
-                flags {
-                    carry     <- carry_bit;
-                    zero      <- preserve;
-                    sign      <- undefined;
-                    overflow  <- undefined;
-                    aux_carry <- undefined;
-                    parity    <- undefined;
-                }
+                expand bit_test_flags(old, bit_index);
                 finish fallthrough;
             }
         }
@@ -269,18 +192,7 @@ template locked_btr() {
         let update_mask = const -1 : bits<dst_width>;
         let update = binop xor(bit_mask, update_mask) : bits<dst_width>;
         let old = atomic_rmw and(address, update) using x86_atomic_event : bits<dst_width>;
-        let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-        let selected = binop and(shifted_old, one) : bits<dst_width>;
-        let zero = const 0 : bits<dst_width>;
-        let carry_bit = cmp ne(selected, zero);
-        flags {
-            carry     <- carry_bit;
-            zero      <- preserve;
-            sign      <- undefined;
-            overflow  <- undefined;
-            aux_carry <- undefined;
-            parity    <- undefined;
-        }
+        expand bit_test_flags(old, bit_index);
         finish fallthrough;
     }
 }
@@ -308,18 +220,7 @@ template locked_btc() {
             let update_mask = const 0 : bits<dst_width>;
             let update = snapshot(bit_mask) : bits<dst_width>;
             let old = atomic_rmw xor(word_address, update) using x86_atomic_event : bits<dst_width>;
-            let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-            let selected = binop and(shifted_old, one) : bits<dst_width>;
-            let zero = const 0 : bits<dst_width>;
-            let carry_bit = cmp ne(selected, zero);
-            flags {
-                carry     <- carry_bit;
-                zero      <- preserve;
-                sign      <- undefined;
-                overflow  <- undefined;
-                aux_carry <- undefined;
-                parity    <- undefined;
-            }
+            expand bit_test_flags(old, bit_index);
             finish fallthrough;
         } else {
             static if dst_width_eq(32) {
@@ -343,18 +244,7 @@ template locked_btc() {
                 let update_mask = const 0 : bits<dst_width>;
                 let update = snapshot(bit_mask) : bits<dst_width>;
                 let old = atomic_rmw xor(word_address, update) using x86_atomic_event : bits<dst_width>;
-                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-                let selected = binop and(shifted_old, one) : bits<dst_width>;
-                let zero = const 0 : bits<dst_width>;
-                let carry_bit = cmp ne(selected, zero);
-                flags {
-                    carry     <- carry_bit;
-                    zero      <- preserve;
-                    sign      <- undefined;
-                    overflow  <- undefined;
-                    aux_carry <- undefined;
-                    parity    <- undefined;
-                }
+                expand bit_test_flags(old, bit_index);
                 finish fallthrough;
             } else {
                 let address = effective_address operand 0;
@@ -377,18 +267,7 @@ template locked_btc() {
                 let update_mask = const 0 : bits<dst_width>;
                 let update = snapshot(bit_mask) : bits<dst_width>;
                 let old = atomic_rmw xor(word_address, update) using x86_atomic_event : bits<dst_width>;
-                let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-                let selected = binop and(shifted_old, one) : bits<dst_width>;
-                let zero = const 0 : bits<dst_width>;
-                let carry_bit = cmp ne(selected, zero);
-                flags {
-                    carry     <- carry_bit;
-                    zero      <- preserve;
-                    sign      <- undefined;
-                    overflow  <- undefined;
-                    aux_carry <- undefined;
-                    parity    <- undefined;
-                }
+                expand bit_test_flags(old, bit_index);
                 finish fallthrough;
             }
         }
@@ -402,18 +281,7 @@ template locked_btc() {
         let update_mask = const 0 : bits<dst_width>;
         let update = snapshot(bit_mask) : bits<dst_width>;
         let old = atomic_rmw xor(address, update) using x86_atomic_event : bits<dst_width>;
-        let shifted_old = binop lshr(old, bit_index) : bits<dst_width>;
-        let selected = binop and(shifted_old, one) : bits<dst_width>;
-        let zero = const 0 : bits<dst_width>;
-        let carry_bit = cmp ne(selected, zero);
-        flags {
-            carry     <- carry_bit;
-            zero      <- preserve;
-            sign      <- undefined;
-            overflow  <- undefined;
-            aux_carry <- undefined;
-            parity    <- undefined;
-        }
+        expand bit_test_flags(old, bit_index);
         finish fallthrough;
     }
 }

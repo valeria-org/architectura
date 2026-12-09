@@ -1,556 +1,533 @@
 language asem 1.0;
 module x86.x87_control_remaining;
 import "registers.asem";
+import "x87_exact.asem";
 
 // The x87 transcendental routes FSIN/FCOS/F2XM1/FPATAN/FYL2X/FYL2XP1/FSINCOS/
 // FPTAN (and the `.ir` expansions selected by `OpaqueExpansion::math`).  Every
 // other x87 mnemonic is owned by the exact `archsem-x86/src/x87_exact.rs`
-// routes.  The x87 register stack is dynamically selected by TOP, so the
-// hidden stack dataflow is represented by typed opaque operation-family
-// descriptors; TOP, the C2 range bit, tags, and push/pop ordering remain
-// explicit in the Asem stream.
+// routes. The transcendental instructions use the same physical stack
+// operations as the exact routes, with TOP, tags, and push/pop ordering in Asem.
 //
 // Audit boundary:
-// - Numeric transcendental results remain opaque because the language has no
-//   IEEE x87 transcendental, precision-exception, or argument-reduction
-//   primitive.
-// - FSIN/FCOS/FSINCOS/FPTAN's argument range check is exact at the state level:
-//   C2 is the range classifier's output, and the same bit (inverted) gates the
-//   ST(0) overwrite, the push, and the TOP commit, so an out-of-range operand
-//   changes nothing but C2.
-// - Stack intrinsics: `x87.stack.read` and `x87.stack.write` are the
-//   unconditional TOP-relative accessors; `x87.stack.write_cond` is the
-//   predicated write the range gate above needs, and is a no-op when its
-//   predicate is 0.
+// - General numeric transcendental results remain opaque because the language
+//   has no bit-exact x87 transcendental or argument-reduction primitive.
+//   The provider returns the rounded result and its post-computation flags.
+// - The trigonometric instructions check stack tags before classifying the
+//   finite range and special operands. Their masked and unmasked responses
+//   to stack faults, invalid operands, and denormal operands are explicit.
+// - FPATAN, FYL2X, and FYL2XP1 model signed zeros, infinities, and fixed
+//   quadrant angles. Their pre-computation exceptions govern write and pop.
 
-// Deliver a pending unmasked x87 exception as #MF before executing any
-// transcendental instruction.
-fragment pending_mf() {
-    let cw = read reg FPCW : bits<16>;
-    let sw = read reg FPSW : bits<16>;
-    let masks = cw[5:0];
-    let open = binop xor(masks, (const 0x3f : bits<6>)) : bits<6>;
-    let pending_bits = binop and(sw[5:0], open) : bits<6>;
-    let pending = cmp ne(pending_bits, (const 0 : bits<6>));
-    fault MF when pending;
-}
-
-// Keep FPSW[13:11] synchronized with X87_TOP whenever TOP changes.
-fragment sync_fpsw_top(new_top: bits<8>) {
-    write field FPSW.TOP <- (new_top[2:0]);
-}
-
-// Architectural 2-bit x87 tag for an 80-bit value: 00 valid normal, 01 zero,
-// 10 special (NaN, infinity, denormal, pseudo-denormal, unnormal).
-fragment tag_of_80(v: bits<80>) -> (tag) {
-    let exp_raw = vec_extract(v, 4) : bits<16>;
-    let exp_mask = const 0x7fff : bits<16>;
-    let exp = binop and(exp_raw, exp_mask) : bits<16>;
-    let sig = trunc(v) : bits<64>;
-    let zero16 = const 0 : bits<16>;
-    let zero64 = const 0 : bits<64>;
-    let exp_zero = cmp eq(exp, zero16);
-    let exp_max = cmp eq(exp, exp_mask);
-    let sig_zero = cmp eq(sig, zero64);
-    let is_zero = binop and(exp_zero, sig_zero) : bits<1>;
-    let j_set = cmp slt(sig, zero64);
-    let not_exp_zero = unop not(exp_zero) : bits<1>;
-    let not_exp_max = unop not(exp_max) : bits<1>;
-    let mid_exp = binop and(not_exp_zero, not_exp_max) : bits<1>;
-    let is_normal = binop and(mid_exp, j_set) : bits<1>;
-    let tag_valid = const 0 : bits<16>;
-    let tag_zero = const 1 : bits<16>;
-    let tag_special = const 2 : bits<16>;
-    let non_normal = select(is_zero, tag_zero, tag_special);
-    let tag = select(is_normal, tag_valid, non_normal);
-}
-
-// Update the 2-bit tag for physical slot `slot_idx` in FPTW when `enable` is 1.
-fragment write_tag_cond(slot_idx: bits<8>, v: bits<80>, enable: bits<1>) {
-    expand tag_of_80(v) -> (tag);
-    let one8 = const 1 : bits<8>;
-    let shift8 = binop shl(slot_idx, one8) : bits<8>;
-    let shift16 = zext(shift8) : bits<16>;
-    let three = const 3 : bits<16>;
-    let field_mask = binop shl(three, shift16) : bits<16>;
-    let field_val = binop shl(tag, shift16) : bits<16>;
-    let old_tw = read reg FPTW : bits<16>;
-    let cleared = binop andnot(old_tw, field_mask) : bits<16>;
-    let updated = binop or(cleared, field_val) : bits<16>;
-    let committed_tw = select(enable, updated, old_tw);
-    write reg FPTW <- committed_tw : bits<16>;
-}
-
-opaque intrinsic x87_stack_read {
-    identity: "x87.stack.read";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value);
-    outputs: (value unknown);
-    registers: (all_registers read);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, faults);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-opaque intrinsic x87_stack_write {
-    identity: "x87.stack.write";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, value);
-    outputs: ();
-    registers: (all_registers conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, faults);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-opaque intrinsic x87_stack_write_cond {
-    identity: "x87.stack.write_cond";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, value, predicate);
-    outputs: ();
-    registers: (all_registers conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, faults);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
-opaque intrinsic x87_trig_range {
-    identity: "x87.transcendental.range";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value);
-    outputs: (value unknown);
-    registers: (all_registers read);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, faults);
-        approximation: unknown;
-        evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
-    };
-}
-
+// Numeric providers receive the operation and FCW after the numeric inputs.
+// Each 80-bit status result carries OE/UE/PE in FSW bits 3/4/5 and the
+// rounding direction in bit 9 (C1). The provider supplies the scaled
+// register result when overflow or underflow is unmasked. FYL2XP1 may also
+// report IE/ZE in FSW bits 0/2 for out-of-range inputs. The split provider
+// returns joint status for both results.
 opaque intrinsic x87_unary {
     identity: "x87.transcendental.unary";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, value);
-    outputs: (value unknown);
-    registers: (all_registers read);
+    revision: 1;
+    reason: implementation_defined;
+    inputs: (value, value, value);
+    outputs: (value unknown, value unknown);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: false;
     fidelity: {
         coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, faults);
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
     };
 }
 
 opaque intrinsic x87_binary {
     identity: "x87.transcendental.binary";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, value, value);
-    outputs: (value unknown);
-    registers: (all_registers read);
+    revision: 1;
+    reason: implementation_defined;
+    inputs: (value, value, value, value);
+    outputs: (value unknown, value unknown);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: false;
     fidelity: {
         coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, faults);
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
     };
 }
 
 opaque intrinsic x87_split {
     identity: "x87.transcendental.split";
-    revision: 0;
-    reason: missing_semantic_model;
-    inputs: (value, value);
-    outputs: (value unknown, value unknown);
-    registers: (all_registers read);
+    revision: 1;
+    reason: implementation_defined;
+    inputs: (value, value, value);
+    outputs: (value unknown, value unknown, value unknown);
+    registers: ();
     memory: none;
-    faults: unknown;
+    faults: none;
     control: fall_through;
     choices: none;
     volatile: false;
     fidelity: {
         coverage: opaque_dataflow;
-        determinism: unknown;
-        choice_kinds: ();
-        facets: (external, registers, faults);
+        determinism: implementation_defined;
+        choice_kinds: (implementation_defined);
+        facets: (external);
         approximation: unknown;
         evidence: (specification_review);
-        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+        reasons: (opaque_primitive, implementation_defined_result, approximate_numeric_result);
     };
 }
 
-template fsin() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (value) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
-    // Out of range the architecture leaves ST(0) alone, so the result write is
-    // predicated rather than unconditional.
-    let in_range = unop not(out_of_range) : bits<1>;
-    let operation = const 0 : bits<8>;
-    opaque (result) = x87_unary(value, operation) : bits<80>;
-    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, result, in_range);
+// Convert the opt-in math IR's generic IEEE status to the x87 layout.
+// Its result status has no round-up flag, so C1 remains unspecified on
+// inexact results. This expansion uses the backend's ordinary rounded
+// result, including where a native provider returns a scaled result.
+fragment transcendental_ir_status(ieee: bits<32>) -> (numeric_status) {
+    let post_flags = zext(ieee[4:2]) : bits<80>;
+    let exception_bits = binop shl(post_flags, (const 3 : bits<80>)) : bits<80>;
+    let rounding_direction = choose unspecified : bits<1>;
+    let rounded_up = binop and(rounding_direction, ieee[4:4]) : bits<1>;
+    let c1 = zext(rounded_up) : bits<80>;
+    let round_bit = binop shl(c1, (const 9 : bits<80>)) : bits<80>;
+    let numeric_status = binop or(exception_bits, round_bit) : bits<80>;
+}
+
+fragment transcendental_post(numeric_status: bits<80>, skip_numeric: bits<1>) -> (oe, ue, pe, c1) {
+    let computed = unop not(skip_numeric) : bits<1>;
+    let oe = binop and(computed, numeric_status[3:3]) : bits<1>;
+    let ue = binop and(computed, numeric_status[4:4]) : bits<1>;
+    let pe = binop and(computed, numeric_status[5:5]) : bits<1>;
+    let c1 = binop and(computed, numeric_status[9:9]) : bits<1>;
+}
+
+// A pseudo-denormal has biased exponent 1 when used as a numeric input.
+// Give the numeric boundary a benign argument when its result is discarded.
+fragment transcendental_input(raw: bits<80>, sign: bits<1>, exp: bits<32>, sig: bits<64>, denormal: bits<1>, skip: bits<1>, fallback: bits<80>) -> (input) {
+    let pseudo_denormal = binop and(denormal, raw[63:63]) : bits<1>;
+    expand pack80(sign, exp, sig) -> (canonical);
+    let canonical_input = select(pseudo_denormal, canonical, raw);
+    let input = select(skip, fallback, canonical_input);
+}
+
+fragment trig_operand(st0: bits<80>, cw: bits<16>, stack_fault: bits<1>)
+    -> (input, zero, nonfinite, nonfinite_value, invalid, denormal, out_of_range, skip_numeric) {
+    expand unpack80(st0) -> (sign, exp, sig, zero, denormal, inf, nan, snan, unsupported);
+
+    let indefinite_operand = binop or(unsupported, inf) : bits<1>;
+    let invalid = binop or(indefinite_operand, snan) : bits<1>;
+    let nonfinite = binop or(indefinite_operand, nan) : bits<1>;
+    expand quiet80(st0) -> (quiet_nan);
+    expand indefinite80() -> (indefinite);
+    let nonfinite_value = select(indefinite_operand, indefinite, quiet_nan);
+    let zero_or_nonfinite = binop or(zero, nonfinite) : bits<1>;
+    let exact_result = binop or(stack_fault, zero_or_nonfinite) : bits<1>;
+    let range_limit = const 0x403e : bits<32>;
+    let at_or_past_limit = cmp sge(exp, range_limit);
+    let out_of_range = binop andnot(at_or_past_limit, exact_result) : bits<1>;
+
+    let skip_range = binop or(exact_result, out_of_range) : bits<1>;
+    let unmasked_de = binop andnot(denormal, cw[1:1]) : bits<1>;
+    let skip_numeric = binop or(skip_range, unmasked_de) : bits<1>;
+    let positive_zero = const 0 : bits<80>;
+    expand transcendental_input(st0, sign, exp, sig, denormal, skip_numeric, positive_zero) -> (input);
+}
+
+template unary_trig(cosine: width, ir: width) {
+    expand wait_check();
+    expand read_control() -> (cw, sw, top, tw);
+    expand read_stack() -> (r0, r1, r2, r3, r4, r5, r6, r7);
+    expand stack_at(r0, r1, r2, r3, r4, r5, r6, r7, top) -> (st0);
+    expand empty_at(tw, top) -> (empty_source);
+    expand trig_operand(st0, cw, empty_source)
+        -> (input, zero, nonfinite, nonfinite_value, invalid, denormal, out_of_range, skip_numeric);
+    static if cosine {
+        expand const80(0x3fff, 0x8000_0000_0000_0000) -> (zero_result);
+    } else {
+        let zero_result = snapshot(st0) : bits<80>;
+    }
+    static if ir {
+        static if cosine {
+            let approximation = fp_unop_ex cos(input) : bits<80> round(control_reg FPCW) status(ieee);
+        } else {
+            let approximation = fp_unop_ex sin(input) : bits<80> round(control_reg FPCW) status(ieee);
+        }
+        expand transcendental_ir_status(ieee) -> (numeric_status);
+    } else {
+        let operation = const cosine : bits<8>;
+        opaque (approximation, numeric_status) = x87_unary(input, operation, cw) : bits<80>;
+    }
+
+    let result = select(zero, zero_result, approximation);
+    let result = select(nonfinite, nonfinite_value, result);
+    expand transcendental_post(numeric_status, skip_numeric) -> (oe, ue, pe, c1);
+    let f = const 0 : bits<1>;
+    expand register_result(result, invalid, denormal, f, f, ue, pe, c1, empty_source, cw) -> (value, permitted, status, result_c1);
+    let write = binop andnot(permitted, out_of_range) : bits<1>;
+    expand put(r0, r1, r2, r3, r4, r5, r6, r7, tw, top, value, write);
+    expand write_stack(r0, r1, r2, r3, r4, r5, r6, r7);
+    let c0 = sw[8:8];
+    let c3 = sw[14:14];
+    expand updated_status_word(cw, sw, status, result_c1, c0, out_of_range, c3, top, 0, 0, 0) -> (updated_sw, raised);
+    write reg FPTW <- tw : bits<16>;
+    write reg FPSW <- updated_sw : bits<16>;
+    expand record_pointers(raised, 0);
     finish fallthrough;
 }
 
-template fcos() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (value) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
-    // Out of range the architecture leaves ST(0) alone, so the result write is
-    // predicated rather than unconditional.
-    let in_range = unop not(out_of_range) : bits<1>;
-    let operation = const 1 : bits<8>;
-    opaque (result) = x87_unary(value, operation) : bits<80>;
-    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, result, in_range);
+template exp2_minus_one(ir: width) {
+    expand wait_check();
+    expand read_control() -> (cw, sw, top, tw);
+    expand read_stack() -> (r0, r1, r2, r3, r4, r5, r6, r7);
+    expand stack_at(r0, r1, r2, r3, r4, r5, r6, r7, top) -> (st0);
+    expand empty_at(tw, top) -> (empty_source);
+    expand unpack80(st0) -> (sign, exp, sig, zero, denormal, inf, nan, snan, unsupported);
+
+    let invalid = binop or(unsupported, snan) : bits<1>;
+    let nonfinite = binop or(inf, nan) : bits<1>;
+    let special = binop or(nonfinite, unsupported) : bits<1>;
+    let empty_or_special = binop or(empty_source, special) : bits<1>;
+    let one_exponent = const 0x3fff : bits<32>;
+    let one_significand = const 0x8000_0000_0000_0000 : bits<64>;
+    let exp_equal = cmp eq(exp, one_exponent);
+    let sig_equal = cmp eq(sig, one_significand);
+    let abs_one = binop and(exp_equal, sig_equal) : bits<1>;
+    let valid_endpoint = binop andnot(abs_one, empty_source) : bits<1>;
+    let at_or_above_one = cmp sge(exp, one_exponent);
+    let finite_at_or_above_one = binop andnot(at_or_above_one, empty_or_special) : bits<1>;
+    let outside = binop andnot(finite_at_or_above_one, abs_one) : bits<1>;
+    let zero_or_special = binop or(zero, empty_or_special) : bits<1>;
+    let skip = binop or(zero_or_special, finite_at_or_above_one) : bits<1>;
+    let unmasked_de = binop andnot(denormal, cw[1:1]) : bits<1>;
+    let skip_numeric = binop or(skip, unmasked_de) : bits<1>;
+    let positive_zero = const 0 : bits<80>;
+    expand transcendental_input(st0, sign, exp, sig, denormal, skip_numeric, positive_zero) -> (input);
+    static if ir {
+        let approximation = fp_unop_ex exp2m1(input) : bits<80> round(control_reg FPCW) status(ieee);
+        expand transcendental_ir_status(ieee) -> (numeric_status);
+    } else {
+        let operation = const 2 : bits<8>;
+        opaque (approximation, numeric_status) = x87_unary(input, operation, cw) : bits<80>;
+    }
+
+    expand const80(0xbffe, 0x8000_0000_0000_0000) -> (negative_half);
+    expand const80(0xbfff, 0x8000_0000_0000_0000) -> (negative_one);
+    let endpoint_value = select(sign, negative_half, st0);
+    let infinity_value = select(sign, negative_one, st0);
+    expand quiet80(st0) -> (quiet_nan);
+    expand indefinite80() -> (indefinite);
+    // Both manuals leave the finite out-of-domain result undefined.
+    // Bochs and measured Zen 5 preserve ST(0) and set PE in that case.
+    // They also set PE at both in-domain endpoints despite exact results.
+    expand transcendental_post(numeric_status, skip_numeric) -> (oe, ue, rounded_pe, c1);
+    let known_pe = binop or(outside, valid_endpoint) : bits<1>;
+    let pe = binop or(rounded_pe, known_pe) : bits<1>;
+    let result = select(outside, st0, approximation);
+    let result = select(zero, st0, result);
+    let result = select(valid_endpoint, endpoint_value, result);
+    let result = select(inf, infinity_value, result);
+    let result = select(nan, quiet_nan, result);
+    let result = select(unsupported, indefinite, result);
+    let f = const 0 : bits<1>;
+    expand register_result(result, invalid, denormal, f, f, ue, pe, c1, empty_source, cw)
+        -> (value, write, status, result_c1);
+    expand put(r0, r1, r2, r3, r4, r5, r6, r7, tw, top, value, write);
+    expand write_stack(r0, r1, r2, r3, r4, r5, r6, r7);
+    let c0 = sw[8:8];
+    let c2 = sw[10:10];
+    let c3 = sw[14:14];
+    expand updated_status_word(cw, sw, status, result_c1, c0, c2, c3, top, 0, 0, 0) -> (updated_sw, raised);
+    write reg FPTW <- tw : bits<16>;
+    write reg FPSW <- updated_sw : bits<16>;
+    expand record_pointers(raised, 0);
     finish fallthrough;
 }
 
-template f2xm1() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (value) = x87_stack_read(index) : bits<80>;
-    let operation = const 2 : bits<8>;
-    opaque (result) = x87_unary(value, operation) : bits<80>;
-    opaque () = x87_stack_write(index, result) : bits<1>;
-    let always = const 1 : bits<1>;
-    expand write_tag_cond(index, result, always);
+// With a zero or infinite input, atan2 is a signed zero or a fixed angle.
+// Each nonzero angle lies above the midpoint of its two adjacent 80-bit
+// magnitudes. Round at full extended precision according to FCW.RC.
+fragment fpatan_edges(x_sign: bits<1>, x_zero: bits<1>, x_inf: bits<1>, y_sign: bits<1>, y_zero: bits<1>, y_inf: bits<1>, cw: bits<16>)
+    -> (edge_known, edge_value, edge_pe, edge_c1) {
+    let horizontal = binop or(y_zero, x_inf) : bits<1>;
+    let vertical = binop or(x_zero, y_inf) : bits<1>;
+    let edge_known = binop or(horizontal, vertical) : bits<1>;
+    let both_infinite = binop and(x_inf, y_inf) : bits<1>;
+    let negative_x_or_infinite_y = binop or(x_sign, y_inf) : bits<1>;
+    let zero_angle = binop andnot(horizontal, negative_x_or_infinite_y) : bits<1>;
+    let edge_pe = binop andnot(edge_known, zero_angle) : bits<1>;
+
+    let pi_exp = const 0x4000 : bits<32>;
+    let half_pi_exp = const 0x3fff : bits<32>;
+    let quarter_pi_exp = const 0x3ffe : bits<32>;
+    let axis_exp = select(horizontal, pi_exp, half_pi_exp);
+    let diagonal_exp = select(x_sign, pi_exp, quarter_pi_exp);
+    let exp = select(both_infinite, diagonal_exp, axis_exp);
+    let three_quarters_pi = binop and(both_infinite, x_sign) : bits<1>;
+    let pi_sig = const 0xc90f_daa2_2168_c234 : bits<64>;
+    let three_quarters_pi_sig = const 0x96cb_e3f9_990e_91a7 : bits<64>;
+    let sig = select(three_quarters_pi, three_quarters_pi_sig, pi_sig);
+    expand rounding_control(cw) -> (nearest, nearest_away, down, up);
+    let directed_away = select(y_sign, down, up);
+    let round_away = binop or(nearest, directed_away) : bits<1>;
+    let edge_c1 = binop and(edge_pe, round_away) : bits<1>;
+    let increment = zext(edge_c1) : bits<64>;
+    let rounded_sig = binop add(sig, increment) : bits<64>;
+    expand pack80(y_sign, exp, rounded_sig) -> (angle);
+    expand signed80(y_sign, (const 0 : bits<80>)) -> (signed_zero);
+    let edge_value = select(zero_angle, signed_zero, angle);
+}
+
+template binary_transcendental(operation: width) {
+    expand wait_check();
+    expand read_control() -> (cw, sw, top, tw);
+    expand read_stack() -> (r0, r1, r2, r3, r4, r5, r6, r7);
+    expand slot(top, 1) -> (second);
+    expand stack_at(r0, r1, r2, r3, r4, r5, r6, r7, top) -> (x);
+    expand stack_at(r0, r1, r2, r3, r4, r5, r6, r7, second) -> (y);
+    expand empty_at(tw, top) -> (empty_x);
+    expand empty_at(tw, second) -> (empty_y);
+    let underflow = binop or(empty_x, empty_y) : bits<1>;
+    expand unpack80(x) -> (x_sign, x_exp, x_sig, x_zero, x_denormal, x_inf, x_nan, x_snan, x_unsupported);
+    expand unpack80(y) -> (y_sign, y_exp, y_sig, y_zero, y_denormal, y_inf, y_nan, y_snan, y_unsupported);
+
+    let nan = binop or(x_nan, y_nan) : bits<1>;
+    let snan = binop or(x_snan, y_snan) : bits<1>;
+    let unsupported = binop or(x_unsupported, y_unsupported) : bits<1>;
+    let exceptional_format = binop or(nan, unsupported) : bits<1>;
+    let f = const 0 : bits<1>;
+    static if eq(operation, 1) {
+        // FYL2X result table. Two arithmetic invalid cases arise from
+        // multiplying zero by an infinite logarithm, or vice versa.
+        let negative_x = binop andnot(x_sign, x_zero) : bits<1>;
+        let x_exponent_one = cmp eq(x_exp, (const 0x3fff : bits<32>));
+        let x_significand_one = cmp eq(x_sig, (const 0x8000_0000_0000_0000 : bits<64>));
+        let x_one = binop and(x_exponent_one, x_significand_one) : bits<1>;
+        let x_zero_or_infinite = binop or(x_zero, x_inf) : bits<1>;
+        let zero_times_infinity = binop and(y_zero, x_zero_or_infinite) : bits<1>;
+        let infinity_times_zero = binop and(y_inf, x_one) : bits<1>;
+        let invalid_product = binop or(zero_times_infinity, infinity_times_zero) : bits<1>;
+        let invalid_domain = binop or(negative_x, invalid_product) : bits<1>;
+        let zero_log_argument = snapshot(x_zero) : bits<1>;
+
+        let infinite_operand = binop or(x_inf, y_inf) : bits<1>;
+        let edge_infinity = binop or(infinite_operand, zero_log_argument) : bits<1>;
+        let zero_result = binop or(x_one, y_zero) : bits<1>;
+        let edge_known = binop or(edge_infinity, zero_result) : bits<1>;
+        let return_argument = snapshot(f) : bits<1>;
+        let negative_log = cmp slt(x_exp, (const 0x3fff : bits<32>));
+        let edge_sign = binop xor(y_sign, negative_log) : bits<1>;
+    } else {
+        let zero_log_argument = snapshot(f) : bits<1>;
+        static if eq(operation, 2) {
+            // FYL2XP1 finite inputs outside the documented interval remain
+            // in the numeric boundary. These infinity cases agree with Bochs
+            // and Zen 5 and do not depend on that interval's endpoints.
+            let negative_inf_or_zero_y = binop or(x_sign, y_zero) : bits<1>;
+            let invalid_infinite_x = binop and(x_inf, negative_inf_or_zero_y) : bits<1>;
+            let zero_times_infinity = binop and(x_zero, y_inf) : bits<1>;
+            let invalid_domain = binop or(invalid_infinite_x, zero_times_infinity) : bits<1>;
+
+            // Both manuals bound negative x at sqrt(1/2) - 1. Intel uses
+            // the same magnitude for positive x, while AMD allows sqrt(2) - 1.
+            // Both bounds are irrational. The largest in-range significands
+            // at exponent -2 are the floors of the bounds scaled by 2^65.
+            let bound_exp = const 0x3ffd : bits<32>;
+            let common_bound_sig = const 0x95f6_1998_0c43_36f7 : bits<64>;
+            let wide_bound_sig = const 0xd413_cccf_e779_9211 : bits<64>;
+            let wide_positive_domain = choose FYL2XP1_WIDE_POSITIVE_DOMAIN;
+            let wide_bound = binop andnot(wide_positive_domain, x_sign) : bits<1>;
+            let bound_sig = select(wide_bound, wide_bound_sig, common_bound_sig);
+            let below_exp = cmp slt(x_exp, bound_exp);
+            let same_exp = cmp eq(x_exp, bound_exp);
+            let within_sig = cmp ule(x_sig, bound_sig);
+            let within_at_exp = binop and(same_exp, within_sig) : bits<1>;
+            let in_range = binop or(below_exp, within_at_exp) : bits<1>;
+            let zero_operand = binop or(x_zero, y_zero) : bits<1>;
+            let edge_operand = binop or(zero_operand, y_inf) : bits<1>;
+            let in_range_edge = binop and(in_range, edge_operand) : bits<1>;
+            let positive_infinity = binop andnot(x_inf, x_sign) : bits<1>;
+            let regular_edge = binop or(in_range_edge, positive_infinity) : bits<1>;
+            let large_magnitude = cmp sge(x_exp, (const 0x3fff : bits<32>));
+            let negative_domain = binop and(x_sign, large_magnitude) : bits<1>;
+            let nonfinite = binop or(x_inf, y_inf) : bits<1>;
+            let no_numeric_result = binop or(nonfinite, exceptional_format) : bits<1>;
+            let excluded = binop or(no_numeric_result, y_zero) : bits<1>;
+            let permitted = binop andnot(negative_domain, excluded) : bits<1>;
+            let passthrough = choose FYL2XP1_NEGATIVE_PASSTHROUGH;
+            let return_argument = binop and(passthrough, permitted) : bits<1>;
+            let edge_known = binop or(regular_edge, return_argument) : bits<1>;
+            let edge_infinity = binop or(y_inf, positive_infinity) : bits<1>;
+            let edge_sign = binop xor(x_sign, y_sign) : bits<1>;
+        } else {
+            let invalid_domain = snapshot(f) : bits<1>;
+        }
+    }
+
+    let positive_zero = const 0 : bits<80>;
+    static if eq(operation, 0) {
+        expand fpatan_edges(x_sign, x_zero, x_inf, y_sign, y_zero, y_inf, cw)
+            -> (edge_known, edge_value, edge_pe, edge_c1);
+    } else {
+        expand infinity80() -> (infinity);
+        let magnitude = select(edge_infinity, infinity, positive_zero);
+        expand signed80(edge_sign, magnitude) -> (sign_and_magnitude);
+        let edge_value = select(return_argument, x, sign_and_magnitude);
+        let edge_pe = snapshot(return_argument) : bits<1>;
+        let edge_c1 = snapshot(f) : bits<1>;
+    }
+
+    let invalid_domain = binop andnot(invalid_domain, exceptional_format) : bits<1>;
+    let indefinite_operand = binop or(unsupported, invalid_domain) : bits<1>;
+    let invalid = binop or(indefinite_operand, snan) : bits<1>;
+    let special = binop or(exceptional_format, invalid_domain) : bits<1>;
+    // FYL2X decides a zero logarithm argument before consuming a denormal y.
+    let prior_exception_or_zero_log = binop or(special, zero_log_argument) : bits<1>;
+    let denormal = binop or(x_denormal, y_denormal) : bits<1>;
+    let de = binop andnot(denormal, prior_exception_or_zero_log) : bits<1>;
+    let divide = binop andnot(zero_log_argument, y_inf) : bits<1>;
+    let ze = binop andnot(divide, special) : bits<1>;
+    let known_result = binop or(prior_exception_or_zero_log, edge_known) : bits<1>;
+    let skip = binop or(underflow, known_result) : bits<1>;
+    let unmasked_de = binop andnot(de, cw[1:1]) : bits<1>;
+    let skip_numeric = binop or(skip, unmasked_de) : bits<1>;
+    static if eq(operation, 2) {
+        let fallback_x = snapshot(positive_zero) : bits<80>;
+    } else {
+        expand const80(0x3fff, 0x8000_0000_0000_0000) -> (fallback_x);
+    }
+    expand transcendental_input(x, x_sign, x_exp, x_sig, x_denormal, skip_numeric, fallback_x) -> (arg_x);
+    expand transcendental_input(y, y_sign, y_exp, y_sig, y_denormal, skip_numeric, positive_zero) -> (arg_y);
+    let operation = const operation : bits<8>;
+    opaque (approximation, numeric_status) = x87_binary(arg_y, arg_x, operation, cw) : bits<80>;
+
+    expand propagate_nan(x, x_sign, x_nan, x_snan, y, y_nan, y_snan) -> (propagated_nan);
+    expand indefinite80() -> (indefinite);
+    let result = select(edge_known, edge_value, approximation);
+    let result = select(nan, propagated_nan, result);
+    let result = select(indefinite_operand, indefinite, result);
+    expand transcendental_post(numeric_status, skip_numeric) -> (oe, ue, rounded_pe, rounded_c1);
+    let known_pe = binop andnot(edge_pe, special) : bits<1>;
+    let pe = binop or(known_pe, rounded_pe) : bits<1>;
+    let known_c1 = binop andnot(edge_c1, special) : bits<1>;
+    let c1 = select(skip_numeric, known_c1, rounded_c1);
+    static if eq(operation, 2) {
+        let computed = unop not(skip_numeric) : bits<1>;
+        let extra_ie = binop and(computed, numeric_status[0:0]) : bits<1>;
+        let extra_ze = binop and(computed, numeric_status[2:2]) : bits<1>;
+        let invalid = binop or(invalid, extra_ie) : bits<1>;
+        let ze = binop or(ze, extra_ze) : bits<1>;
+    }
+    expand register_result(result, invalid, de, ze, oe, ue, pe, c1, underflow, cw)
+        -> (value, write, status, result_c1);
+    expand put(r0, r1, r2, r3, r4, r5, r6, r7, tw, second, value, write);
+    expand pop(tw, top, write);
+    expand write_stack(r0, r1, r2, r3, r4, r5, r6, r7);
+    expand commit(cw, sw, status, result_c1, f, f, f, top, tw, 1, 0, 0) -> (raised);
+    expand record_pointers(raised, 0);
     finish fallthrough;
 }
 
-template fpatan() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    let one = const 1 : bits<8>;
-    let second_raw = binop add(top, one) : bits<8>;
-    let second_index = binop and(second_raw, mask) : bits<8>;
-    opaque (lhs) = x87_stack_read(index) : bits<80>;
-    opaque (rhs) = x87_stack_read(second_index) : bits<80>;
-    let operation = const 0 : bits<8>;
-    opaque (result) = x87_binary(rhs, lhs, operation) : bits<80>;
-    opaque () = x87_stack_write(second_index, result) : bits<1>;
-    let always = const 1 : bits<1>;
-    expand write_tag_cond(second_index, result, always);
-    let next_top = binop add(top, one) : bits<8>;
-    let popped_top = binop and(next_top, mask) : bits<8>;
-    // The pop marks the vacated slot — old ST(0) — empty (11b) in the packed tag
-    // word.
-    let tag_shift = binop shl(index, one) : bits<8>;
-    let tag_shift_wide = zext(tag_shift) : bits<16>;
-    let empty = const 3 : bits<16>;
-    let empty_mask = binop shl(empty, tag_shift_wide) : bits<16>;
-    let tags = read reg FPTW : bits<16>;
-    let new_tags = binop or(tags, empty_mask) : bits<16>;
-    write reg FPTW <- new_tags : bits<16>;
-    write reg X87_TOP <- popped_top : bits<8>;
-    expand sync_fpsw_top(popped_top);
+template push_trig(tangent: width, ir: width) {
+    expand wait_check();
+    expand read_control() -> (cw, sw, top, tw);
+    expand slot(top, 7) -> (pushed);
+    expand empty_at(tw, top) -> (empty_source);
+    expand empty_at(tw, pushed) -> (empty_push);
+    let occupied_push = unop not(empty_push) : bits<1>;
+    let stack_fault = binop or(empty_source, occupied_push) : bits<1>;
+    // Both Bochs instruction handlers check the source tag first, even when
+    // both the source and push destination cause a stack fault.
+    let overflow = binop andnot(occupied_push, empty_source) : bits<1>;
+
+    expand read_stack() -> (r0, r1, r2, r3, r4, r5, r6, r7);
+    expand stack_at(r0, r1, r2, r3, r4, r5, r6, r7, top) -> (st0);
+    expand trig_operand(st0, cw, stack_fault)
+        -> (input, zero, nonfinite, nonfinite_value, invalid, denormal, out_of_range, skip_numeric);
+    expand const80(0x3fff, 0x8000_0000_0000_0000) -> (one);
+    static if tangent {
+        static if ir {
+            let first = fp_unop_ex tan(input) : bits<80> round(control_reg FPCW) status(ieee);
+            expand transcendental_ir_status(ieee) -> (numeric_status);
+        } else {
+            let operation = const 3 : bits<8>;
+            opaque (first, numeric_status) = x87_unary(input, operation, cw) : bits<80>;
+        }
+        let second = snapshot(one) : bits<80>;
+    } else {
+        static if ir {
+            let first = fp_unop_ex sin(input) : bits<80> round(control_reg FPCW) status(sin_status);
+            let second = fp_unop_ex cos(input) : bits<80> round(control_reg FPCW) status(cos_status);
+            let ieee = binop or(sin_status, cos_status) : bits<32>;
+            expand transcendental_ir_status(ieee) -> (numeric_status);
+        } else {
+            let operation = const 0 : bits<8>;
+            opaque (first, second, numeric_status) = x87_split(input, operation, cw) : bits<80>;
+        }
+    }
+
+    let first = select(zero, st0, first);
+    let second = select(zero, one, second);
+    // FSINCOS returns a NaN in both registers. For FPTAN, Bochs and Zen 5
+    // also duplicate the NaN instead of pushing the ordinary +1.0 result.
+    let first = select(nonfinite, nonfinite_value, first);
+    let second = select(nonfinite, nonfinite_value, second);
+    expand indefinite80() -> (indefinite);
+    let second = select(stack_fault, indefinite, second);
+    expand transcendental_post(numeric_status, skip_numeric) -> (oe, ue, pe, c1);
+    let f = const 0 : bits<1>;
+    expand register_result(first, invalid, denormal, f, f, ue, pe, c1, stack_fault, cw)
+        -> (first, permitted, status, result_c1);
+    let c1 = select(stack_fault, overflow, result_c1);
+    let write = binop andnot(permitted, out_of_range) : bits<1>;
+    expand put(r0, r1, r2, r3, r4, r5, r6, r7, tw, top, first, write);
+    expand put(r0, r1, r2, r3, r4, r5, r6, r7, tw, pushed, second, write);
+    expand write_stack(r0, r1, r2, r3, r4, r5, r6, r7);
+    let new_top = select(write, pushed, top);
+    let c0 = sw[8:8];
+    let c3 = sw[14:14];
+    expand commit(cw, sw, status, c1, c0, out_of_range, c3, new_top, tw, 0, 0, 0) -> (raised);
+    expand record_pointers(raised, 0);
     finish fallthrough;
 }
 
-template fyl2x() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    let one = const 1 : bits<8>;
-    let second_raw = binop add(top, one) : bits<8>;
-    let second_index = binop and(second_raw, mask) : bits<8>;
-    opaque (lhs) = x87_stack_read(index) : bits<80>;
-    opaque (rhs) = x87_stack_read(second_index) : bits<80>;
-    let operation = const 1 : bits<8>;
-    opaque (result) = x87_binary(rhs, lhs, operation) : bits<80>;
-    opaque () = x87_stack_write(second_index, result) : bits<1>;
-    let always = const 1 : bits<1>;
-    expand write_tag_cond(second_index, result, always);
-    let next_top = binop add(top, one) : bits<8>;
-    let popped_top = binop and(next_top, mask) : bits<8>;
-    // The pop marks the vacated slot — old ST(0) — empty (11b) in the packed tag
-    // word.
-    let tag_shift = binop shl(index, one) : bits<8>;
-    let tag_shift_wide = zext(tag_shift) : bits<16>;
-    let empty = const 3 : bits<16>;
-    let empty_mask = binop shl(empty, tag_shift_wide) : bits<16>;
-    let tags = read reg FPTW : bits<16>;
-    let new_tags = binop or(tags, empty_mask) : bits<16>;
-    write reg FPTW <- new_tags : bits<16>;
-    write reg X87_TOP <- popped_top : bits<8>;
-    expand sync_fpsw_top(popped_top);
-    finish fallthrough;
-}
-
-template fyl2xp1() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    let one = const 1 : bits<8>;
-    let second_raw = binop add(top, one) : bits<8>;
-    let second_index = binop and(second_raw, mask) : bits<8>;
-    opaque (lhs) = x87_stack_read(index) : bits<80>;
-    opaque (rhs) = x87_stack_read(second_index) : bits<80>;
-    let operation = const 2 : bits<8>;
-    opaque (result) = x87_binary(rhs, lhs, operation) : bits<80>;
-    opaque () = x87_stack_write(second_index, result) : bits<1>;
-    let always = const 1 : bits<1>;
-    expand write_tag_cond(second_index, result, always);
-    let next_top = binop add(top, one) : bits<8>;
-    let popped_top = binop and(next_top, mask) : bits<8>;
-    // The pop marks the vacated slot — old ST(0) — empty (11b) in the packed tag
-    // word.
-    let tag_shift = binop shl(index, one) : bits<8>;
-    let tag_shift_wide = zext(tag_shift) : bits<16>;
-    let empty = const 3 : bits<16>;
-    let empty_mask = binop shl(empty, tag_shift_wide) : bits<16>;
-    let tags = read reg FPTW : bits<16>;
-    let new_tags = binop or(tags, empty_mask) : bits<16>;
-    write reg FPTW <- new_tags : bits<16>;
-    write reg X87_TOP <- popped_top : bits<8>;
-    expand sync_fpsw_top(popped_top);
-    finish fallthrough;
-}
-
-template fsincos() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (input) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
-    // Out of range: ST(0) keeps its value, the cosine is not pushed, and TOP
-    // does not move.  All commits (values, tags, TOP) are predicated on `in_range`.
-    let in_range = unop not(out_of_range) : bits<1>;
-    let operation = const 0 : bits<8>;
-    opaque (first, second) = x87_split(input, operation) : bits<80>;
-    opaque () = x87_stack_write_cond(index, first, in_range) : bits<1>;
-    let one = const 1 : bits<8>;
-    let pushed = binop sub(top, one) : bits<8>;
-    let next_top = binop and(pushed, mask) : bits<8>;
-    opaque () = x87_stack_write_cond(next_top, second, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, first, in_range);
-    expand write_tag_cond(next_top, second, in_range);
-    let committed_top = select(in_range, next_top, top);
-    write reg X87_TOP <- committed_top : bits<8>;
-    expand sync_fpsw_top(committed_top);
-    finish fallthrough;
-}
-
-template fptan() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (input) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
-    // Out of range: ST(0) keeps its value, the 1.0 is not pushed, and TOP does
-    // not move.  All commits (values, tags, TOP) are predicated on `in_range`.
-    let in_range = unop not(out_of_range) : bits<1>;
-    let operation = const 3 : bits<8>;
-    opaque (tangent) = x87_unary(input, operation) : bits<80>;
-    opaque () = x87_stack_write_cond(index, tangent, in_range) : bits<1>;
-    let one = const 1 : bits<8>;
-    let pushed = binop sub(top, one) : bits<8>;
-    let next_top = binop and(pushed, mask) : bits<8>;
-    let one_int = const 1 : bits<32>;
-    let one_fp = int_to_fp signed(one_int) : bits<80>;
-    opaque () = x87_stack_write_cond(next_top, one_fp, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, tangent, in_range);
-    expand write_tag_cond(next_top, one_fp, in_range);
-    let committed_top = select(in_range, next_top, top);
-    write reg X87_TOP <- committed_top : bits<8>;
-    expand sync_fpsw_top(committed_top);
-    finish fallthrough;
-}
-
-template fsin_ir() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (value) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
-    let in_range = unop not(out_of_range) : bits<1>;
-    let result = fp_unop sin(value) : bits<80>;
-    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, result, in_range);
-    finish fallthrough;
-}
-
-template fcos_ir() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (value) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(value) : bits<1>;
-    let in_range = unop not(out_of_range) : bits<1>;
-    let result = fp_unop cos(value) : bits<80>;
-    opaque () = x87_stack_write_cond(index, result, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, result, in_range);
-    finish fallthrough;
-}
-
-template f2xm1_ir() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (value) = x87_stack_read(index) : bits<80>;
-    let result = fp_unop exp2m1(value) : bits<80>;
-    opaque () = x87_stack_write(index, result) : bits<1>;
-    let always = const 1 : bits<1>;
-    expand write_tag_cond(index, result, always);
-    finish fallthrough;
-}
-
-template fsincos_ir() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (input) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
-    let in_range = unop not(out_of_range) : bits<1>;
-    let sine = fp_unop sin(input) : bits<80>;
-    let cosine = fp_unop cos(input) : bits<80>;
-    opaque () = x87_stack_write_cond(index, sine, in_range) : bits<1>;
-    let one = const 1 : bits<8>;
-    let pushed = binop sub(top, one) : bits<8>;
-    let next_top = binop and(pushed, mask) : bits<8>;
-    opaque () = x87_stack_write_cond(next_top, cosine, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, sine, in_range);
-    expand write_tag_cond(next_top, cosine, in_range);
-    let committed_top = select(in_range, next_top, top);
-    write reg X87_TOP <- committed_top : bits<8>;
-    expand sync_fpsw_top(committed_top);
-    finish fallthrough;
-}
-
-template fptan_ir() {
-    expand pending_mf();
-    let top = read reg X87_TOP : bits<8>;
-    let mask = const 7 : bits<8>;
-    let index = binop and(top, mask) : bits<8>;
-    opaque (input) = x87_stack_read(index) : bits<80>;
-    opaque (out_of_range) = x87_trig_range(input) : bits<1>;
-    let in_range = unop not(out_of_range) : bits<1>;
-    let tangent = fp_unop tan(input) : bits<80>;
-    opaque () = x87_stack_write_cond(index, tangent, in_range) : bits<1>;
-    let one = const 1 : bits<8>;
-    let pushed = binop sub(top, one) : bits<8>;
-    let next_top = binop and(pushed, mask) : bits<8>;
-    let one_int = const 1 : bits<32>;
-    let one_fp = int_to_fp signed(one_int) : bits<80>;
-    opaque () = x87_stack_write_cond(next_top, one_fp, in_range) : bits<1>;
-    write field FPSW.C2 <- out_of_range;
-    expand write_tag_cond(index, tangent, in_range);
-    expand write_tag_cond(next_top, one_fp, in_range);
-    let committed_top = select(in_range, next_top, top);
-    write reg X87_TOP <- committed_top : bits<8>;
-    expand sync_fpsw_top(committed_top);
-    finish fallthrough;
-}
-
-program FSIN route "FSIN" = fsin();
-program FCOS route "FCOS" = fcos();
-program F2XM1 route "F2XM1" = f2xm1();
-program FPATAN route "FPATAN" = fpatan();
-program FYL2X route "FYL2X" = fyl2x();
-program FYL2XP1 route "FYL2XP1" = fyl2xp1();
-program FSINCOS route "FSINCOS" = fsincos();
-program FPTAN route "FPTAN" = fptan();
-program FSIN_IR route "FSIN.ir" = fsin_ir();
-program FCOS_IR route "FCOS.ir" = fcos_ir();
-program F2XM1_IR route "F2XM1.ir" = f2xm1_ir();
-program FSINCOS_IR route "FSINCOS.ir" = fsincos_ir();
-program FPTAN_IR route "FPTAN.ir" = fptan_ir();
+program FSIN route "FSIN" = unary_trig(0, 0);
+program FCOS route "FCOS" = unary_trig(1, 0);
+program F2XM1 route "F2XM1" = exp2_minus_one(0);
+program FPATAN route "FPATAN" = binary_transcendental(0);
+program FYL2X route "FYL2X" = binary_transcendental(1);
+program FYL2XP1 route "FYL2XP1" = binary_transcendental(2);
+program FSINCOS route "FSINCOS" = push_trig(0, 0);
+program FPTAN route "FPTAN" = push_trig(1, 0);
+program FSIN_IR route "FSIN.ir" = unary_trig(0, 1);
+program FCOS_IR route "FCOS.ir" = unary_trig(1, 1);
+program F2XM1_IR route "F2XM1.ir" = exp2_minus_one(1);
+program FSINCOS_IR route "FSINCOS.ir" = push_trig(0, 1);
+program FPTAN_IR route "FPTAN.ir" = push_trig(1, 1);
 form FSIN_ST0 for FSIN {
     decoder "Fsin";
     family legacy;
     modes(16, 32, 64);
     lowering x87_unary;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
     implicit "ST0" reg read_write x87 : bits<80>;
-    implicit "X87_TOP" reg read x87 : bits<8>;
+    implicit "X87_TOP" reg read x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -561,8 +538,11 @@ form FCOS_ST0 for FCOS {
     family legacy;
     modes(16, 32, 64);
     lowering x87_unary;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
     implicit "ST0" reg read_write x87 : bits<80>;
-    implicit "X87_TOP" reg read x87 : bits<8>;
+    implicit "X87_TOP" reg read x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -573,10 +553,13 @@ form F2XM1_ST0 for F2XM1 {
     family legacy;
     modes(16, 32, 64);
     lowering x87_transcendental;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
     implicit "ST0" reg read_write x87 : bits<80>;
-    implicit "X87_TOP" reg read x87 : bits<8>;
+    implicit "X87_TOP" reg read x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
-    implicit "FPSW" reg read x87 : bits<16>;
+    implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
 }
 form FPATAN_ST0_ST1 for FPATAN {
@@ -584,9 +567,12 @@ form FPATAN_ST0_ST1 for FPATAN {
     family legacy;
     modes(16, 32, 64);
     lowering x87_transcendental_pop;
-    implicit "ST0" reg read x87 : bits<80>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
+    implicit "ST0" reg read_write x87 : bits<80>;
     implicit "ST1" reg read_write x87 : bits<80>;
-    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -596,9 +582,12 @@ form FYL2X_ST0_ST1 for FYL2X {
     family legacy;
     modes(16, 32, 64);
     lowering x87_transcendental_pop;
-    implicit "ST0" reg read x87 : bits<80>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
+    implicit "ST0" reg read_write x87 : bits<80>;
     implicit "ST1" reg read_write x87 : bits<80>;
-    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -608,9 +597,12 @@ form FYL2XP1_ST0_ST1 for FYL2XP1 {
     family legacy;
     modes(16, 32, 64);
     lowering x87_transcendental_pop;
-    implicit "ST0" reg read x87 : bits<80>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
+    implicit "ST0" reg read_write x87 : bits<80>;
     implicit "ST1" reg read_write x87 : bits<80>;
-    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -620,9 +612,12 @@ form FSINCOS_ST0 for FSINCOS {
     family legacy;
     modes(16, 32, 64);
     lowering x87_transcendental_push;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
     implicit "ST0" reg read_write x87 : bits<80>;
-    implicit "ST1" reg write x87 : bits<80>;
-    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "ST1" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -633,9 +628,12 @@ form FPTAN_ST0 for FPTAN {
     family legacy;
     modes(16, 32, 64);
     lowering x87_transcendental_push;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "FPU_POINTERS" state read_write;
     implicit "ST0" reg read_write x87 : bits<80>;
-    implicit "ST1" reg write x87 : bits<80>;
-    implicit "X87_TOP" reg read_write x87 : bits<8>;
+    implicit "ST1" reg read_write x87 : bits<80>;
+    implicit "X87_TOP" reg read_write x87 : bits<3>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;

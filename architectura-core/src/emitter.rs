@@ -2622,7 +2622,12 @@ pub trait IrEmitter {
         let bits = event.request().data_width_bits;
         let mut args = smallvec::smallvec![addr, expected, desired];
         append_memory_event_inputs(&mut args, event.inputs());
-        let outputs = self.intrinsic_multi("atomic.cmpxchg", &args, &[bits, 1], &[], true);
+        let name = if event.descriptor().writeback_on_failure {
+            "atomic.cmpxchg.writeback"
+        } else {
+            "atomic.cmpxchg"
+        };
+        let outputs = self.intrinsic_multi(name, &args, &[bits, 1], &[], true);
         assert_eq!(
             outputs.len(),
             2,

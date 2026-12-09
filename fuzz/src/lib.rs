@@ -489,7 +489,7 @@ pub fn fuzz_x86_decode_lift(data: &[u8]) {
         return;
     };
     let instruction = outcome.instruction;
-    let Some(index) = architectura::x86::decode::sem_index(instruction.instruction()) else {
+    let Some(index) = instruction.semantic_index() else {
         return;
     };
     let Some(entry) = architectura::x86::X86_SEMANTICS.get(usize::from(index.get())) else {

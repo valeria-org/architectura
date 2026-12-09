@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.packed_extend_sse;
+import "avx_activation.asem";
 
 // SSE packed narrow-to-wide extension family. These explicit programs
 // reproduce the pmovsx_sse!/pmovzx_sse! streams from archsem-x86/src/programs.rs.
@@ -10,6 +11,7 @@ module x86.packed_extend_sse;
 // `avx_extend.asem`, where the lane count comes from the operand width.
 
 template packed_sign_extend(in_eb: width, out_eb: width, lane_count: width) {
+    expand sse_require_state();
     let src = read operand 1 : bits<128>;
     let result = vec_resize signed(src) from(in_eb) lanes(out_eb, lane_count);
     write operand 0 <- result;
@@ -17,6 +19,7 @@ template packed_sign_extend(in_eb: width, out_eb: width, lane_count: width) {
 }
 
 template packed_zero_extend(in_eb: width, out_eb: width, lane_count: width) {
+    expand sse_require_state();
     let src = read operand 1 : bits<128>;
     let result = vec_resize unsigned(src) from(in_eb) lanes(out_eb, lane_count);
     write operand 0 <- result;
@@ -44,7 +47,12 @@ form PMOVSXBW_XMM_XMMM64 for PMOVSXBW {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVSXBD_XMM_XMMM32 for PMOVSXBD {
     decoder "Pmovsxbd_xmm_xmmm32";
@@ -53,7 +61,12 @@ form PMOVSXBD_XMM_XMMM32 for PMOVSXBD {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<32>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<32>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVSXBQ_XMM_XMMM16 for PMOVSXBQ {
     decoder "Pmovsxbq_xmm_xmmm16";
@@ -62,7 +75,12 @@ form PMOVSXBQ_XMM_XMMM16 for PMOVSXBQ {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<16>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<16>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVSXWD_XMM_XMMM64 for PMOVSXWD {
     decoder "Pmovsxwd_xmm_xmmm64";
@@ -71,7 +89,12 @@ form PMOVSXWD_XMM_XMMM64 for PMOVSXWD {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVSXWQ_XMM_XMMM32 for PMOVSXWQ {
     decoder "Pmovsxwq_xmm_xmmm32";
@@ -80,7 +103,12 @@ form PMOVSXWQ_XMM_XMMM32 for PMOVSXWQ {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<32>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<32>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVSXDQ_XMM_XMMM64 for PMOVSXDQ {
     decoder "Pmovsxdq_xmm_xmmm64";
@@ -89,7 +117,12 @@ form PMOVSXDQ_XMM_XMMM64 for PMOVSXDQ {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVZXBW_XMM_XMMM64 for PMOVZXBW {
     decoder "Pmovzxbw_xmm_xmmm64";
@@ -98,7 +131,12 @@ form PMOVZXBW_XMM_XMMM64 for PMOVZXBW {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVZXBD_XMM_XMMM32 for PMOVZXBD {
     decoder "Pmovzxbd_xmm_xmmm32";
@@ -107,7 +145,12 @@ form PMOVZXBD_XMM_XMMM32 for PMOVZXBD {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<32>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<32>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVZXBQ_XMM_XMMM16 for PMOVZXBQ {
     decoder "Pmovzxbq_xmm_xmmm16";
@@ -116,7 +159,12 @@ form PMOVZXBQ_XMM_XMMM16 for PMOVZXBQ {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<16>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<16>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVZXWD_XMM_XMMM64 for PMOVZXWD {
     decoder "Pmovzxwd_xmm_xmmm64";
@@ -125,7 +173,12 @@ form PMOVZXWD_XMM_XMMM64 for PMOVZXWD {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVZXWQ_XMM_XMMM32 for PMOVZXWQ {
     decoder "Pmovzxwq_xmm_xmmm32";
@@ -134,7 +187,12 @@ form PMOVZXWQ_XMM_XMMM32 for PMOVZXWQ {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<32>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<32>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PMOVZXDQ_XMM_XMMM64 for PMOVZXDQ {
     decoder "Pmovzxdq_xmm_xmmm64";
@@ -143,5 +201,10 @@ form PMOVZXDQ_XMM_XMMM64 for PMOVZXDQ {
     features(sse4_1);
     lowering packed_extend;
     operand 0 write reg vector : bits<128>;
-    operand 1 read rm vector : bits<64>;
+    operand 1 read rm vector : bits<128>;
+    alternative operand 1 mem any : bits<64>;
+    upper_lanes operand 0 parent bits<512> preserve;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }

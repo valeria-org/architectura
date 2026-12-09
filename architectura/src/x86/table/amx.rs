@@ -1,8 +1,7 @@
 use super::*;
 
 pub(super) const ENTRIES: &[SemEntry] = &[
-    // ── AMX (tile matrix) — modeled as programs with tile-register + memory
-    //    dataflow; the matrix arithmetic is an opaque intrinsic (see programs.rs).
+    // AMX tile data, configuration, and arithmetic are modeled in amx_tile.asem.
     SemEntry::native("TDPBSSD"),
     SemEntry::native("TDPBSUD"),
     SemEntry::native("TDPBUSD"),

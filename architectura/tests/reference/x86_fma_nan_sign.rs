@@ -280,13 +280,19 @@ fn archsem_run(bytes: &[u8], inputs: [u128; 3]) -> (u128, u32) {
             BitVector::from_u64(u64::from(MXCSR_DEFAULT), 32).unwrap(),
         )
         .unwrap();
-    environment
-        .concrete
-        .set_register(
-            regmap::system(regmap::CR_BASE + 4, 64),
-            BitVector::from_u64(1 << 10, 64).unwrap(), // CR4.OSXMMEXCPT
-        )
-        .unwrap();
+    for (cid, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 10) | (1 << 18)), // OSXMMEXCPT, OSXSAVE
+        (regmap::XCR0, 0xe7),
+    ] {
+        environment
+            .concrete
+            .set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     for (index, value) in inputs.iter().enumerate() {
         environment
             .concrete

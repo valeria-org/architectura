@@ -13,6 +13,44 @@
 
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
 use architectura_core::{BinOp, RegisterId};
+use architectura_lang::{CompiledUnit, FileLoader, LoadedSource, RegisterEnv, SourceLoader};
+use std::path::Path;
+
+/// Compile the arithmetic body for comparison with a handwritten stream
+/// that assumes vector state is enabled and memory accesses are permitted.
+pub fn compile_with_avx_enabled(path: &Path, source: &str) -> CompiledUnit {
+    struct EnabledAvx(FileLoader);
+
+    impl SourceLoader for EnabledAvx {
+        fn load(&self, importer: &str, path: &str) -> Result<LoadedSource, String> {
+            let mut source = self.0.load(importer, path)?;
+            if path == "avx_activation.asem" {
+                source.text = concat!(
+                    "language asem 1.0;\n",
+                    "module x86.avx_activation;\n",
+                    "fragment avx_require_state(avx512: const) {}\n",
+                    "fragment sse_require_state() {}\n",
+                    "fragment sse_require_aligned_source() {}\n"
+                )
+                .to_owned();
+            } else if path == "masked_store.asem" {
+                source.text = concat!(
+                    "language asem 1.0;\n",
+                    "module x86.masked_store;\n",
+                    "fragment probe_masked_store(address: value, mask_bits: value, lanes: const, ",
+                    "element_bytes: const, dense: const) {}\n"
+                )
+                .to_owned();
+            }
+            Ok(source)
+        }
+    }
+
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let loader = EnabledAvx(FileLoader::new(name, path));
+    architectura_lang::compile_with_loader(name, source, &RegisterEnv::new(), &loader)
+        .unwrap_or_else(|diagnostics| panic!("{name} must compile:\n{}", diagnostics.render()))
+}
 
 pub const MXCSR: RegisterId = RegisterId::system(512, 0);
 

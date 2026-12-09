@@ -46,6 +46,8 @@ enum Unit {
     Mmx,
 }
 
+type ImplicitRegister = (&'static str, FormRegisterClass, FormOperandAccess, u16);
+
 impl Unit {
     const ALL: [Unit; 2] = [Unit::LaneGprInsert, Unit::Mmx];
 
@@ -72,7 +74,7 @@ impl Unit {
         }
     }
 
-    fn implicit_operands(self, form: &str) -> Vec<(&'static str, FormOperandAccess, u16)> {
+    fn implicit_operands(self, form: &str) -> Vec<ImplicitRegister> {
         let extensions = match self {
             Unit::LaneGprInsert => generated_lane_gpr_insert::form_extensions_for(form),
             Unit::Mmx => generated_mmx::form_extensions_for(form),
@@ -89,16 +91,10 @@ impl Unit {
                             "{form}: implicit {} kind",
                             operand.name
                         );
-                        assert_eq!(
-                            operand.register_class,
-                            FormRegisterClass::X87,
-                            "{form}: implicit {} class",
-                            operand.name
-                        );
                         let bits = operand
                             .bits
                             .unwrap_or_else(|| panic!("{form}: implicit {} width", operand.name));
-                        (operand.name, operand.access, bits)
+                        (operand.name, operand.register_class, operand.access, bits)
                     })
                     .collect()
             })
@@ -276,6 +272,9 @@ fn supported_modes(code: Code) -> Vec<u16> {
 
 #[test]
 fn every_expected_form_matches_its_declared_contract() {
+    use FormOperandAccess::{Read, ReadWrite, Write};
+    use FormRegisterClass::{System, X87};
+
     for expected in EXPECTED {
         let decoder = decoder_name(expected.code);
         let (unit, form) = catalog_form(&decoder);
@@ -284,22 +283,33 @@ fn every_expected_form_matches_its_declared_contract() {
         form.validate()
             .unwrap_or_else(|error| panic!("{decoder}: form does not validate: {error:?}"));
 
-        let x87_entry: &[(&str, FormOperandAccess, u16)] = match unit {
-            // The pending unmasked x87 exception check (#MF) reads FCW and
-            // FSW; entering MMX state tags every register valid and resets
-            // TOP, mirrored into FSW[13:11].
-            Unit::Mmx => &[
-                ("FPCW", FormOperandAccess::Read, 16),
-                ("FPSW", FormOperandAccess::ReadWrite, 16),
-                ("FPTW", FormOperandAccess::Write, 16),
-                ("X87_TOP", FormOperandAccess::Write, 3),
+        let implicit: &[ImplicitRegister] = match (unit, expected.family) {
+            // MMX checks device state and declares the x87 state used for
+            // exception checking and switching into MMX mode.
+            (Unit::Mmx, "legacy") => &[
+                ("CR0", System, Read, 64),
+                ("FPSW", X87, ReadWrite, 16),
+                ("FPTW", X87, Write, 16),
+                ("X87_TOP", X87, Write, 3),
             ],
-            Unit::LaneGprInsert => &[],
+            (Unit::LaneGprInsert, "legacy") => {
+                &[("CR0", System, Read, 64), ("CR4", System, Read, 64)]
+            }
+            (Unit::LaneGprInsert, "vex") => &[
+                ("CR0", System, Read, 64),
+                ("CR4", System, Read, 64),
+                ("XCR0", System, Read, 64),
+                ("RFLAGS_CONTROL", System, Read, 64),
+            ],
+            _ => panic!(
+                "{decoder}: unsupported move-mask family {}",
+                expected.family
+            ),
         };
         assert_eq!(
             unit.implicit_operands(form.name),
-            x87_entry,
-            "{decoder}: an MMX source checks for a pending x87 exception and enters MMX state (tag word, TOP); a vector source touches no x87 state"
+            implicit,
+            "{decoder}: implicit register contract"
         );
 
         assert_eq!(form.name, expected.name, "{decoder}: form name");

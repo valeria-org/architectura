@@ -7,11 +7,12 @@ use architectura_core::{
     AddrSpace, ApproximationDirection, Atomicity, ChoiceKinds, DeterminismClass, FidelityReasons,
     MayFaultPolicy, MemoryAccessClass, MemoryEndian, MemoryEventKind, MemoryOrdering,
     MemoryVolatility, ObservableFacets, OpaqueAddressSpace, OpaqueBitWidth, OpaqueControlBehavior,
-    OpaqueFaultBehavior, OpaqueIntrinsic, OpaqueMemoryBehavior, OpaqueReasonCode, OpaqueValueRef,
+    OpaqueFaultBehavior, OpaqueInputRole, OpaqueIntrinsic, OpaqueIntrinsicTemplateRef,
+    OpaqueMemoryBehavior, OpaqueOutputRole, OpaqueOutputState, OpaqueReasonCode, OpaqueValueRef,
     RegisterDesc, RegisterId, ResourceLimits, SemanticCoverage, ValidationEvidence,
 };
 
-const CANONICAL_ROUTES: &[&str] = &[
+const ROUTES: &[&str] = &[
     "CLFLUSH",
     "CLFLUSHOPT",
     "CLWB",
@@ -21,18 +22,12 @@ const CANONICAL_ROUTES: &[&str] = &[
     "XSAVES",
     "XRSTOR",
     "XRSTORS",
-];
-
-// These are resolver aliases, not Asem routes. The x86 resolver maps each
-// spelling to the canonical program named here and therefore preserves the
-// canonical opaque identities x86.xsave, x86.xrstor, and so on.
-const RESOLVER_ALIASES: &[(&str, &str)] = &[
-    ("XSAVE64", "XSAVE"),
-    ("XSAVEC64", "XSAVEC"),
-    ("XSAVEOPT64", "XSAVEOPT"),
-    ("XSAVES64", "XSAVES"),
-    ("XRSTOR64", "XRSTOR"),
-    ("XRSTORS64", "XRSTORS"),
+    "XSAVE64",
+    "XSAVEC64",
+    "XSAVEOPT64",
+    "XSAVES64",
+    "XRSTOR64",
+    "XRSTORS64",
 ];
 
 fn repo_root() -> PathBuf {
@@ -80,23 +75,6 @@ fn assert_width(width: &ImmExprRef<'_>, expected: ImmExprRef<'_>) {
     assert_eq!(format!("{width:?}"), format!("{expected:?}"));
 }
 
-fn assert_read_reg(op: &MicroOpRef<'_>, dst: u16, cid: u32) {
-    let MicroOpRef::ReadReg {
-        dst: actual_dst,
-        reg,
-        w,
-    } = op
-    else {
-        panic!("expected a register read, got {op:?}");
-    };
-    let RegRef::Named(register) = reg else {
-        panic!("expected a named physical register, got {reg:?}");
-    };
-    assert_eq!(*actual_dst, dst);
-    assert_eq!(register.cid, cid);
-    assert_width(w, ImmExprRef::Lit(32));
-}
-
 fn assert_fallthrough(op: &MicroOpRef<'_>) {
     assert!(matches!(op, MicroOpRef::Return(EffectSpecRef::FallThrough)));
 }
@@ -107,6 +85,7 @@ fn opaque<'a>(
     args: &[u16],
     width: ImmExprRef<'a>,
     input_bits: &[u16],
+    output_bits: &[u16],
 ) -> OpaqueIntrinsic {
     let MicroOpRef::OpaqueIntrinsic {
         dsts: actual_dsts,
@@ -121,7 +100,7 @@ fn opaque<'a>(
     assert_eq!(*actual_args, args);
     assert_width(w, width);
     descriptor
-        .materialize_with_limits(input_bits, &[], &ResourceLimits::STANDARD)
+        .materialize_with_limits(input_bits, output_bits, &ResourceLimits::STANDARD)
         .expect("opaque descriptor must validate")
 }
 
@@ -141,18 +120,20 @@ fn opaque<'a>(
 /// The cache-maintenance ops genuinely touch no register, so they keep the empty
 /// list.
 ///
-/// XRSTOR (revision 1) enumerates instead: every cell of the legacy-mode
+/// XRSTOR enumerates instead: every cell of the legacy-mode
 /// xstate components this register model represents (x87, MXCSR, VEC0-7, the
-/// opmasks, CET) is a conservative clobber, so a restore no longer claims GPRs,
-/// segment state, control registers or flags. The VEC8-31 and AMX tile cells
-/// that only exist in 64-bit mode are `x86.xrstor.long_state`'s.
+/// opmasks, MPX, AMX) is a conservative clobber. The VEC8-31 cells are
+/// covered by `x86.xrstor.long_state`.
 fn assert_registers(descriptor: &OpaqueIntrinsic, identity: &str) {
     use architectura_core::{OpaqueRegisterEffectKind, OpaqueRegisterTarget};
 
     if identity == "x86.xrstor" {
         let targets = clobbered_targets(descriptor);
         let expected = std::iter::once(system_slice(512, 32))
-            .chain((256..264).map(|vec| physical_slice(vec, 512)));
+            .chain(std::iter::once(system_slice(0x2f3, 64)))
+            .chain((256..264).map(|vec| physical_slice(vec, 512)))
+            .chain(std::iter::once(system_slice(0x2f4, 512)))
+            .chain((152..160).map(|tile| physical_slice(tile, 8192)));
         for target in expected {
             assert!(
                 targets.contains(&target),
@@ -208,35 +189,36 @@ fn system_slice(cid: u32, bits: u16) -> architectura_core::OpaqueRegisterTarget 
     })
 }
 
-/// The targets of `descriptor`'s register effects, each a conservative clobber.
+/// The targets of `descriptor`'s conservative clobbers.
 fn clobbered_targets(descriptor: &OpaqueIntrinsic) -> Vec<architectura_core::OpaqueRegisterTarget> {
     descriptor
         .registers
         .iter()
-        .inspect(|effect| {
-            assert_eq!(
-                effect.effect,
-                architectura_core::OpaqueRegisterEffectKind::ConservativeClobber
-            );
+        .filter(|effect| {
+            effect.effect == architectura_core::OpaqueRegisterEffectKind::ConservativeClobber
         })
         .map(|effect| effect.target)
         .collect()
 }
 
-/// XRSTOR's contract changed after release (revision 1): besides enumerating
-/// its register cells it names the SDM's XRSTOR exceptions instead of
-/// `faults: unknown`.
-const XRSTOR_FAULTS: &[&str] = &["#GP", "#PF", "#SS", "#NM", "#UD"];
+/// The opaque XRSTOR boundary can fault during transfer or image validation.
+const XRSTOR_FAULTS: &[&str] = &["#GP", "#PF", "#SS", "#AC", "#NM"];
 
 fn assert_common_descriptor(
     descriptor: &OpaqueIntrinsic,
     identity: &str,
-    input_roles: &[architectura_core::OpaqueInputRole],
+    input_roles: &[OpaqueInputRole],
     facets: ObservableFacets,
 ) {
     let xrstor = identity == "x86.xrstor";
     assert_eq!(descriptor.identity.name, identity);
-    assert_eq!(descriptor.identity.revision, u32::from(xrstor));
+    let revision = match identity {
+        "x86.xrstor" => 6,
+        "x86.xsaves" | "x86.xrstors" => 4,
+        "x86.xsave" | "x86.xsavec" | "x86.xsaveopt" => 2,
+        _ => 0,
+    };
+    assert_eq!(descriptor.identity.revision, revision);
     assert_eq!(descriptor.reason, OpaqueReasonCode::ExternalEnvironment);
     assert_eq!(
         descriptor
@@ -246,7 +228,19 @@ fn assert_common_descriptor(
             .collect::<Vec<_>>(),
         input_roles
     );
-    assert!(descriptor.outputs.is_empty());
+    if matches!(
+        identity,
+        "x86.xsave" | "x86.xsavec" | "x86.xsaveopt" | "x86.xsaves"
+    ) {
+        let [in_use] = descriptor.outputs.as_slice() else {
+            panic!("{identity} must return one XINUSE bitmap");
+        };
+        assert_eq!(in_use.bits, 64);
+        assert_eq!(in_use.role, OpaqueOutputRole::Value);
+        assert_eq!(in_use.state, OpaqueOutputState::Unknown);
+    } else {
+        assert!(descriptor.outputs.is_empty());
+    }
     assert_registers(descriptor, identity);
     assert!(descriptor.volatile);
     match &descriptor.faults {
@@ -292,10 +286,9 @@ fn assert_event(
     ordering: MemoryOrdering,
 ) {
     let OpaqueMemoryBehavior::Events(events) = &descriptor.memory else {
-        panic!("expected one explicit opaque memory event");
+        panic!("expected explicit opaque memory events");
     };
-    assert_eq!(events.len(), 1);
-    let event = &events[0];
+    let event = events.iter().find(|event| event.kind == kind).unwrap();
     assert_eq!(event.kind, kind);
     assert_eq!(event.address, Some(OpaqueValueRef::Input(0)));
     assert!(event.data.is_empty());
@@ -335,23 +328,23 @@ fn system_memory_asem_reproduces_checked_in_generated_module() {
 }
 
 #[test]
-fn resolver_aliases_share_only_their_documented_canonical_programs() {
+fn each_encoding_keeps_its_documented_route() {
+    const ARCH_ROUTES: &[(&str, &str)] = &[
+        ("CLFLUSH.arch", "CLFLUSH_ARCH"),
+        ("CLFLUSHOPT.arch", "CLFLUSHOPT_ARCH"),
+        ("CLWB.arch", "CLWB_ARCH"),
+        ("XSAVES.arch", "XSAVES_ARCH"),
+        ("XSAVES64.arch", "XSAVES64_ARCH"),
+        ("XRSTORS.arch", "XRSTORS_ARCH"),
+        ("XRSTORS64.arch", "XRSTORS64_ARCH"),
+    ];
     let unit = compiled();
-    assert_eq!(unit.programs.len(), CANONICAL_ROUTES.len());
-    for &name in CANONICAL_ROUTES {
+    assert_eq!(unit.programs.len(), ROUTES.len() + ARCH_ROUTES.len());
+    for &name in ROUTES {
         assert_eq!(route(&unit, name).symbol, name);
     }
-    for &(alias, canonical) in RESOLVER_ALIASES {
-        assert!(
-            unit.programs
-                .iter()
-                .any(|program| program.route == canonical),
-            "{alias} must resolve to canonical route {canonical}"
-        );
-        assert!(
-            unit.programs.iter().all(|program| program.route != alias),
-            "{alias} must not become a second Asem route"
-        );
+    for &(name, symbol) in ARCH_ROUTES {
+        assert_eq!(route(&unit, name).symbol, symbol);
     }
 }
 
@@ -372,7 +365,7 @@ fn cache_maintenance_streams_preserve_structured_memory_events() {
         assert_eq!(program.program.slot_count(), 1);
         let ops = program.program.ops();
         assert!(matches!(ops[0], MicroOpRef::EffAddr { dst: 0, op: 0 }));
-        let descriptor = opaque(&ops[1], &[], &[0], ImmExprRef::Lit(1), &[64]);
+        let descriptor = opaque(&ops[1], &[], &[0], ImmExprRef::Lit(1), &[64], &[]);
         assert_common_descriptor(
             &descriptor,
             identity,
@@ -394,6 +387,8 @@ fn cache_maintenance_streams_preserve_structured_memory_events() {
 
 #[test]
 fn extended_state_streams_preserve_mask_slots_and_event_shapes() {
+    use OpaqueInputRole::{Address, Predicate, StateSelector, Value};
+
     let unit = compiled();
     let facets = ObservableFacets::EXTERNAL
         .union(ObservableFacets::ORDERING)
@@ -408,24 +403,101 @@ fn extended_state_streams_preserve_mask_slots_and_event_shapes() {
         ("XSAVES", "x86.xsaves", MemoryEventKind::Write),
         ("XRSTOR", "x86.xrstor", MemoryEventKind::Read),
         ("XRSTORS", "x86.xrstors", MemoryEventKind::Read),
+        ("XSAVE64", "x86.xsave", MemoryEventKind::Write),
+        ("XSAVEC64", "x86.xsavec", MemoryEventKind::Write),
+        ("XSAVEOPT64", "x86.xsaveopt", MemoryEventKind::Write),
+        ("XSAVES64", "x86.xsaves", MemoryEventKind::Write),
+        ("XRSTOR64", "x86.xrstor", MemoryEventKind::Read),
+        ("XRSTORS64", "x86.xrstors", MemoryEventKind::Read),
     ] {
         let program = route(&unit, route_name);
-        assert_eq!(program.program.slot_count(), 3);
         let ops = program.program.ops();
-        assert!(matches!(ops[0], MicroOpRef::EffAddr { dst: 0, op: 0 }));
-        assert_read_reg(&ops[1], 1, 0);
-        assert_read_reg(&ops[2], 2, 2);
-        let descriptor = opaque(&ops[3], &[], &[0, 1, 2], ImmExprRef::Lit(1), &[64, 32, 32]);
-        assert_common_descriptor(
-            &descriptor,
-            identity,
-            &[
-                architectura_core::OpaqueInputRole::Address,
-                architectura_core::OpaqueInputRole::StateSelector,
-                architectura_core::OpaqueInputRole::StateSelector,
-            ],
-            facets,
+        let index = ops
+            .iter()
+            .position(|op| match op {
+                MicroOpRef::OpaqueIntrinsic { descriptor, .. } => match descriptor {
+                    OpaqueIntrinsicTemplateRef::Borrowed(spec) => spec.identity.name == identity,
+                    OpaqueIntrinsicTemplateRef::Owned(spec) => spec.identity.name == identity,
+                },
+                _ => false,
+            })
+            .expect("primary state transfer");
+        let MicroOpRef::OpaqueIntrinsic { args, dsts, .. } = &ops[index] else {
+            unreachable!();
+        };
+        let saves = kind == MemoryEventKind::Write;
+        let (input_bits, roles): (&[u16], &[OpaqueInputRole]) = match identity {
+            "x86.xrstor" => (
+                &[64, 32, 32, 2, 64, 64, 1, 1, 1, 32, 64],
+                &[
+                    Address,
+                    StateSelector,
+                    StateSelector,
+                    StateSelector,
+                    Value,
+                    Value,
+                    Predicate,
+                    Predicate,
+                    Predicate,
+                    Value,
+                    StateSelector,
+                ],
+            ),
+            "x86.xrstors" => (
+                &[64, 32, 32, 2, 64, 64, 1, 1, 32, 64, 1],
+                &[
+                    Address,
+                    StateSelector,
+                    StateSelector,
+                    StateSelector,
+                    Value,
+                    Value,
+                    Predicate,
+                    Predicate,
+                    Value,
+                    StateSelector,
+                    Predicate,
+                ],
+            ),
+            _ => (
+                &[64, 64, 2, 64, 1, 1],
+                &[
+                    Address,
+                    StateSelector,
+                    StateSelector,
+                    StateSelector,
+                    Predicate,
+                    Predicate,
+                ],
+            ),
+        };
+        if !saves {
+            assert!(ops[..index].iter().any(|op| matches!(op,
+                MicroOpRef::TrapIfCode { kind, .. } if kind.name == "#GP"
+            )));
+            assert!(ops[..index].iter().any(|op| matches!(op,
+                MicroOpRef::ReadReg { reg: RegRef::Named(reg), w: ImmExprRef::Lit(32), .. }
+                    if reg.cid == 583
+            )));
+        }
+        assert_eq!(args.len(), input_bits.len());
+        assert_eq!(dsts.len(), usize::from(saves));
+        for (cid, bits) in [(0, 32), (2, 32), (0x2f1, 64)] {
+            assert!(ops[..index].iter().any(|op| matches!(op,
+                MicroOpRef::ReadReg { reg: RegRef::Named(reg), w: ImmExprRef::Lit(width), .. }
+                    if reg.cid == cid && *width == bits
+            )));
+        }
+        let output_bits: &[u16] = if saves { &[64] } else { &[] };
+        let descriptor = opaque(
+            &ops[index],
+            dsts,
+            args,
+            ImmExprRef::Lit(if saves { 64 } else { 1 }),
+            input_bits,
+            output_bits,
         );
+        assert_common_descriptor(&descriptor, identity, roles, facets);
         assert_event(
             &descriptor,
             kind,
@@ -435,22 +507,62 @@ fn extended_state_streams_preserve_mask_slots_and_event_shapes() {
             MemoryVolatility::AddressDependent,
             MemoryOrdering::Unordered,
         );
-        let tail = if route_name == "XRSTOR" {
-            assert_xrstor_long_state(&ops[4]);
-            5
-        } else {
-            4
+        let OpaqueMemoryBehavior::Events(events) = &descriptor.memory else {
+            panic!("expected explicit opaque memory events");
         };
-        assert_fallthrough(&ops[tail]);
-        assert_eq!(ops.len(), tail + 1, "{route_name} stream length");
+        assert_eq!(events.len(), 1);
+        if saves {
+            let standard = matches!(identity, "x86.xsave" | "x86.xsaveopt");
+            let aligned = args[5];
+            let header_reads: Vec<_> = ops[..index]
+                .iter()
+                .filter_map(|op| match op {
+                    MicroOpRef::LoadCond {
+                        addr,
+                        cond,
+                        w: ImmExprRef::Lit(64),
+                        ..
+                    } if *cond == aligned => Some(*addr),
+                    _ => None,
+                })
+                .collect();
+            let header_writes: Vec<_> = ops[index + 1..]
+                .iter()
+                .filter_map(|op| match op {
+                    MicroOpRef::StoreCond { addr, cond, .. } if *cond == aligned => Some(*addr),
+                    _ => None,
+                })
+                .collect();
+            if standard {
+                assert_eq!(header_reads.len(), 1, "{route_name} reads XSTATE_BV");
+                assert_eq!(
+                    header_reads, header_writes,
+                    "{route_name} replaces XSTATE_BV"
+                );
+            } else {
+                assert!(
+                    header_reads.is_empty(),
+                    "{route_name} does not read the old header"
+                );
+                assert_eq!(
+                    header_writes.len(),
+                    2,
+                    "{route_name} writes both header fields"
+                );
+            }
+        }
+        if identity == "x86.xrstor" {
+            assert_xrstor_long_state(&ops[index + 1], &[args[1], args[2]]);
+        }
+        assert_fallthrough(ops.last().expect("instruction return"));
     }
 }
 
-/// XRSTOR's 64-bit-only state (VEC8-31 and the AMX tiles) is a second boundary
+/// XRSTOR's 64-bit-only state (VEC8-31) is a second boundary
 /// behind a `long_mode` split, so legacy-mode XRSTOR does not claim registers
 /// it cannot address. It takes the two state-selector halves and touches no
 /// memory: the image read is `x86.xrstor`'s event.
-fn assert_xrstor_long_state(op: &MicroOpRef<'_>) {
+fn assert_xrstor_long_state(op: &MicroOpRef<'_>, selectors: &[u16]) {
     let MicroOpRef::StaticIf {
         pred: architectura_core::vm::BuildPred::LongMode,
         then: [state],
@@ -459,9 +571,9 @@ fn assert_xrstor_long_state(op: &MicroOpRef<'_>) {
     else {
         panic!("expected XRSTOR's long_mode state boundary, got {op:?}");
     };
-    let descriptor = opaque(state, &[], &[1, 2], ImmExprRef::Lit(1), &[32, 32]);
+    let descriptor = opaque(state, &[], selectors, ImmExprRef::Lit(1), &[32, 32], &[]);
     assert_eq!(descriptor.identity.name, "x86.xrstor.long_state");
-    assert_eq!(descriptor.identity.revision, 0);
+    assert_eq!(descriptor.identity.revision, 1);
     assert_eq!(
         descriptor
             .inputs
@@ -475,9 +587,6 @@ fn assert_xrstor_long_state(op: &MicroOpRef<'_>) {
     assert!(matches!(descriptor.faults, OpaqueFaultBehavior::None));
     assert_eq!(descriptor.control, OpaqueControlBehavior::FallThrough);
     assert!(descriptor.volatile);
-    let expected: Vec<_> = (264..288)
-        .map(|vec| physical_slice(vec, 512))
-        .chain((152..160).map(|tile| physical_slice(tile, 8192)))
-        .collect();
+    let expected: Vec<_> = (264..288).map(|vec| physical_slice(vec, 512)).collect();
     assert_eq!(clobbered_targets(&descriptor), expected);
 }

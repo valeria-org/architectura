@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.comis;
+import "avx_activation.asem";
 import "mxcsr.asem";
 
 // COMIS{S,D} and UCOMIS{S,D}: compare lane zero and set ZF/CF/PF.
@@ -21,11 +22,14 @@ import "mxcsr.asem";
 // depends on MXCSR in the program itself. `mant_bits` is the fraction width;
 // `shl(1, mant_bits)` is the smallest normal magnitude. The AVX512-FP16 forms
 // pass `flushes = 0`: binary16 operations ignore DAZ and FTZ.
-template comis_body(elem_bits: width, signaling: width, mant_bits: width, flushes: width) {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let lhs_scalar = vec_extract(lhs, 0) : bits<elem_bits>;
-    let rhs_scalar = vec_extract(rhs, 0) : bits<elem_bits>;
+template comis_body(elem_bits: width, signaling: width, mant_bits: width, flushes: width, encoding: width) {
+    static if eq(encoding, 0) {
+        expand sse_require_state();
+    } else {
+        expand avx_require_state(eq(encoding, 2));
+    }
+    let lhs_scalar = read operand 0 : bits<elem_bits>;
+    let rhs_scalar = read operand 1 : bits<elem_bits>;
     static if flushes {
         let daz_control = read reg MXCSR : bits<32>;
         let daz_shift = const 6 : bits<32>;
@@ -78,16 +82,20 @@ template comis_body(elem_bits: width, signaling: width, mant_bits: width, flushe
     finish fallthrough;
 }
 
-program COMISS  route "COMISS"  = comis_body(32, 1, 23, 1);
-program UCOMISS route "UCOMISS" = comis_body(32, 0, 23, 1);
-program COMISD  route "COMISD"  = comis_body(64, 1, 52, 1);
-program UCOMISD route "UCOMISD" = comis_body(64, 0, 52, 1);
-program VCOMISS  route "VCOMISS"  = comis_body(32, 1, 23, 1);
-program VUCOMISS route "VUCOMISS" = comis_body(32, 0, 23, 1);
-program VCOMISD  route "VCOMISD"  = comis_body(64, 1, 52, 1);
-program VUCOMISD route "VUCOMISD" = comis_body(64, 0, 52, 1);
-program VCOMISH  route "VCOMISH"  = comis_body(16, 1, 10, 0);
-program VUCOMISH route "VUCOMISH" = comis_body(16, 0, 10, 0);
+program COMISS  route "COMISS"  = comis_body(32, 1, 23, 1, 0);
+program UCOMISS route "UCOMISS" = comis_body(32, 0, 23, 1, 0);
+program COMISD  route "COMISD"  = comis_body(64, 1, 52, 1, 0);
+program UCOMISD route "UCOMISD" = comis_body(64, 0, 52, 1, 0);
+program VCOMISS  route "VCOMISS"  = comis_body(32, 1, 23, 1, 1);
+program VCOMISS_EVEX route "VCOMISS.evex" = comis_body(32, 1, 23, 1, 2);
+program VUCOMISS route "VUCOMISS" = comis_body(32, 0, 23, 1, 1);
+program VUCOMISS_EVEX route "VUCOMISS.evex" = comis_body(32, 0, 23, 1, 2);
+program VCOMISD  route "VCOMISD"  = comis_body(64, 1, 52, 1, 1);
+program VCOMISD_EVEX route "VCOMISD.evex" = comis_body(64, 1, 52, 1, 2);
+program VUCOMISD route "VUCOMISD" = comis_body(64, 0, 52, 1, 1);
+program VUCOMISD_EVEX route "VUCOMISD.evex" = comis_body(64, 0, 52, 1, 2);
+program VCOMISH  route "VCOMISH"  = comis_body(16, 1, 10, 0, 2);
+program VUCOMISH route "VUCOMISH" = comis_body(16, 0, 10, 0, 2);
 
 form COMISS_XMM_XMMM32 for COMISS {
     decoder "Comiss_xmm_xmmm32";
@@ -97,10 +105,12 @@ form COMISS_XMM_XMMM32 for COMISS {
     lowering fp_compare;
     operand 0 read reg vector : bits<32>;
     operand 1 read rm vector : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
 }
 form COMISD_XMM_XMMM64 for COMISD {
@@ -111,10 +121,12 @@ form COMISD_XMM_XMMM64 for COMISD {
     lowering fp_compare;
     operand 0 read reg vector : bits<64>;
     operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
 }
 form UCOMISS_XMM_XMMM32 for UCOMISS {
@@ -125,10 +137,12 @@ form UCOMISS_XMM_XMMM32 for UCOMISS {
     lowering fp_compare;
     operand 0 read reg vector : bits<32>;
     operand 1 read rm vector : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
 }
 form UCOMISD_XMM_XMMM64 for UCOMISD {
@@ -139,10 +153,12 @@ form UCOMISD_XMM_XMMM64 for UCOMISD {
     lowering fp_compare;
     operand 0 read reg vector : bits<64>;
     operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
 }
 form VCOMISS_XMM_XMMM32 for VCOMISS {
@@ -153,11 +169,15 @@ form VCOMISS_XMM_XMMM32 for VCOMISS {
     lowering fp_compare;
     operand 0 read reg vector : bits<32>;
     operand 1 read rm vector : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCOMISD_XMM_XMMM64 for VCOMISD {
     decoder "VEX_Vcomisd_xmm_xmmm64";
@@ -167,11 +187,15 @@ form VCOMISD_XMM_XMMM64 for VCOMISD {
     lowering fp_compare;
     operand 0 read reg vector : bits<64>;
     operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VUCOMISS_XMM_XMMM32 for VUCOMISS {
     decoder "VEX_Vucomiss_xmm_xmmm32";
@@ -181,11 +205,15 @@ form VUCOMISS_XMM_XMMM32 for VUCOMISS {
     lowering fp_compare;
     operand 0 read reg vector : bits<32>;
     operand 1 read rm vector : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VUCOMISD_XMM_XMMM64 for VUCOMISD {
     decoder "VEX_Vucomisd_xmm_xmmm64";
@@ -195,11 +223,15 @@ form VUCOMISD_XMM_XMMM64 for VUCOMISD {
     lowering fp_compare;
     operand 0 read reg vector : bits<64>;
     operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 // The EVEX rows. Each PDF states its Operation block once, headed
@@ -209,7 +241,7 @@ form VUCOMISD_XMM_XMMM64 for VUCOMISD {
 //   comisd.pdf   EVEX.LLIG.66.0F.W1 2F /r  VCOMISD  xmm1, xmm2/m64{sae}
 //   ucomiss.pdf  EVEX.LLIG.0F.W0    2E /r  VUCOMISS xmm1, xmm2/m32{sae}
 //   ucomisd.pdf  EVEX.LLIG.66.0F.W1 2E /r  VUCOMISD xmm1, xmm2/m64{sae}
-form VCOMISS_XMM_XMMM32_SAE for VCOMISS {
+form VCOMISS_XMM_XMMM32_SAE for VCOMISS_EVEX {
     decoder "EVEX_Vcomiss_xmm_xmmm32_sae";
     family evex;
     modes(32, 64);
@@ -217,14 +249,19 @@ form VCOMISS_XMM_XMMM32_SAE for VCOMISS {
     lowering fp_compare;
     operand 0 read reg vector : bits<32>;
     operand 1 read rm vector : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
     sae optional;
+    evex_b sae optional;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VCOMISD_XMM_XMMM64_SAE for VCOMISD {
+form VCOMISD_XMM_XMMM64_SAE for VCOMISD_EVEX {
     decoder "EVEX_Vcomisd_xmm_xmmm64_sae";
     family evex;
     modes(32, 64);
@@ -232,14 +269,19 @@ form VCOMISD_XMM_XMMM64_SAE for VCOMISD {
     lowering fp_compare;
     operand 0 read reg vector : bits<64>;
     operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
     sae optional;
+    evex_b sae optional;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VUCOMISS_XMM_XMMM32_SAE for VUCOMISS {
+form VUCOMISS_XMM_XMMM32_SAE for VUCOMISS_EVEX {
     decoder "EVEX_Vucomiss_xmm_xmmm32_sae";
     family evex;
     modes(32, 64);
@@ -247,14 +289,19 @@ form VUCOMISS_XMM_XMMM32_SAE for VUCOMISS {
     lowering fp_compare;
     operand 0 read reg vector : bits<32>;
     operand 1 read rm vector : bits<32>;
+    memory operand 1 read may_fault may_alias nonatomic;
     sae optional;
+    evex_b sae optional;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VUCOMISD_XMM_XMMM64_SAE for VUCOMISD {
+form VUCOMISD_XMM_XMMM64_SAE for VUCOMISD_EVEX {
     decoder "EVEX_Vucomisd_xmm_xmmm64_sae";
     family evex;
     modes(32, 64);
@@ -262,12 +309,17 @@ form VUCOMISD_XMM_XMMM64_SAE for VUCOMISD {
     lowering fp_compare;
     operand 0 read reg vector : bits<64>;
     operand 1 read rm vector : bits<64>;
+    memory operand 1 read may_fault may_alias nonatomic;
     sae optional;
+    evex_b sae optional;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VCOMISH_XMM_XMMM16_SAE for VCOMISH {
@@ -278,12 +330,17 @@ form VCOMISH_XMM_XMMM16_SAE for VCOMISH {
     lowering fp_compare;
     operand 0 read reg vector : bits<16>;
     operand 1 read rm vector : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
     sae optional;
+    evex_b sae optional;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VUCOMISH_XMM_XMMM16_SAE for VUCOMISH {
     decoder "EVEX_Vucomish_xmm_xmmm16_sae";
@@ -293,10 +350,15 @@ form VUCOMISH_XMM_XMMM16_SAE for VUCOMISH {
     lowering fp_compare;
     operand 0 read reg vector : bits<16>;
     operand 1 read rm vector : bits<16>;
+    memory operand 1 read may_fault may_alias nonatomic;
     sae optional;
+    evex_b sae optional;
     // MXCSR: the comparison reads no rounding control, but an sNaN operand
     // (and for the signalling form any NaN) accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

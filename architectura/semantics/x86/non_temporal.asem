@@ -1,13 +1,15 @@
 language asem 1.0;
 module x86.non_temporal;
+import "apx_activation.asem";
+import "direct_store_address.asem";
+import "avx_activation.asem";
 
 // The non-temporal and direct-store family.
 //
 // Every route here used to emit a typed load or store micro-op, and that is the
 // one thing they must not do. A plain x86 store carries the architecture's
-// normal store-ordering guarantee; a non-temporal store does not. It bypasses
-// the caches and is weakly ordered with respect to other stores, so software
-// must issue an SFENCE before another agent may rely on having seen it. Emitting
+// normal store-ordering guarantee; a non-temporal store can use weakly ordered
+// write combining. Software uses SFENCE to order these stores. Emitting
 // an ordinary store would tell a consumer that ordering is already guaranteed,
 // and the fence becomes deletable. The same argument runs the other way for
 // MOVNTDQA/VMOVNTDQA: a streaming load from WC memory may be reordered against
@@ -31,6 +33,11 @@ module x86.non_temporal;
 // not. It is a direct store rather than a non-temporal one -- it writes through
 // to memory without reading the line for ownership -- but it is weakly ordered
 // in the same way and needs the same fence.
+//
+// The vector moves check SSE, AVX, or AVX-512 state before forming the memory
+// operand. The decoded alignment requirement is checked at that operand use,
+// and the whole access is passed to the opaque memory boundary as a guest
+// linear address. The EVEX forms use no writemask or fault suppression.
 
 // MOVNTI: 32- or 64-bit GPR.
 opaque intrinsic movnti_store {
@@ -46,8 +53,8 @@ opaque intrinsic movnti_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
-            data_width: unknown;
+            address_width: range(32, 64);
+            data_width: range(32, 64);
             endian: little;
             class: normal_data;
             volatility: address_dependent;
@@ -72,13 +79,15 @@ opaque intrinsic movnti_store {
 }
 
 template movnti() {
-    let address = effective_address operand 0;
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = movnti_store(address, value) : bits<1>;
     finish fallthrough;
 }
 
-// MOVDIRI: 32- or 64-bit GPR, direct store.
+// The provider owns MOVDIRI's completion behavior. A naturally aligned
+// store completes as one write. An unaligned store splits at the natural
+// boundary, and either of its two parts can arrive first.
 opaque intrinsic movdiri_store {
     identity: "x86.movdiri";
     revision: 0;
@@ -93,7 +102,7 @@ opaque intrinsic movdiri_store {
             result: none;
             address_space: data;
             address_width: unknown;
-            data_width: unknown;
+            data_width: range(32, 64);
             endian: little;
             class: normal_data;
             volatility: address_dependent;
@@ -117,8 +126,15 @@ opaque intrinsic movdiri_store {
     };
 }
 
-template movdiri() {
-    let address = effective_address operand 0;
+template movdiri(apx: width) {
+    static if apx {
+        expand require_apx();
+    }
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
+    let linear = zext(address) : bits<64>;
+    let active = const 1 : bits<1>;
+    expand require_canonical_operand(0, linear, active, 0);
+    expand check_apx_memory_tail(0, linear, active, operand_width(0));
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = movdiri_store(address, value) : bits<1>;
     finish fallthrough;
@@ -138,7 +154,7 @@ opaque intrinsic movntps_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
+            address_width: range(32, 64);
             data_width: exact(128);
             endian: little;
             class: normal_data;
@@ -164,7 +180,8 @@ opaque intrinsic movntps_store {
 }
 
 template movntps() {
-    let address = effective_address operand 0;
+    expand sse_require_state();
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = movntps_store(address, value) : bits<1>;
     finish fallthrough;
@@ -184,7 +201,7 @@ opaque intrinsic movntpd_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
+            address_width: range(32, 64);
             data_width: exact(128);
             endian: little;
             class: normal_data;
@@ -210,7 +227,8 @@ opaque intrinsic movntpd_store {
 }
 
 template movntpd() {
-    let address = effective_address operand 0;
+    expand sse_require_state();
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = movntpd_store(address, value) : bits<1>;
     finish fallthrough;
@@ -230,7 +248,7 @@ opaque intrinsic movntdq_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
+            address_width: range(32, 64);
             data_width: exact(128);
             endian: little;
             class: normal_data;
@@ -256,7 +274,8 @@ opaque intrinsic movntdq_store {
 }
 
 template movntdq() {
-    let address = effective_address operand 0;
+    expand sse_require_state();
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = movntdq_store(address, value) : bits<1>;
     finish fallthrough;
@@ -276,8 +295,8 @@ opaque intrinsic vmovntdq_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
-            data_width: unknown;
+            address_width: range(32, 64);
+            data_width: range(128, 512);
             endian: little;
             class: normal_data;
             volatility: address_dependent;
@@ -301,8 +320,9 @@ opaque intrinsic vmovntdq_store {
     };
 }
 
-template vmovntdq() {
-    let address = effective_address operand 0;
+template vmovntdq(evex: width) {
+    expand avx_require_state(evex);
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = vmovntdq_store(address, value) : bits<1>;
     finish fallthrough;
@@ -322,8 +342,8 @@ opaque intrinsic vmovntps_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
-            data_width: unknown;
+            address_width: range(32, 64);
+            data_width: range(128, 512);
             endian: little;
             class: normal_data;
             volatility: address_dependent;
@@ -347,8 +367,9 @@ opaque intrinsic vmovntps_store {
     };
 }
 
-template vmovntps() {
-    let address = effective_address operand 0;
+template vmovntps(evex: width) {
+    expand avx_require_state(evex);
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = vmovntps_store(address, value) : bits<1>;
     finish fallthrough;
@@ -368,8 +389,8 @@ opaque intrinsic vmovntpd_store {
             data: (input(1));
             result: none;
             address_space: data;
-            address_width: unknown;
-            data_width: unknown;
+            address_width: range(32, 64);
+            data_width: range(128, 512);
             endian: little;
             class: normal_data;
             volatility: address_dependent;
@@ -393,8 +414,9 @@ opaque intrinsic vmovntpd_store {
     };
 }
 
-template vmovntpd() {
-    let address = effective_address operand 0;
+template vmovntpd(evex: width) {
+    expand avx_require_state(evex);
+    let address = operand_guest_base operand 0 bytes(div(operand_width(0), 8)) write : bits<guest_addr_width>;
     let value = read operand 1 : bits<operand_width(0)>;
     opaque () = vmovntpd_store(address, value) : bits<1>;
     finish fallthrough;
@@ -416,7 +438,7 @@ opaque intrinsic movntdqa_load {
             data: ();
             result: output(0);
             address_space: data;
-            address_width: unknown;
+            address_width: range(32, 64);
             data_width: exact(128);
             endian: little;
             class: normal_data;
@@ -442,7 +464,8 @@ opaque intrinsic movntdqa_load {
 }
 
 template movntdqa() {
-    let address = effective_address operand 1;
+    expand sse_require_state();
+    let address = operand_guest_base operand 1 bytes(div(operand_width(1), 8)) read : bits<guest_addr_width>;
     opaque (value) = movntdqa_load(address) : bits<operand_width(0)>;
     write operand 0 <- value;
     finish fallthrough;
@@ -464,8 +487,8 @@ opaque intrinsic vmovntdqa_load {
             data: ();
             result: output(0);
             address_space: data;
-            address_width: unknown;
-            data_width: unknown;
+            address_width: range(32, 64);
+            data_width: range(128, 512);
             endian: little;
             class: normal_data;
             volatility: address_dependent;
@@ -489,8 +512,9 @@ opaque intrinsic vmovntdqa_load {
     };
 }
 
-template vmovntdqa() {
-    let address = effective_address operand 1;
+template vmovntdqa(evex: width) {
+    expand avx_require_state(evex);
+    let address = operand_guest_base operand 1 bytes(div(operand_width(1), 8)) read : bits<guest_addr_width>;
     opaque (value) = vmovntdqa_load(address) : bits<operand_width(0)>;
     write operand 0 <- value;
     finish fallthrough;
@@ -501,38 +525,19 @@ template vmovntdqa() {
 // a *register holding the destination address*, and operand 1 is the 64-byte
 // source in memory. Both accesses are declared below.
 //
-// Its residual is larger than the rest of the family's. Beyond the direct-store
-// cache policy, the 64-byte write is architecturally atomic with respect to
-// other agents, and the neutral memory-request vocabulary has no way to request
-// a 64-byte indivisible write -- `atomic_rmw`, `atomic_cmpxchg`, and the
-// exclusive pair are all read-modify-write shapes, and this is a pure store.
-// Declaring the write `non_atomic` here would be the false direction, so the
-// event says `unknown` and the boundary carries the claim.
-opaque intrinsic movdir64b_transfer {
+// The store provider owns the direct-store cache policy and the indivisible
+// 64-byte write. The ordinary source load and address checks are explicit.
+opaque intrinsic movdir64b_store {
     identity: "x86.movdir64b";
-    revision: 0;
+    revision: 1;
     reason: architecture_intrinsic;
-    inputs: (address, address);
+    inputs: (address, value);
     outputs: ();
     registers: ();
     memory: events {
-        event read {
-            address: input(1);
-            data: ();
-            result: none;
-            address_space: data;
-            address_width: unknown;
-            data_width: exact(512);
-            endian: little;
-            class: normal_data;
-            volatility: address_dependent;
-            ordering: unordered;
-            atomicity: non_atomic;
-            may_fault: may_fault;
-        }
         event write {
             address: input(0);
-            data: ();
+            data: (input(1));
             result: none;
             address_space: data;
             address_width: unknown;
@@ -541,7 +546,7 @@ opaque intrinsic movdir64b_transfer {
             class: normal_data;
             volatility: address_dependent;
             ordering: unordered;
-            atomicity: unknown;
+            atomicity: atomic(access, system, full_system);
             may_fault: may_fault;
         }
     };
@@ -560,24 +565,33 @@ opaque intrinsic movdir64b_transfer {
     };
 }
 
-template movdir64b() {
-    let destination = read operand 0 : bits<addr_width>;
-    let source = effective_address operand 1;
-    opaque () = movdir64b_transfer(destination, source) : bits<1>;
+template movdir64b(apx: width) {
+    static if apx {
+        expand require_apx();
+    }
+    expand read_direct_store_source() -> (data);
+    expand resolve_direct_store_destination() -> (destination);
+    opaque () = movdir64b_store(destination, data) : bits<1>;
     finish fallthrough;
 }
 
 program MOVNTI route "MOVNTI" = movnti();
-program MOVDIRI route "MOVDIRI" = movdiri();
+program MOVDIRI route "MOVDIRI" = movdiri(0);
+program APX_MOVDIRI route "APX_MOVDIRI" = movdiri(1);
 program MOVNTPS route "MOVNTPS" = movntps();
 program MOVNTPD route "MOVNTPD" = movntpd();
 program MOVNTDQ route "MOVNTDQ" = movntdq();
-program VMOVNTDQ route "VMOVNTDQ" = vmovntdq();
-program VMOVNTPS route "VMOVNTPS" = vmovntps();
-program VMOVNTPD route "VMOVNTPD" = vmovntpd();
+program VMOVNTDQ route "VMOVNTDQ" = vmovntdq(0);
+program VMOVNTDQ_EVEX route "VMOVNTDQ.evex" = vmovntdq(1);
+program VMOVNTPS route "VMOVNTPS" = vmovntps(0);
+program VMOVNTPS_EVEX route "VMOVNTPS.evex" = vmovntps(1);
+program VMOVNTPD route "VMOVNTPD" = vmovntpd(0);
+program VMOVNTPD_EVEX route "VMOVNTPD.evex" = vmovntpd(1);
 program MOVNTDQA route "MOVNTDQA" = movntdqa();
-program VMOVNTDQA route "VMOVNTDQA" = vmovntdqa();
-program MOVDIR64B route "MOVDIR64B" = movdir64b();
+program VMOVNTDQA route "VMOVNTDQA" = vmovntdqa(0);
+program VMOVNTDQA_EVEX route "VMOVNTDQA.evex" = vmovntdqa(1);
+program MOVDIR64B route "MOVDIR64B" = movdir64b(0);
+program APX_MOVDIR64B route "APX_MOVDIR64B" = movdir64b(1);
 
 // Store forms: the memory destination is operand 0.
 form MOVNTI_M32 for MOVNTI {
@@ -609,6 +623,10 @@ form MOVDIRI_M32 for MOVDIRI {
     operand 0 write mem any : bits<32>;
     operand 1 read reg gpr : bits<32>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVDIRI_M64 for MOVDIRI {
     decoder "Movdiri_m64_r64";
@@ -619,6 +637,10 @@ form MOVDIRI_M64 for MOVDIRI {
     operand 0 write mem any : bits<64>;
     operand 1 read reg gpr : bits<64>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "CS" reg read segment : bits<16>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form MOVNTPS_M128 for MOVNTPS {
     decoder "Movntps_m128_xmm";
@@ -629,6 +651,8 @@ form MOVNTPS_M128 for MOVNTPS {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVNTPD_M128 for MOVNTPD {
     decoder "Movntpd_m128_xmm";
@@ -639,6 +663,8 @@ form MOVNTPD_M128 for MOVNTPD {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form MOVNTDQ_M128 for MOVNTDQ {
     decoder "Movntdq_m128_xmm";
@@ -649,6 +675,8 @@ form MOVNTDQ_M128 for MOVNTDQ {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMOVNTDQ_VEX_M128 for VMOVNTDQ {
     decoder "VEX_Vmovntdq_m128_xmm";
@@ -659,6 +687,10 @@ form VMOVNTDQ_VEX_M128 for VMOVNTDQ {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVNTDQ_VEX_M256 for VMOVNTDQ {
     decoder "VEX_Vmovntdq_m256_ymm";
@@ -669,8 +701,12 @@ form VMOVNTDQ_VEX_M256 for VMOVNTDQ {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTDQ_EVEX_M128 for VMOVNTDQ {
+form VMOVNTDQ_EVEX_M128 for VMOVNTDQ_EVEX {
     decoder "EVEX_Vmovntdq_m128_xmm";
     family evex;
     modes(32, 64);
@@ -679,8 +715,12 @@ form VMOVNTDQ_EVEX_M128 for VMOVNTDQ {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTDQ_EVEX_M256 for VMOVNTDQ {
+form VMOVNTDQ_EVEX_M256 for VMOVNTDQ_EVEX {
     decoder "EVEX_Vmovntdq_m256_ymm";
     family evex;
     modes(32, 64);
@@ -689,8 +729,12 @@ form VMOVNTDQ_EVEX_M256 for VMOVNTDQ {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTDQ_EVEX_M512 for VMOVNTDQ {
+form VMOVNTDQ_EVEX_M512 for VMOVNTDQ_EVEX {
     decoder "EVEX_Vmovntdq_m512_zmm";
     family evex;
     modes(32, 64);
@@ -699,6 +743,10 @@ form VMOVNTDQ_EVEX_M512 for VMOVNTDQ {
     operand 0 write mem any : bits<512>;
     operand 1 read reg vector : bits<512>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVNTPS_VEX_M128 for VMOVNTPS {
     decoder "VEX_Vmovntps_m128_xmm";
@@ -709,6 +757,10 @@ form VMOVNTPS_VEX_M128 for VMOVNTPS {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVNTPS_VEX_M256 for VMOVNTPS {
     decoder "VEX_Vmovntps_m256_ymm";
@@ -719,8 +771,12 @@ form VMOVNTPS_VEX_M256 for VMOVNTPS {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTPS_EVEX_M128 for VMOVNTPS {
+form VMOVNTPS_EVEX_M128 for VMOVNTPS_EVEX {
     decoder "EVEX_Vmovntps_m128_xmm";
     family evex;
     modes(32, 64);
@@ -729,8 +785,12 @@ form VMOVNTPS_EVEX_M128 for VMOVNTPS {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTPS_EVEX_M256 for VMOVNTPS {
+form VMOVNTPS_EVEX_M256 for VMOVNTPS_EVEX {
     decoder "EVEX_Vmovntps_m256_ymm";
     family evex;
     modes(32, 64);
@@ -739,8 +799,12 @@ form VMOVNTPS_EVEX_M256 for VMOVNTPS {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTPS_EVEX_M512 for VMOVNTPS {
+form VMOVNTPS_EVEX_M512 for VMOVNTPS_EVEX {
     decoder "EVEX_Vmovntps_m512_zmm";
     family evex;
     modes(32, 64);
@@ -749,6 +813,10 @@ form VMOVNTPS_EVEX_M512 for VMOVNTPS {
     operand 0 write mem any : bits<512>;
     operand 1 read reg vector : bits<512>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVNTPD_VEX_M128 for VMOVNTPD {
     decoder "VEX_Vmovntpd_m128_xmm";
@@ -759,6 +827,10 @@ form VMOVNTPD_VEX_M128 for VMOVNTPD {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVNTPD_VEX_M256 for VMOVNTPD {
     decoder "VEX_Vmovntpd_m256_ymm";
@@ -769,8 +841,12 @@ form VMOVNTPD_VEX_M256 for VMOVNTPD {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTPD_EVEX_M128 for VMOVNTPD {
+form VMOVNTPD_EVEX_M128 for VMOVNTPD_EVEX {
     decoder "EVEX_Vmovntpd_m128_xmm";
     family evex;
     modes(32, 64);
@@ -779,8 +855,12 @@ form VMOVNTPD_EVEX_M128 for VMOVNTPD {
     operand 0 write mem any : bits<128>;
     operand 1 read reg vector : bits<128>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTPD_EVEX_M256 for VMOVNTPD {
+form VMOVNTPD_EVEX_M256 for VMOVNTPD_EVEX {
     decoder "EVEX_Vmovntpd_m256_ymm";
     family evex;
     modes(32, 64);
@@ -789,8 +869,12 @@ form VMOVNTPD_EVEX_M256 for VMOVNTPD {
     operand 0 write mem any : bits<256>;
     operand 1 read reg vector : bits<256>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTPD_EVEX_M512 for VMOVNTPD {
+form VMOVNTPD_EVEX_M512 for VMOVNTPD_EVEX {
     decoder "EVEX_Vmovntpd_m512_zmm";
     family evex;
     modes(32, 64);
@@ -799,6 +883,10 @@ form VMOVNTPD_EVEX_M512 for VMOVNTPD {
     operand 0 write mem any : bits<512>;
     operand 1 read reg vector : bits<512>;
     memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 // Load forms: the memory source is operand 1.
@@ -811,6 +899,8 @@ form MOVNTDQA_XMM_M128 for MOVNTDQA {
     operand 0 write reg vector : bits<128>;
     operand 1 read mem any : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VMOVNTDQA_VEX_XMM for VMOVNTDQA {
     decoder "VEX_Vmovntdqa_xmm_m128";
@@ -821,6 +911,11 @@ form VMOVNTDQA_VEX_XMM for VMOVNTDQA {
     operand 0 write reg vector : bits<128>;
     operand 1 read mem any : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VMOVNTDQA_VEX_YMM for VMOVNTDQA {
     decoder "VEX_Vmovntdqa_ymm_m256";
@@ -831,8 +926,13 @@ form VMOVNTDQA_VEX_YMM for VMOVNTDQA {
     operand 0 write reg vector : bits<256>;
     operand 1 read mem any : bits<256>;
     memory operand 1 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTDQA_EVEX_XMM for VMOVNTDQA {
+form VMOVNTDQA_EVEX_XMM for VMOVNTDQA_EVEX {
     decoder "EVEX_Vmovntdqa_xmm_m128";
     family evex;
     modes(32, 64);
@@ -841,8 +941,13 @@ form VMOVNTDQA_EVEX_XMM for VMOVNTDQA {
     operand 0 write reg vector : bits<128>;
     operand 1 read mem any : bits<128>;
     memory operand 1 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTDQA_EVEX_YMM for VMOVNTDQA {
+form VMOVNTDQA_EVEX_YMM for VMOVNTDQA_EVEX {
     decoder "EVEX_Vmovntdqa_ymm_m256";
     family evex;
     modes(32, 64);
@@ -851,8 +956,13 @@ form VMOVNTDQA_EVEX_YMM for VMOVNTDQA {
     operand 0 write reg vector : bits<256>;
     operand 1 read mem any : bits<256>;
     memory operand 1 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form VMOVNTDQA_EVEX_ZMM for VMOVNTDQA {
+form VMOVNTDQA_EVEX_ZMM for VMOVNTDQA_EVEX {
     decoder "EVEX_Vmovntdqa_zmm_m512";
     family evex;
     modes(32, 64);
@@ -861,6 +971,11 @@ form VMOVNTDQA_EVEX_ZMM for VMOVNTDQA {
     operand 0 write reg vector : bits<512>;
     operand 1 read mem any : bits<512>;
     memory operand 1 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 // MOVDIR64B's destination-address register is 16, 32, or 64 bits wide depending
@@ -874,6 +989,11 @@ form MOVDIR64B_R16 for MOVDIR64B {
     operand 0 read reg gpr : bits<16>;
     operand 1 read mem any : bits<512>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault may_alias atomic;
+    implicit "ES_BASE" reg read system : bits<64>;
+    implicit "ES_LIMIT" reg read system : bits<32>;
+    implicit "ES_ATTR" reg read system : bits<32>;
 }
 form MOVDIR64B_R32 for MOVDIR64B {
     decoder "Movdir64b_r32_m512";
@@ -884,6 +1004,14 @@ form MOVDIR64B_R32 for MOVDIR64B {
     operand 0 read reg gpr : bits<32>;
     operand 1 read mem any : bits<512>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault may_alias atomic;
+    implicit "ES_BASE" reg read system : bits<64>;
+    implicit "ES_LIMIT" reg read system : bits<32>;
+    implicit "ES_ATTR" reg read system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
 }
 form MOVDIR64B_R64 for MOVDIR64B {
     decoder "Movdir64b_r64_m512";
@@ -894,4 +1022,9 @@ form MOVDIR64B_R64 for MOVDIR64B {
     operand 0 read reg gpr : bits<64>;
     operand 1 read mem any : bits<512>;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "DEST" memory write : bits<512>;
+    memory implicit "DEST" write may_fault may_alias atomic;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "FS_BASE" reg read system : bits<64>;
+    implicit "GS_BASE" reg read system : bits<64>;
 }

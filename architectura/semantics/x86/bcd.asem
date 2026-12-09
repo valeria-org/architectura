@@ -14,16 +14,50 @@ import "registers.asem";
 // QEMU TCG 11.1 and an Intel Core i5-9600KF also propagate an AL carry or borrow
 // into AH. The AMD APM and the original Intel ASM86 manual describe separate
 // byte adjustments, which match recorded execution on an AMD D8088.
-// Undefined status flags are fresh `unspecified` choices. QEMU preserves the
-// undefined AAA/AAS flags, while the measured Intel CPU updates PF and ZF.
+// 0 adjusts AX as a word, also observed on the Intel 386EX.
+// 1 adjusts AL and AH independently.
+choice ASCII_ADJUST_SEPARATE_BYTES = implementation_defined scope machine_profile key 8727 : bits<1>;
+
+// 0 leaves undefined flags unspecified. 1 follows QEMU TCG flag handling.
+// 2 follows Bochs. SingleStepTests captures give 3 for AMD D8088 and 4
+// for Intel 386EX. Both set DAA/DAS OF from the signed byte addition or
+// subtraction of the total adjustment to the original AL. The D8088 uses
+// a 0x9f high-adjust threshold when incoming AF is set and takes DAS CF
+// from the high adjustment alone.
+choice DECIMAL_ADJUST_FLAGS = implementation_defined scope machine_profile key 8728 values(0, 1, 2, 3, 4) : bits<3>;
 
 // AAM with a zero immediate base raises the shared `DE` fault
 // (`registers.asem`), the same one DIV/IDIV raise.
 
-// AAA: IF ((AL AND 0FH) > 9) OR AF THEN AX <- AX + 106H; AF <- CF <- 1
-//      ELSE AF <- CF <- 0; AL <- AL AND 0FH.
-// OF, SF, ZF, and PF are undefined.
-template aaa() {
+fragment decimal_flag_policy() -> (qemu, bochs, hardware_arithmetic, d8088) {
+    let policy = choose DECIMAL_ADJUST_FLAGS;
+    let qemu_code = const 1 : bits<3>;
+    let bochs_code = const 2 : bits<3>;
+    let d8088_code = const 3 : bits<3>;
+    let intel_386_code = const 4 : bits<3>;
+    let qemu = cmp eq(policy, qemu_code);
+    let bochs = cmp eq(policy, bochs_code);
+    let d8088 = cmp eq(policy, d8088_code);
+    let intel_386 = cmp eq(policy, intel_386_code);
+    let hardware_arithmetic = binop or(d8088, intel_386) : bits<1>;
+}
+
+fragment decimal_adjust_policy(old_al: value, af_in: value, cf_in: value) -> (high_adjust, d8088, known_overflow, hardware_arithmetic) {
+    expand decimal_flag_policy() -> (qemu, bochs, hardware_arithmetic, d8088);
+    let decimal_threshold = const 0x99 : bits<8>;
+    let d8088_threshold = const 0x9f : bits<8>;
+    let use_d8088_threshold = binop and(d8088, af_in) : bits<1>;
+    let threshold = select(use_d8088_threshold, d8088_threshold, decimal_threshold);
+    let byte_over = cmp ugt(old_al, threshold);
+    let high_adjust = binop or(byte_over, cf_in) : bits<1>;
+    let clears_overflow = binop or(qemu, bochs) : bits<1>;
+    let known_overflow = binop or(clears_overflow, hardware_arithmetic) : bits<1>;
+}
+
+// AAA adds and AAS subtracts if AF is set or AL's low nibble exceeds 9.
+// The choice controls whether the adjustment can carry or borrow into AH.
+// Both instructions retain only the low nibble of the resulting AL.
+template ascii_adjust<Adjust: binop>(subtract: width) {
     let ax = read reg RAX : bits<16>;
     let af_in = read flag aux_carry;
     let al = trunc(ax) : bits<8>;
@@ -32,55 +66,55 @@ template aaa() {
     let nine = const 9 : bits<8>;
     let nibble_over = cmp ugt(low_nibble, nine);
     let adjust = binop or(nibble_over, af_in) : bits<1>;
-    let bias = const 262 : bits<16>;
-    let biased = binop add(ax, bias) : bits<16>;
-    let sum = select(adjust, biased, ax);
-    // AH:AL <- AH : (AL AND 0FH), i.e. AX AND FF0FH.
-    let keep_mask = const 65295 : bits<16>;
-    let result = binop and(sum, keep_mask) : bits<16>;
+    let word_bias = const 0x106 : bits<16>;
+    let adjusted_word = binop Adjust(ax, word_bias) : bits<16>;
+    let six = const 6 : bits<8>;
+    let adjusted_al = binop Adjust(al, six) : bits<8>;
+    let shift = const 8 : bits<16>;
+    let ah_wide = binop lshr(ax, shift) : bits<16>;
+    let ah = trunc(ah_wide) : bits<8>;
+    let one = const 1 : bits<8>;
+    let adjusted_ah = binop Adjust(ah, one) : bits<8>;
+    let adjusted_ah_wide = zext(adjusted_ah) : bits<16>;
+    let adjusted_high = binop shl(adjusted_ah_wide, shift) : bits<16>;
+    let adjusted_low = zext(adjusted_al) : bits<16>;
+    let adjusted_bytes = binop or(adjusted_high, adjusted_low) : bits<16>;
+    let separate_bytes = choose ASCII_ADJUST_SEPARATE_BYTES;
+    let adjusted = select(separate_bytes, adjusted_bytes, adjusted_word);
+    let full_result = select(adjust, adjusted, ax);
+    let keep_mask = const 0xff0f : bits<16>;
+    let result = binop and(full_result, keep_mask) : bits<16>;
+
+    // QEMU preserves the undefined flags. Bochs derives SZP from the masked
+    // AL and clears OF. The D8088 and 386EX derive them from AL before masking.
+    expand decimal_flag_policy() -> (qemu, bochs, hardware_arithmetic, d8088);
+    let update_undefined = unop not(qemu) : bits<1>;
+    let known_flags = binop or(bochs, hardware_arithmetic) : bits<1>;
+    let stage = trunc(full_result) : bits<8>;
+    let low_result = trunc(result) : bits<8>;
+    let flag_result = select(hardware_arithmetic, stage, low_result);
+    let zero_byte = const 0 : bits<8>;
+    let old_negative = cmp slt(al, zero_byte);
+    let stage_negative = cmp slt(stage, zero_byte);
+    let sign_changed = binop xor(old_negative, stage_negative) : bits<1>;
+    let subtract_bit = const subtract : bits<1>;
+    let overflow_direction = binop xor(stage_negative, subtract_bit) : bits<1>;
+    let stage_overflow = binop and(sign_changed, overflow_direction) : bits<1>;
+    let profile_overflow = binop and(hardware_arithmetic, stage_overflow) : bits<1>;
     write reg RAX <- result : bits<16>;
-    flags {
+    flags over(result: flag_result, a: al, b: six) : bits<8> {
         carry     <- adjust;
         aux_carry <- adjust;
-        overflow  <- undefined;
-        sign      <- undefined;
-        zero      <- undefined;
-        parity    <- undefined;
+        overflow  <- select(known_flags, profile_overflow, undefined) when update_undefined;
+        sign      <- select(known_flags, sf, undefined) when update_undefined;
+        zero      <- select(known_flags, zf, undefined) when update_undefined;
+        parity    <- select(known_flags, pf, undefined) when update_undefined;
     }
     finish fallthrough;
 }
 
-// AAS: IF ((AL AND 0FH) > 9) OR AF THEN AX <- AX - 6; AH <- AH - 1;
-//      AF <- CF <- 1 ELSE AF <- CF <- 0; AL <- AL AND 0FH.
-// `AX - 6` borrows from AH when AL < 6, and `AH - 1` is AX - 100H, so the
-// adjusted value is AX - 106H. OF, SF, ZF, and PF are undefined.
-template aas() {
-    let ax = read reg RAX : bits<16>;
-    let af_in = read flag aux_carry;
-    let al = trunc(ax) : bits<8>;
-    let nibble_mask = const 15 : bits<8>;
-    let low_nibble = binop and(al, nibble_mask) : bits<8>;
-    let nine = const 9 : bits<8>;
-    let nibble_over = cmp ugt(low_nibble, nine);
-    let adjust = binop or(nibble_over, af_in) : bits<1>;
-    let bias = const 262 : bits<16>;
-    let biased = binop sub(ax, bias) : bits<16>;
-    let difference = select(adjust, biased, ax);
-    let keep_mask = const 65295 : bits<16>;
-    let result = binop and(difference, keep_mask) : bits<16>;
-    write reg RAX <- result : bits<16>;
-    flags {
-        carry     <- adjust;
-        aux_carry <- adjust;
-        overflow  <- undefined;
-        sign      <- undefined;
-        zero      <- undefined;
-        parity    <- undefined;
-    }
-    finish fallthrough;
-}
-
-// DAA: both adjustments test the *old* AL and old CF.
+// DAA uses the original AL and incoming flags to choose the adjustments.
+// The modern rule is:
 //   IF ((AL AND 0FH) > 9) OR AF THEN AL <- AL + 6; AF <- 1 ELSE AF <- 0;
 //   IF (old_AL > 99H) OR old_CF THEN AL <- AL + 60H; CF <- 1 ELSE CF <- 0.
 // The first step's carry is overwritten by the second step's unconditional CF
@@ -99,30 +133,29 @@ template daa() {
     let six = const 6 : bits<8>;
     let low_sum = binop add(old_al, six) : bits<8>;
     let stage = select(low_adjust, low_sum, old_al);
-    let ninety_nine = const 153 : bits<8>;
-    let byte_over = cmp ugt(old_al, ninety_nine);
-    let high_adjust = binop or(byte_over, cf_in) : bits<1>;
+    expand decimal_adjust_policy(old_al, af_in, cf_in) -> (high_adjust, d8088, known_overflow, hardware_arithmetic);
     let sixty = const 96 : bits<8>;
     let high_sum = binop add(stage, sixty) : bits<8>;
     let adjusted = select(high_adjust, high_sum, stage);
+    let adjustment = binop sub(adjusted, old_al) : bits<8>;
     write reg RAX <- adjusted : bits<8>;
-    flags over(result: adjusted, a: old_al, b: stage) : bits<8> {
+    flags over(result: adjusted, a: old_al, b: adjustment) : bits<8> {
         zero      <- zf;
         sign      <- sf;
         parity    <- pf;
         carry     <- high_adjust;
         aux_carry <- low_adjust;
-        overflow  <- undefined;
+        overflow  <- select(known_overflow, and(hardware_arithmetic, overflow_add), undefined);
     }
     finish fallthrough;
 }
 
-// DAS:
+// Modern DAS:
 //   IF ((AL AND 0FH) > 9) OR AF THEN AL <- AL - 6;
 //       CF <- old_CF OR (borrow from AL - 6); AF <- 1 ELSE AF <- 0;
 //   IF (old_AL > 99H) OR old_CF THEN AL <- AL - 60H; CF <- 1.
-// Unlike DAA the second step has no ELSE, so a borrow from the low adjust
-// survives into CF. SF/ZF/PF follow the final AL; OF is undefined.
+// The modern rule retains a borrow from the low adjust. The D8088 takes CF
+// from the high adjustment. SF/ZF/PF follow the final AL; OF is undefined.
 template das() {
     let al = read reg RAX : bits<8>;
     let old_al = snapshot(al) : bits<8>;
@@ -138,21 +171,22 @@ template das() {
     let stage = select(low_adjust, low_difference, old_al);
     let low_borrow = cmp ult(old_al, six);
     let adjust_borrow = binop and(low_adjust, low_borrow) : bits<1>;
-    let ninety_nine = const 153 : bits<8>;
-    let byte_over = cmp ugt(old_al, ninety_nine);
-    let high_adjust = binop or(byte_over, cf_in) : bits<1>;
+    expand decimal_adjust_policy(old_al, af_in, cf_in) -> (high_adjust, d8088, known_overflow, hardware_arithmetic);
     let sixty = const 96 : bits<8>;
     let high_difference = binop sub(stage, sixty) : bits<8>;
     let adjusted = select(high_adjust, high_difference, stage);
-    let carry_out = binop or(high_adjust, adjust_borrow) : bits<1>;
+    let keeps_low_borrow = unop not(d8088) : bits<1>;
+    let retained_borrow = binop and(adjust_borrow, keeps_low_borrow) : bits<1>;
+    let carry_out = binop or(high_adjust, retained_borrow) : bits<1>;
+    let adjustment = binop sub(old_al, adjusted) : bits<8>;
     write reg RAX <- adjusted : bits<8>;
-    flags over(result: adjusted, a: old_al, b: stage) : bits<8> {
+    flags over(result: adjusted, a: old_al, b: adjustment) : bits<8> {
         zero      <- zf;
         sign      <- sf;
         parity    <- pf;
         carry     <- carry_out;
         aux_carry <- low_adjust;
-        overflow  <- undefined;
+        overflow  <- select(known_overflow, and(hardware_arithmetic, overflow_sub), undefined);
     }
     finish fallthrough;
 }
@@ -163,7 +197,8 @@ template das() {
 // sign-extends the base and produces AX = 0080H for that input.
 // A zero base raises #DE before any architectural write. The sanitized
 // divisor keeps the operation total on the faulting path. SF/ZF/PF follow
-// the new AL. OF, AF, and CF are undefined.
+// the new AL. OF, AF, and CF are undefined. QEMU, Bochs, and the sampled
+// AMD D8088 and Intel 386EX clear those three flags on successful completion.
 template aam() {
     let base = read operand 0 : bits<8>;
     let al = read reg RAX : bits<8>;
@@ -179,14 +214,18 @@ template aam() {
     let shift = const 8 : bits<16>;
     let quotient_high = binop shl(quotient_wide, shift) : bits<16>;
     let result = binop or(quotient_high, remainder_wide) : bits<16>;
+    expand decimal_flag_policy() -> (qemu, bochs, hardware_arithmetic, d8088);
+    let emulator_clears = binop or(qemu, bochs) : bits<1>;
+    let clear_flags = binop or(emulator_clears, hardware_arithmetic) : bits<1>;
+    let clear = const 0 : bits<1>;
     write reg RAX <- result : bits<16>;
     flags over(result: remainder, a: al, b: safe_base) : bits<8> {
         zero      <- zf;
         sign      <- sf;
         parity    <- pf;
-        carry     <- undefined;
-        overflow  <- undefined;
-        aux_carry <- undefined;
+        carry     <- select(clear_flags, clear, undefined);
+        overflow  <- select(clear_flags, clear, undefined);
+        aux_carry <- select(clear_flags, clear, undefined);
     }
     finish fallthrough;
 }
@@ -204,14 +243,19 @@ template aad() {
     let product = binop mul(ah, base) : bits<8>;
     let sum = binop add(al, product) : bits<8>;
     let result = zext(sum) : bits<16>;
+    // QEMU uses logical-result flags. Bochs, the D8088, and the 386EX
+    // derive OF, AF, and CF from the final byte addition.
+    expand decimal_flag_policy() -> (qemu, bochs, hardware_arithmetic, d8088);
+    let addition_flags = binop or(bochs, hardware_arithmetic) : bits<1>;
+    let known_flags = binop or(qemu, addition_flags) : bits<1>;
     write reg RAX <- result : bits<16>;
     flags over(result: sum, a: al, b: product) : bits<8> {
         zero      <- zf;
         sign      <- sf;
         parity    <- pf;
-        carry     <- undefined;
-        overflow  <- undefined;
-        aux_carry <- undefined;
+        carry     <- select(known_flags, and(addition_flags, carry_add), undefined);
+        overflow  <- select(known_flags, and(addition_flags, overflow_add), undefined);
+        aux_carry <- select(known_flags, and(addition_flags, aux_add), undefined);
     }
     finish fallthrough;
 }
@@ -229,8 +273,8 @@ template salc() {
     finish fallthrough;
 }
 
-program AAA  route "AAA"  = aaa();
-program AAS  route "AAS"  = aas();
+program AAA  route "AAA"  = ascii_adjust<add>(0);
+program AAS  route "AAS"  = ascii_adjust<sub>(1);
 program DAA  route "DAA"  = daa();
 program DAS  route "DAS"  = das();
 program AAM  route "AAM"  = aam();
@@ -244,10 +288,10 @@ form AAA for AAA {
     implicit "RAX" reg read_write gpr : bits<16>;
     implicit "AF" flag read_write : bits<1>;
     implicit "CF" flag write : bits<1>;
-    implicit "OF" flag write : bits<1>;
-    implicit "SF" flag write : bits<1>;
-    implicit "ZF" flag write : bits<1>;
-    implicit "PF" flag write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
 }
 form AAS for AAS {
     decoder "Aas";
@@ -256,10 +300,10 @@ form AAS for AAS {
     implicit "RAX" reg read_write gpr : bits<16>;
     implicit "AF" flag read_write : bits<1>;
     implicit "CF" flag write : bits<1>;
-    implicit "OF" flag write : bits<1>;
-    implicit "SF" flag write : bits<1>;
-    implicit "ZF" flag write : bits<1>;
-    implicit "PF" flag write : bits<1>;
+    implicit "OF" flag read_write : bits<1>;
+    implicit "SF" flag read_write : bits<1>;
+    implicit "ZF" flag read_write : bits<1>;
+    implicit "PF" flag read_write : bits<1>;
 }
 form DAA for DAA {
     decoder "Daa";

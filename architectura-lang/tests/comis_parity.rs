@@ -44,7 +44,7 @@ fn comis_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn comis_still_defines_exactly_ten_programs() {
+fn comis_defines_the_legacy_vex_and_evex_programs() {
     let root = repo_root();
     let source = std::fs::read_to_string(root.join("architectura/semantics/x86/comis.asem"))
         .expect("read comis.asem");
@@ -68,8 +68,20 @@ fn comis_still_defines_exactly_ten_programs() {
     assert_eq!(
         routes,
         [
-            "COMISD", "COMISS", "UCOMISD", "UCOMISS", "VCOMISD", "VCOMISH", "VCOMISS", "VUCOMISD",
-            "VUCOMISH", "VUCOMISS",
+            "COMISD",
+            "COMISS",
+            "UCOMISD",
+            "UCOMISS",
+            "VCOMISD",
+            "VCOMISD.evex",
+            "VCOMISH",
+            "VCOMISS",
+            "VCOMISS.evex",
+            "VUCOMISD",
+            "VUCOMISD.evex",
+            "VUCOMISH",
+            "VUCOMISS",
+            "VUCOMISS.evex",
         ]
     );
 }

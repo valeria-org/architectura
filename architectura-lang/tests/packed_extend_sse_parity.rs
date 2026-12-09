@@ -43,12 +43,12 @@ fn packed_extend(signed: bool, in_eb: i64, out_eb: i64, lanes: i64) -> String {
 
 #[test]
 fn packed_extend_sse_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_extend_sse.asem"))
-            .expect("read packed_extend_sse.asem");
-    let generated = architectura_lang::compile_to_rust("packed_extend_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("packed_extend_sse.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_extend_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_extend_sse.asem");
+    let loader = architectura_lang::FileLoader::new("packed_extend_sse.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("packed_extend_sse.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("packed_extend_sse.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -58,12 +58,9 @@ fn packed_extend_sse_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_program_is_the_exact_packed_extension_structure() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/packed_extend_sse.asem"))
-            .expect("read packed_extend_sse.asem");
-    let unit = architectura_lang::compile("packed_extend_sse.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/packed_extend_sse.asem");
+    let source = std::fs::read_to_string(&path).expect("read packed_extend_sse.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, signed, in_eb, out_eb, lanes) in [
         ("PMOVSXBW", true, 8, 16, 8),

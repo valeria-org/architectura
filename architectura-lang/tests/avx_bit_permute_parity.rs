@@ -240,12 +240,12 @@ fn expected_shufbit() -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_bit_permute.asem"))
-            .expect("read avx_bit_permute.asem");
-    let generated = architectura_lang::compile_to_rust("avx_bit_permute.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_bit_permute.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_bit_permute.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_bit_permute.asem");
+    let loader = architectura_lang::FileLoader::new("avx_bit_permute.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_bit_permute.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_bit_permute.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -254,16 +254,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn each_route_preserves_the_exact_bit_permute_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_bit_permute.asem"))
-            .expect("read avx_bit_permute.asem");
-    let unit = architectura_lang::compile("avx_bit_permute.asem", &source).unwrap_or_else(|d| {
-        panic!(
-            "avx_bit_permute.asem must compile and verify:\n{}",
-            d.render()
-        )
-    });
+    let path = repo_root().join("architectura/semantics/x86/avx_bit_permute.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_bit_permute.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     let multishift = unit
         .programs

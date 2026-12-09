@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -59,12 +61,11 @@ fn insert() -> String {
 
 #[test]
 fn asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/avx_128_insert_extract.asem"),
-    )
-    .expect("read avx_128_insert_extract.asem");
-    let generated = architectura_lang::compile_to_rust("avx_128_insert_extract.asem", &source)
+    let path = repo_root().join("architectura/semantics/x86/avx_128_insert_extract.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_128_insert_extract.asem");
+    let name = "avx_128_insert_extract.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
         .unwrap_or_else(|d| panic!("avx_128_insert_extract.asem must compile:\n{}", d.render()));
 
     assert!(
@@ -75,13 +76,9 @@ fn asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_preserves_the_exact_unmasked_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(
-        root.join("architectura/semantics/x86/avx_128_insert_extract.asem"),
-    )
-    .expect("read avx_128_insert_extract.asem");
-    let unit = architectura_lang::compile("avx_128_insert_extract.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_128_insert_extract.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_128_insert_extract.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for route in ["VINSERTF128", "VINSERTI128"] {
         let program = unit

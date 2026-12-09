@@ -45,6 +45,7 @@ use architectura::reference::{
     ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, RegisterEnvironment,
 };
 use architectura::x86::decode::{sem_index, IcedX86DecoderWithOptions};
+use architectura::x86::x87_policy::FSTPNCE_CHECKS_STACK_UNDERFLOW_KEY;
 use architectura::x86::{profile_of, regmap, LONG64, PROT32, REAL16, X86_MANIFEST, X86_SEMANTICS};
 use architectura_core::{
     lookup, AddrSpace, BinaryMode, ChoiceContext, ChoiceSpec, CpuMode, DecodeContext,
@@ -698,6 +699,8 @@ impl ChoiceEnvironment for Recording {
                 let mut rng = Rng::new(self.seed ^ key.wrapping_mul(0x2545_f491_4f6c_dd1d));
                 match key {
                     RESERVED_PRECISION_KEY => u128::from(rng.pick(&[0u64, 2, 3])),
+                    // The pinned FSTPNCE trace uses the checked FSTP alias.
+                    FSTPNCE_CHECKS_STACK_UNDERFLOW_KEY => 1,
                     FOP_COMPATIBILITY_KEY
                     | FDP_EXCEPTION_ONLY_KEY
                     | FCS_FDS_DEPRECATED_KEY

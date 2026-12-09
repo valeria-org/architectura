@@ -1,10 +1,13 @@
 language asem 1.0;
 module x86.packed_int_basic;
+import "avx_activation.asem";
 
 // SSE packed integer add/subtract family. Each route is the exact explicit
 // VecBinOp lowering of the former `packed_int!` SemProgram in programs.rs:
 // dst = operand0 OP operand1 over a 128-bit XMM register.
 template packed_int<Op: binop>(elem_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs    = read operand 0 : bits<128>;
     let rhs    = read operand 1 : bits<128>;
     let result = vec_binop Op(lhs, rhs) lanes(elem_bits, lane_count);
@@ -26,6 +29,9 @@ form PADDB_XMM_XMMM128 for PADDB {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_add;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -36,6 +42,9 @@ form PSUBB_XMM_XMMM128 for PSUBB {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_sub;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -46,6 +55,9 @@ form PADDW_XMM_XMMM128 for PADDW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_add;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -56,6 +68,9 @@ form PADDD_XMM_XMMM128 for PADDD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_add;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -66,6 +81,9 @@ form PADDQ_XMM_XMMM128 for PADDQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_add;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -76,6 +94,9 @@ form PSUBW_XMM_XMMM128 for PSUBW {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_sub;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -86,6 +107,9 @@ form PSUBD_XMM_XMMM128 for PSUBD {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_sub;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
@@ -96,6 +120,9 @@ form PSUBQ_XMM_XMMM128 for PSUBQ {
     family legacy;
     modes(16, 32, 64);
     features(sse2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "MXCSR" reg read system : bits<32>;
     lowering alu_sub;
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;

@@ -2,6 +2,9 @@ language asem 1.0;
 module x86.fp16;
 import "avx_packed_fp.asem";
 import "avx512_fp_special.asem";
+import "avx_fma.asem";
+import "fp_binary_special.asem";
+import "fp_sqrt.asem";
 
 // AVX512-FP16 (binary16) routes. Only the forms whose shared single/double
 // templates are already exact at 16-bit lanes instantiate those templates in
@@ -17,11 +20,7 @@ import "avx512_fp_special.asem";
 //    MXCSR's sticky bits are folded only when `suppresses_all_exceptions` is off.
 //  * An element the write mask disables is not computed, so it raises nothing:
 //    each lane's IEEE status is gated by its mask bit before it is accumulated.
-//    A form without `{k}` reads an all-ones write mask. The opaque primitives
-//    that may set MXCSR flags (RNDSCALE, SCALEF)
-//    compute status internally, so they take the write mask as their last
-//    input, role `predicate`: bit j enables element j, and a disabled element
-//    raises nothing.
+//    A form without `{k}` reads an all-ones write mask.
 //  * Negating an FMA product or addend never touches a NaN operand: x86 returns
 //    the (quieted) NaN source with its own sign, so the sign flip is applied
 //    only to non-NaN binary16 encodings (|x| <= 0x7C00), by integer ops that
@@ -70,106 +69,48 @@ fragment fp16_exact_underflow(result: value, status: value, masked: value) -> (c
     let corrected = binop or(status, underflow) : bits<32>;
 }
 
-
-opaque intrinsic vrndscaleph {
-    identity: "x86.vrndscaleph";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Invalid, Underflow, Precision; imm8[2] may select MXCSR.RC.
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
+fragment fp16_conversion_range_masks() -> (overflow_masked, underflow_masked) {
+    static if suppresses_all_exceptions {
+        let overflow_masked = const 1 : bits<1>;
+        let underflow_masked = const 1 : bits<1>;
+    } else {
+        let control = read reg MXCSR : bits<32>;
+        let overflow_masked = control[10:10];
+        let underflow_masked = control[11:11];
+    }
 }
 
-// VRNDSCALEPH/VRNDSCALESH `{sae}` register form: nothing raised, sticky
-// status untouched; imm8[2] = 1 still rounds by MXCSR.RC, hence the read.
-opaque intrinsic vrndscaleph_sae {
-    identity: "x86.vrndscaleph.sae";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: ();
-    outputs: (value defined);
-    registers: (register(MXCSR) : bits<32> read);
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
+fragment fp16_conversion_range_status(source: value, result: value, status: value,
+                                      source_bits: const, source_fraction: const,
+                                      overflow_masked: value, underflow_masked: value) -> (raised) {
+    let (status) = fp16_exact_underflow(result, status, underflow_masked);
+    let tail_mask = const mask(sub(source_fraction, 10)) : bits<source_bits>;
+    let tail = binop and(source, tail_mask) : bits<source_bits>;
+    let exact_significand = cmp eq(tail, (const 0 : bits<source_bits>));
+    let (raised) = simd_overflow_precision(status, overflow_masked, exact_significand);
 }
 
-opaque intrinsic vscalefph {
-    identity: "x86.vscalefph";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, predicate);
-    outputs: (value defined);
-    // Invalid, Underflow, Overflow, Precision, Denormal; rounds by MXCSR.RC.
-    registers: (register(MXCSR) : bits<32> conservative_clobber);
-    memory: none;
-    faults: unknown;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (registers, external, faults, fp_status);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive, missing_fault_detail, missing_flag_detail);
-    };
+// An integer has an exact binary16 significand when at most eleven bits lie
+// between its highest and lowest set bits. The magnitude is unsigned, so
+// negating the most negative signed integer at the input width is valid.
+fragment fp16_integer_overflow_precision(source: value, status: value, overflow_masked: value,
+                                         source_bits: const, unsigned_source: const) -> (raised) {
+    static if unsigned_source {
+        let magnitude = snapshot(source) : bits<source_bits>;
+    } else {
+        let zero = const 0 : bits<source_bits>;
+        let negative = cmp slt(source, zero);
+        let negated = binop sub(zero, source) : bits<source_bits>;
+        let magnitude = select(negative, negated, source);
+    }
+    let leading = unop clz(magnitude) : bits<source_bits>;
+    let trailing = unop ctz(magnitude) : bits<source_bits>;
+    let zero_bits = binop add(leading, trailing) : bits<source_bits>;
+    let required_zero_bits = const sub(source_bits, 11) : bits<source_bits>;
+    let exact_significand = cmp uge(zero_bits, required_zero_bits);
+    let (raised) = simd_overflow_precision(status, overflow_masked, exact_significand);
 }
 
-// VSCALEFPH/VSCALEFSH `{er}`: rounds by the EVEX.RC selector input
-// (`embedded_rounding`: 0 RN, 1 RD, 2 RU, 3 RZ) instead of MXCSR.RC; `{er}`
-// implies SAE, so nothing is raised and the sticky status is untouched. FP16
-// ignores DAZ/FTZ, so this path has no MXCSR dependence at all.
-opaque intrinsic vscalefph_er {
-    identity: "x86.vscalefph.er";
-    revision: 0;
-    reason: architecture_intrinsic;
-    inputs: (value, value, rounding_control);
-    outputs: (value defined);
-    registers: ();
-    memory: none;
-    faults: none;
-    control: fall_through;
-    choices: none;
-    volatile: false;
-    fidelity: {
-        coverage: opaque_dataflow;
-        determinism: deterministic;
-        choice_kinds: (none);
-        facets: (external);
-        approximation: unknown;
-        evidence: (none);
-        reasons: (opaque_primitive);
-    };
-}
 
 opaque intrinsic vrcpph {
     identity: "x86.vrcpph";
@@ -229,9 +170,40 @@ opaque intrinsic vrsqrtph {
     };
 }
 
+// Binary16 uses the unbounded significand to decide Precision when
+// overflow is unmasked. Keep the existing binary16 underflow response.
+fragment fp16_arithmetic_overflow_precision(lhs: value, rhs: value, status: value,
+                                           multiply: const, divide: const) -> (raised) {
+    static if suppresses_all_exceptions {
+        let raised = snapshot(status) : bits<32>;
+    } else {
+        static if multiply {
+            let (corrected) = simd_product_range_precision(lhs, rhs, status, 16, 10);
+        } else {
+            static if divide {
+                let (corrected) = simd_division_range_precision(lhs, rhs, status, 16, 10);
+            } else {
+                let (corrected) = simd_sum_overflow_precision(lhs, rhs, status, 16, 10);
+            }
+        }
+        let overflow = status[2:2];
+        let raised = select(overflow, corrected, status);
+    }
+}
+
+// For a subnormal dividend and a signed zero divisor, the same lane reports
+// Divide-by-Zero before examining the dividend for Denormal.
+fragment fp16_division_precedence(status: value) -> (raised) {
+    let zero_divide = status[1:1];
+    let denormal = const 32 : bits<32>;
+    let without_denormal = binop andnot(status, denormal) : bits<32>;
+    let raised = select(zero_divide, without_denormal, status);
+}
+
 // VADDPH/VSUBPH/VMULPH/VDIVPH: one rounded op per enabled binary16 lane;
 // `{er}` rounds statically (VL512 only) and raises nothing.
-template fp16_arith_packed(is_sub: width, is_mul: width, is_div: width) {
+template fp16_arith_packed(elem_bits: width, mant_bits: width, is_sub: width, is_mul: width, is_div: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
@@ -265,6 +237,7 @@ template fp16_arith_packed(is_sub: width, is_mul: width, is_div: width) {
                         let step = const 0 : bits<32>;
                     } else {
                         let value = fp_binop_ex div(lhs_lane, rhs_lane) : bits<16> round(control_reg MXCSR) status(step);
+                        let (step) = fp16_division_precedence(step);
                     }
                 } else {
                     static if has_embedded_rounding {
@@ -276,6 +249,8 @@ template fp16_arith_packed(is_sub: width, is_mul: width, is_div: width) {
                 }
             }
         }
+        let (step) = fp16_arithmetic_overflow_precision(lhs_lane, rhs_lane, step, is_mul, is_div);
+        let (value, step) = binary_fp_nan_result(lhs_lane, rhs_lane, value, step);
         let (step) = fp16_exact_underflow(value, step, underflow_masked);
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
@@ -287,22 +262,19 @@ template fp16_arith_packed(is_sub: width, is_mul: width, is_div: width) {
     finish fallthrough;
 }
 
-// VSQRTPH.
+// VSQRTPH uses the x86 square-root special values with DAZ disabled.
 template fp16_sqrt_packed() {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
+    let daz_off = const 0 : bits<1>;
     let quiet = const 0 : bits<32>;
     let raised = const 0 : bits<32>;
     let result = const 0 : bits<operand_width(0)>;
     static for lane in 0 .. shr(operand_width(0), 4) {
         let (lane_index, active) = packed_lane_active(write_mask);
         let element = vec_extract(source, lane) : bits<16>;
-        static if has_embedded_rounding {
-            let value = fp_unop_ex sqrt(element) : bits<16> round(embedded);
-            let step = const 0 : bits<32>;
-        } else {
-            let value = fp_unop_ex sqrt(element) : bits<16> round(control_reg MXCSR) status(step);
-        }
+        expand simd_sqrt_element(element, daz_off, 16, 10) -> (value, step);
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, value, lane);
@@ -315,7 +287,8 @@ template fp16_sqrt_packed() {
 
 // VADDSH/VSUBSH/VMULSH/VDIVSH: lane 0 from SRC1/SRC2, DEST[127:16] :=
 // SRC1[127:16]; a masked-off m16 source is not loaded and raises nothing.
-template fp16_arith_scalar(is_sub: width, is_mul: width, is_div: width) {
+template fp16_arith_scalar(elem_bits: width, mant_bits: width, is_sub: width, is_mul: width, is_div: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     let lhs_lane = vec_extract(upper, 0) : bits<16>;
@@ -348,6 +321,7 @@ template fp16_arith_scalar(is_sub: width, is_mul: width, is_div: width) {
                     let step = const 0 : bits<32>;
                 } else {
                     let computed = fp_binop_ex div(lhs_lane, rhs_lane) : bits<16> round(control_reg MXCSR) status(step);
+                    let (step) = fp16_division_precedence(step);
                 }
             } else {
                 static if has_embedded_rounding {
@@ -360,6 +334,8 @@ template fp16_arith_scalar(is_sub: width, is_mul: width, is_div: width) {
         }
     }
     let (underflow_masked) = fp16_underflow_mask();
+    let (step) = fp16_arithmetic_overflow_precision(lhs_lane, rhs_lane, step, is_mul, is_div);
+    let (computed, step) = binary_fp_nan_result(lhs_lane, rhs_lane, computed, step);
     let (step) = fp16_exact_underflow(computed, step, underflow_masked);
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
@@ -383,6 +359,7 @@ template fp16_arith_scalar(is_sub: width, is_mul: width, is_div: width) {
 
 // VSQRTSH.
 template fp16_sqrt_scalar() {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -392,12 +369,8 @@ template fp16_sqrt_scalar() {
         let source_vector = read operand 2 : bits<128>;
         let source = vec_extract(source_vector, 0) : bits<16>;
     }
-    static if has_embedded_rounding {
-        let computed = fp_unop_ex sqrt(source) : bits<16> round(embedded);
-        let step = const 0 : bits<32>;
-    } else {
-        let computed = fp_unop_ex sqrt(source) : bits<16> round(control_reg MXCSR) status(step);
-    }
+    let daz_off = const 0 : bits<1>;
+    expand simd_sqrt_element(source, daz_off, 16, 10) -> (computed, step);
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
     static if has_write_mask {
@@ -420,7 +393,8 @@ template fp16_sqrt_scalar() {
 
 // VCMPPH k1{k2}, src1, src2/m16bcst, imm8: all 32 predicates, including the
 // imm8[4] signalling/quiet flip. A disabled lane writes 0 and raises nothing.
-template fp16_compare_packed() {
+template fp16_compare_packed(elem_bits: width, mant_bits: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(1)>;
     let rhs = read vector operand 2 : lanes(16, shr(operand_width(1), 4));
     let write_mask = read write_mask : bits<64>;
@@ -431,6 +405,7 @@ template fp16_compare_packed() {
         let (lane_index, active) = packed_lane_active(write_mask);
         let lhs_lane = vec_extract(lhs, lane) : bits<16>;
         let rhs_lane = vec_extract(rhs, lane) : bits<16>;
+        let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
         // The three quiet IEEE relations carry the operation's status: invalid for
         // an SNaN, denormal for a subnormal operand. Every VCMPPH predicate is a
         // boolean function of them; the signalling ones add invalid for a QNaN.
@@ -639,7 +614,8 @@ template fp16_compare_packed() {
 }
 
 // VCMPSH k1{k2}, xmm2, xmm3/m16, imm8: bit 0 of k1 only.
-template fp16_compare_scalar() {
+template fp16_compare_scalar(elem_bits: width, mant_bits: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     let lhs_lane = vec_extract(upper, 0) : bits<16>;
@@ -650,8 +626,9 @@ template fp16_compare_scalar() {
         let source_vector = read operand 2 : bits<128>;
         let rhs_lane = vec_extract(source_vector, 0) : bits<16>;
     }
+    let (lhs_lane, rhs_lane) = compare_nan_operands(lhs_lane, rhs_lane);
     // The three quiet IEEE relations carry the operation's status: invalid for
-    // an SNaN, denormal for a subnormal operand. Every VCMPPH predicate is a
+    // an SNaN, denormal for a subnormal operand. Every VCMPSH predicate is a
     // boolean function of them; the signalling ones add invalid for a QNaN.
     let rel_eq = fp_compare oeq(lhs_lane, rhs_lane) : bits<16> status(step_eq);
     let rel_lt = fp_compare olt(lhs_lane, rhs_lane) : bits<16> status(step_lt);
@@ -857,6 +834,7 @@ template fp16_compare_scalar() {
 // VCVTPH2PSX/VCVTPH2PD: exact widening (KL from the destination); an sNaN is
 // still invalid and a subnormal still raises denormal. `{sae}` on VL512.
 template fp16_widen_packed(to_bits: width, log2_to: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), log2_to));
     let write_mask = read write_mask : bits<64>;
     let quiet = const 0 : bits<32>;
@@ -880,6 +858,7 @@ template fp16_widen_packed(to_bits: width, log2_to: width) {
 // Binary32/64 sources honor MXCSR.DAZ (`daz_mant_bits = 23` / `52`); binary16
 // sources and outputs ignore DAZ/FTZ (`daz_mant_bits = 0`).
 template fp16_scalar_convert(from_bits: width, to_bits: width, rounds: width, daz_mant_bits: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -912,8 +891,9 @@ template fp16_scalar_convert(from_bits: width, to_bits: width, rounds: width, da
         }
     }
     static if rounds {
-        let (underflow_masked) = fp16_underflow_mask();
-        let (step) = fp16_exact_underflow(computed, step, underflow_masked);
+        let (overflow_masked, underflow_masked) = fp16_conversion_range_masks();
+        let (step) = fp16_conversion_range_status(source, computed, step, from_bits, daz_mant_bits,
+                                                    overflow_masked, underflow_masked);
     }
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
@@ -934,16 +914,104 @@ template fp16_scalar_convert(from_bits: width, to_bits: width, rounds: width, da
     finish fallthrough;
 }
 
+// Check the exact fused significand for unmasked overflow. Binary16 inputs
+// ignore DAZ, and the conversion to a subnormal result still determines its
+// own underflow and Precision status.
+fragment fp16_fma_overflow_precision(a: value, b: value, addend: value, status: value,
+                                    range_masks: value, magnitude_mask: value, sign_bit: value) -> (raised) {
+    let daz_off = const 0 : bits<1>;
+    expand fma_range_precision(a, b, addend, status, daz_off, range_masks, magnitude_mask, sign_bit, 16, 10, 64) -> (corrected);
+    let overflow = status[2:2];
+    let raised = select(overflow, corrected, status);
+}
+
+fragment fp16_arithmetic_classify(source: bits<16>, magnitude_mask: bits<16>, infinity: bits<16>,
+                                 quiet_bit: bits<16>, zero: bits<16>) -> (magnitude, nan, snan) {
+    let magnitude = binop and(source, magnitude_mask) : bits<16>;
+    let nan = cmp ugt(magnitude, infinity);
+    let quiet_field = binop and(source, quiet_bit) : bits<16>;
+    let quiet_clear = cmp eq(quiet_field, zero);
+    let snan = binop and(nan, quiet_clear) : bits<1>;
+}
+
+fragment fp16_product_class(a_mag: bits<16>, b_mag: bits<16>, infinity: bits<16>,
+                           zero: bits<16>) -> (has_infinity, invalid_product) {
+    let a_inf = cmp eq(a_mag, infinity);
+    let b_inf = cmp eq(b_mag, infinity);
+    let has_infinity = binop or(a_inf, b_inf) : bits<1>;
+    let a_zero = cmp eq(a_mag, zero);
+    let b_zero = cmp eq(b_mag, zero);
+    let has_zero = binop or(a_zero, b_zero) : bits<1>;
+    let invalid_product = binop and(has_infinity, has_zero) : bits<1>;
+}
+
+// Intel SDM Vol. 1 Table 14-17: the first NaN in FMA operand order supplies
+// the payload. Any signaling NaN raises Invalid, even if another NaN wins.
+// A NaN input takes precedence over arithmetic invalid and denormal operands.
+fragment fp16_fma_element(a: bits<16>, b: bits<16>, c: bits<16>, range_masks: value,
+                         underflow_masked: value, magnitude_mask: bits<16>,
+                         infinity: bits<16>, sign_bit: bits<16>,
+                         masks_forced: const) -> (value, step) {
+    let zero = const 0 : bits<16>;
+    let quiet_bit = const 0x0200 : bits<16>;
+    expand fp16_arithmetic_classify(a, magnitude_mask, infinity, quiet_bit, zero) -> (a_mag, a_nan, a_snan);
+    expand fp16_arithmetic_classify(b, magnitude_mask, infinity, quiet_bit, zero) -> (b_mag, b_nan, b_snan);
+    expand fp16_arithmetic_classify(c, magnitude_mask, infinity, quiet_bit, zero) -> (c_mag, c_nan, c_snan);
+    let any_nan = binop or(a_nan, b_nan) : bits<1>;
+    let any_nan = binop or(any_nan, c_nan) : bits<1>;
+    expand fp16_product_class(a_mag, b_mag, infinity, zero) -> (has_infinity, invalid_product);
+    let c_inf = cmp eq(c_mag, infinity);
+    let both_inf = binop and(has_infinity, c_inf) : bits<1>;
+    let signs = binop xor(a, b) : bits<16>;
+    let signs = binop xor(signs, c) : bits<16>;
+    let opposite_signs = cmp slt(signs, zero);
+    let bad_sum = binop and(both_inf, opposite_signs) : bits<1>;
+    let invalid_arithmetic = binop or(invalid_product, bad_sum) : bits<1>;
+    let special = binop or(any_nan, invalid_arithmetic) : bits<1>;
+    let safe_a = select(special, zero, a);
+    let safe_b = select(special, zero, b);
+    let safe_c = select(special, zero, c);
+    static if has_embedded_rounding {
+        let computed = fp_fma_ex(safe_a, safe_b, safe_c) : bits<16> round(embedded);
+        let step = const 0 : bits<32>;
+    } else {
+        let computed = fp_fma_ex(safe_a, safe_b, safe_c) : bits<16> round(control_reg MXCSR) status(step);
+        static if masks_forced {
+        } else {
+            let (step) = fp16_fma_overflow_precision(a, b, c, step, range_masks, magnitude_mask, sign_bit);
+            let (step) = fp16_exact_underflow(computed, step, underflow_masked);
+        }
+        let snan = binop or(a_snan, b_snan) : bits<1>;
+        let snan = binop or(snan, c_snan) : bits<1>;
+        let numeric_invalid = binop andnot(invalid_arithmetic, any_nan) : bits<1>;
+        let invalid = binop or(snan, numeric_invalid) : bits<1>;
+        let special_status = zext(invalid) : bits<32>;
+        let step = select(special, special_status, step);
+    }
+    let nan_source = select(b_nan, b, c);
+    let nan_source = select(a_nan, a, nan_source);
+    let quieted = binop or(nan_source, quiet_bit) : bits<16>;
+    let indefinite = const 0xfe00 : bits<16>;
+    let special_value = select(any_nan, quieted, indefinite);
+    let value = select(special, special_value, computed);
+}
+
 // Packed FP16 FMA family. `is132`/`is213` pick the operand order (neither is
 // 231); `negate_product` is VFNM*, `negate_addend` is VF*MSUB, and
 // `alternating` is VFMADDSUB (`even_subtracts`) / VFMSUBADD. Every lane is one
 // fused multiply-add rounded once.
 template fp16_fma_packed(is132: width, is213: width, negate_product: width, negate_addend: width, alternating: width, even_subtracts: width) {
+    expand avx_require_state(1);
     let dest_vec = read operand 0 : bits<operand_width(0)>;
     let src1_vec = read operand 1 : bits<operand_width(0)>;
     let src2_vec = read vector operand 2 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
     let (underflow_masked) = fp16_underflow_mask();
+    static if has_embedded_rounding {
+        let range_masks = const 0 : bits<32>;
+    } else {
+        expand fma_precision_control() -> (daz_ignored, range_masks);
+    }
     let magnitude_mask = const 32767 : bits<16>;
     let infinity_bits = const 31744 : bits<16>;
     let sign_bit = const 32768 : bits<16>;
@@ -1006,13 +1074,8 @@ template fp16_fma_packed(is132: width, is213: width, negate_product: width, nega
                 let addend = snapshot(c) : bits<16>;
             }
         }
-        static if has_embedded_rounding {
-            let value = fp_fma_ex(multiplicand, b, addend) : bits<16> round(embedded);
-            let step = const 0 : bits<32>;
-        } else {
-            let value = fp_fma_ex(multiplicand, b, addend) : bits<16> round(control_reg MXCSR) status(step);
-        }
-        let (step) = fp16_exact_underflow(value, step, underflow_masked);
+        expand fp16_fma_element(multiplicand, b, addend, range_masks, underflow_masked,
+                                magnitude_mask, infinity_bits, sign_bit, 0) -> (value, step);
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
         let result = vec_insert(result, value, lane);
@@ -1025,6 +1088,7 @@ template fp16_fma_packed(is132: width, is213: width, negate_product: width, nega
 // Scalar FP16 FMA family: lane 0 only, DEST[127:16] is preserved, a
 // masked-off memory SRC3 is not loaded, and a masked-off lane raises nothing.
 template fp16_fma_scalar(is132: width, is213: width, negate_product: width, negate_addend: width) {
+    expand avx_require_state(1);
     let dest_vec = read operand 0 : bits<128>;
     let src1_vec = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
@@ -1076,13 +1140,13 @@ template fp16_fma_scalar(is132: width, is213: width, negate_product: width, nega
         let addend = snapshot(c) : bits<16>;
     }
     static if has_embedded_rounding {
-        let value = fp_fma_ex(multiplicand, b, addend) : bits<16> round(embedded);
-        let step = const 0 : bits<32>;
+        let range_masks = const 0 : bits<32>;
     } else {
-        let value = fp_fma_ex(multiplicand, b, addend) : bits<16> round(control_reg MXCSR) status(step);
+        expand fma_precision_control() -> (daz_ignored, range_masks);
     }
     let (underflow_masked) = fp16_underflow_mask();
-    let (step) = fp16_exact_underflow(value, step, underflow_masked);
+    expand fp16_fma_element(multiplicand, b, addend, range_masks, underflow_masked,
+                            magnitude_mask, infinity_bits, sign_bit, 0) -> (value, step);
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
     static if mask_zeroing {
@@ -1097,17 +1161,91 @@ template fp16_fma_scalar(is132: width, is213: width, negate_product: width, nega
     finish fallthrough;
 }
 
-// VFMULCPH/VFCMULCPH (accumulate = 0) and VFMADDCPH/VFCMADDCPH (accumulate
-// = 1) over complex pairs: fp16[2i] is the real part, fp16[2i+1] the
-// imaginary part. "Rounding is performed at every FMA (fused multiply and add)
-// boundary": tmp is a rounded product (or a rounded FMA into DEST), and each
-// result element is one more FMA into tmp, exactly as the SDM pseudocode
-// orders them. Masking and broadcast are on 32-bit pairs. Intel specifies
-// masked exception responses for every stage, regardless of MXCSR's masks.
-// The active pairs still set sticky status unless the encoding requests SAE.
-template fp16_complex_packed(conjugate: width, accumulate: width) {
-    // "#UD If (dest_reg == src1_reg) or (dest_reg == src2_reg)": the result
-    // pairs are produced from partially written sources otherwise.
+// The non-accumulating complex instructions round an ordinary multiply
+// before the fused stage. Its signed-zero result must feed that stage unchanged.
+fragment fp16_complex_multiply(a: bits<16>, b: bits<16>, magnitude_mask: bits<16>,
+                              infinity: bits<16>) -> (value, raised) {
+    let zero = const 0 : bits<16>;
+    let quiet_bit = const 0x0200 : bits<16>;
+    expand fp16_arithmetic_classify(a, magnitude_mask, infinity, quiet_bit, zero) -> (a_mag, a_nan, a_snan);
+    expand fp16_arithmetic_classify(b, magnitude_mask, infinity, quiet_bit, zero) -> (b_mag, b_nan, b_snan);
+    let any_nan = binop or(a_nan, b_nan) : bits<1>;
+    expand fp16_product_class(a_mag, b_mag, infinity, zero) -> (has_infinity, invalid_product);
+    let special = binop or(any_nan, invalid_product) : bits<1>;
+    let safe_a = select(special, zero, a);
+    let safe_b = select(special, zero, b);
+    static if has_embedded_rounding {
+        let computed = fp_binop_ex mul(safe_a, safe_b) : bits<16> round(embedded);
+        let raised = const 0 : bits<32>;
+    } else {
+        let computed = fp_binop_ex mul(safe_a, safe_b) : bits<16> round(control_reg MXCSR) status(step);
+        let snan = binop or(a_snan, b_snan) : bits<1>;
+        let invalid = binop or(invalid_product, snan) : bits<1>;
+        let special_status = zext(invalid) : bits<32>;
+        let raised = select(special, special_status, step);
+    }
+    let nan_source = select(a_nan, a, b);
+    let quieted = binop or(nan_source, quiet_bit) : bits<16>;
+    let indefinite = const 0xfe00 : bits<16>;
+    let special_value = select(any_nan, quieted, indefinite);
+    let value = select(special, special_value, computed);
+}
+
+// Intel SDM Vol. 2C, VF[,C]MADDCPH/CSH and VF[,C]MULCPH/CSH.
+// Each stage rounds with exception masks forced on. Both half elements
+// contribute status to their complex pair before the pair's writemask applies.
+fragment fp16_complex_pair(conjugate: const, accumulate: const,
+                          src1: bits<32>, src2: bits<32>, dest: bits<32>)
+    -> (result, raised) {
+    let magnitude_mask = const 0x7fff : bits<16>;
+    let infinity = const 0x7c00 : bits<16>;
+    let sign_bit = const 0x8000 : bits<16>;
+    let range_masks = const 0x0c : bits<32>;
+    let underflow_masked = const 1 : bits<1>;
+    let src1_re = vec_extract(src1, 0) : bits<16>;
+    let src1_im = vec_extract(src1, 1) : bits<16>;
+    let src2_re = vec_extract(src2, 0) : bits<16>;
+    let src2_im = vec_extract(src2, 1) : bits<16>;
+    static if accumulate {
+        let dest_re = vec_extract(dest, 0) : bits<16>;
+        let dest_im = vec_extract(dest, 1) : bits<16>;
+        expand fp16_fma_element(src1_re, src2_re, dest_re, range_masks, underflow_masked,
+                                magnitude_mask, infinity, sign_bit, 1) -> (partial_re, partial_re_status);
+        expand fp16_fma_element(src1_im, src2_re, dest_im, range_masks, underflow_masked,
+                                magnitude_mask, infinity, sign_bit, 1) -> (partial_im, partial_im_status);
+    } else {
+        expand fp16_complex_multiply(src1_re, src2_re, magnitude_mask, infinity) -> (partial_re, partial_re_status);
+        expand fp16_complex_multiply(src1_im, src2_re, magnitude_mask, infinity) -> (partial_im, partial_im_status);
+    }
+    static if conjugate {
+        // SRC1 * conj(SRC2): tmp.re + im1*im2, tmp.im - re1*im2.
+        let product_re = snapshot(src1_im) : bits<16>;
+        let magnitude = binop and(src1_re, magnitude_mask) : bits<16>;
+        let is_nan = cmp ugt(magnitude, infinity);
+        let flipped = binop xor(src1_re, sign_bit) : bits<16>;
+        let product_im = select(is_nan, src1_re, flipped);
+    } else {
+        // SRC1 * SRC2: tmp.re - im1*im2, tmp.im + re1*im2.
+        let magnitude = binop and(src1_im, magnitude_mask) : bits<16>;
+        let is_nan = cmp ugt(magnitude, infinity);
+        let flipped = binop xor(src1_im, sign_bit) : bits<16>;
+        let product_re = select(is_nan, src1_im, flipped);
+        let product_im = snapshot(src1_re) : bits<16>;
+    }
+    expand fp16_fma_element(product_re, src2_im, partial_re, range_masks, underflow_masked,
+                            magnitude_mask, infinity, sign_bit, 1) -> (result_re, result_re_status);
+    expand fp16_fma_element(product_im, src2_im, partial_im, range_masks, underflow_masked,
+                            magnitude_mask, infinity, sign_bit, 1) -> (result_im, result_im_status);
+    let result = const 0 : bits<32>;
+    let result = vec_insert(result, result_re, 0);
+    let result = vec_insert(result, result_im, 1);
+    let partial_status = binop or(partial_re_status, partial_im_status) : bits<32>;
+    let result_status = binop or(result_re_status, result_im_status) : bits<32>;
+    let raised = binop or(partial_status, result_status) : bits<32>;
+}
+
+fragment fp16_require_complex_operands() {
+    // The destination may be an accumulator, but must differ from each source register.
     let dest_id = const operand_reg_num(0) : bits<32>;
     let src1_id = const operand_reg_num(1) : bits<32>;
     let overlaps = cmp eq(dest_id, src1_id);
@@ -1117,16 +1255,17 @@ template fp16_complex_packed(conjugate: width, accumulate: width) {
         let overlaps = binop or(overlaps, overlaps_src2) : bits<1>;
     }
     fault COMPLEX_OPERAND_OVERLAP when overlaps;
+}
+
+template fp16_complex_packed(conjugate: width, accumulate: width) {
+    expand fp16_require_complex_operands();
+    expand avx_require_state(1);
     static if accumulate {
         let dest_vec = read operand 0 : bits<operand_width(0)>;
     }
     let src1_vec = read operand 1 : bits<operand_width(0)>;
     let src2_vec = read vector operand 2 : lanes(32, shr(operand_width(0), 5));
     let write_mask = read write_mask : bits<64>;
-    let magnitude_mask = const 32767 : bits<16>;
-    let infinity_bits = const 31744 : bits<16>;
-    let sign_bit = const 32768 : bits<16>;
-    let pair_shift = const 16 : bits<32>;
     let quiet = const 0 : bits<32>;
     let raised = const 0 : bits<32>;
     let result = const 0 : bits<operand_width(0)>;
@@ -1134,102 +1273,26 @@ template fp16_complex_packed(conjugate: width, accumulate: width) {
         let (lane_index, active) = packed_lane_active(write_mask);
         let src1_pair = vec_extract(src1_vec, lane) : bits<32>;
         let src2_pair = vec_extract(src2_vec, lane) : bits<32>;
-        let src1_re = trunc(src1_pair) : bits<16>;
-        let src1_pair_high = binop lshr(src1_pair, pair_shift) : bits<32>;
-        let src1_im = trunc(src1_pair_high) : bits<16>;
-        let src2_re = trunc(src2_pair) : bits<16>;
-        let src2_pair_high = binop lshr(src2_pair, pair_shift) : bits<32>;
-        let src2_im = trunc(src2_pair_high) : bits<16>;
-        // tmp := [DEST +] SRC1 * re(SRC2), one rounding per FMA/multiply boundary.
         static if accumulate {
             let dest_pair = vec_extract(dest_vec, lane) : bits<32>;
-            let acc_re = trunc(dest_pair) : bits<16>;
-            let dest_pair_high = binop lshr(dest_pair, pair_shift) : bits<32>;
-            let acc_im = trunc(dest_pair_high) : bits<16>;
-            static if has_embedded_rounding {
-                let partial_re = fp_fma_ex(src1_re, src2_re, acc_re) : bits<16> round(embedded);
-                let step_partial_re = const 0 : bits<32>;
-            } else {
-                let partial_re = fp_fma_ex(src1_re, src2_re, acc_re) : bits<16> round(control_reg MXCSR) status(step_partial_re);
-            }
-            static if has_embedded_rounding {
-                let partial_im = fp_fma_ex(src1_im, src2_re, acc_im) : bits<16> round(embedded);
-                let step_partial_im = const 0 : bits<32>;
-            } else {
-                let partial_im = fp_fma_ex(src1_im, src2_re, acc_im) : bits<16> round(control_reg MXCSR) status(step_partial_im);
-            }
         } else {
-            static if has_embedded_rounding {
-                let partial_re = fp_binop_ex mul(src1_re, src2_re) : bits<16> round(embedded);
-                let step_partial_re = const 0 : bits<32>;
-            } else {
-                let partial_re = fp_binop_ex mul(src1_re, src2_re) : bits<16> round(control_reg MXCSR) status(step_partial_re);
-            }
-            static if has_embedded_rounding {
-                let partial_im = fp_binop_ex mul(src1_im, src2_re) : bits<16> round(embedded);
-                let step_partial_im = const 0 : bits<32>;
-            } else {
-                let partial_im = fp_binop_ex mul(src1_im, src2_re) : bits<16> round(control_reg MXCSR) status(step_partial_im);
-            }
+            let dest_pair = const 0 : bits<32>;
         }
-        static if conjugate {
-            // SRC1 * conj(SRC2): re := tmp.re + im1*im2, im := tmp.im - re1*im2.
-            let product_re = snapshot(src1_im) : bits<16>;
-            let src1_re_magnitude = binop and(src1_re, magnitude_mask) : bits<16>;
-            let src1_re_is_nan = cmp ugt(src1_re_magnitude, infinity_bits);
-            let src1_re_flipped = binop xor(src1_re, sign_bit) : bits<16>;
-            let product_im = select(src1_re_is_nan, src1_re, src1_re_flipped);
-        } else {
-            // SRC1 * SRC2: re := tmp.re - im1*im2, im := tmp.im + re1*im2.
-            let src1_im_magnitude = binop and(src1_im, magnitude_mask) : bits<16>;
-            let src1_im_is_nan = cmp ugt(src1_im_magnitude, infinity_bits);
-            let src1_im_flipped = binop xor(src1_im, sign_bit) : bits<16>;
-            let product_re = select(src1_im_is_nan, src1_im, src1_im_flipped);
-            let product_im = snapshot(src1_re) : bits<16>;
-        }
-        static if has_embedded_rounding {
-            let result_re = fp_fma_ex(product_re, src2_im, partial_re) : bits<16> round(embedded);
-            let step_result_re = const 0 : bits<32>;
-        } else {
-            let result_re = fp_fma_ex(product_re, src2_im, partial_re) : bits<16> round(control_reg MXCSR) status(step_result_re);
-        }
-        static if has_embedded_rounding {
-            let result_im = fp_fma_ex(product_im, src2_im, partial_im) : bits<16> round(embedded);
-            let step_result_im = const 0 : bits<32>;
-        } else {
-            let result_im = fp_fma_ex(product_im, src2_im, partial_im) : bits<16> round(control_reg MXCSR) status(step_result_im);
-        }
-        let step = binop or(step_partial_re, step_partial_im) : bits<32>;
-        let step = binop or(step, step_result_re) : bits<32>;
-        let step = binop or(step, step_result_im) : bits<32>;
-        let result_re_wide = zext(result_re) : bits<32>;
-        let result_im_wide = zext(result_im) : bits<32>;
-        let result_im_wide = binop shl(result_im_wide, pair_shift) : bits<32>;
-        let result_pair = binop or(result_re_wide, result_im_wide) : bits<32>;
+        expand fp16_complex_pair(conjugate, accumulate, src1_pair, src2_pair, dest_pair) -> (pair, step);
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
-        let result = vec_insert(result, result_pair, lane);
+        let result = vec_insert(result, pair, lane);
     }
     write masked operand 0 <- result lanes(32, shr(operand_width(0), 5));
     expand fold_status_unless_sae(raised);
     finish fallthrough;
 }
 
-// VFMULCSH/VFCMULCSH/VFMADDCSH/VFCMADDCSH: the low complex pair only,
-// DEST[127:32] := SRC1[127:32]; a masked-off pair keeps DEST[31:0] or zeroes
-// it, and a masked-off m32 source is not loaded.
+// A masked-off scalar pair suppresses the m32 read and preserves or zeros
+// the low destination pair. The upper XMM lanes always come from SRC1.
 template fp16_complex_scalar(conjugate: width, accumulate: width) {
-    // "#UD If (dest_reg == src1_reg) or (dest_reg == src2_reg)": the result
-    // pairs are produced from partially written sources otherwise.
-    let dest_id = const operand_reg_num(0) : bits<32>;
-    let src1_id = const operand_reg_num(1) : bits<32>;
-    let overlaps = cmp eq(dest_id, src1_id);
-    static if operand_is_register(2) {
-        let src2_id = const operand_reg_num(2) : bits<32>;
-        let overlaps_src2 = cmp eq(dest_id, src2_id);
-        let overlaps = binop or(overlaps, overlaps_src2) : bits<1>;
-    }
-    fault COMPLEX_OPERAND_OVERLAP when overlaps;
+    expand fp16_require_complex_operands();
+    expand avx_require_state(1);
     let src1_vec = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -1239,84 +1302,14 @@ template fp16_complex_scalar(conjugate: width, accumulate: width) {
         let src2_vec = read operand 2 : bits<128>;
         let src2_pair = vec_extract(src2_vec, 0) : bits<32>;
     }
-    let magnitude_mask = const 32767 : bits<16>;
-    let infinity_bits = const 31744 : bits<16>;
-    let sign_bit = const 32768 : bits<16>;
-    let pair_shift = const 16 : bits<32>;
     let src1_pair = vec_extract(src1_vec, 0) : bits<32>;
-    let src1_re = trunc(src1_pair) : bits<16>;
-    let src1_pair_high = binop lshr(src1_pair, pair_shift) : bits<32>;
-    let src1_im = trunc(src1_pair_high) : bits<16>;
-    let src2_re = trunc(src2_pair) : bits<16>;
-    let src2_pair_high = binop lshr(src2_pair, pair_shift) : bits<32>;
-    let src2_im = trunc(src2_pair_high) : bits<16>;
-    // tmp := [DEST +] SRC1 * re(SRC2), one rounding per FMA/multiply boundary.
     static if accumulate {
         let dest_vec = read operand 0 : bits<128>;
         let dest_pair = vec_extract(dest_vec, 0) : bits<32>;
-        let acc_re = trunc(dest_pair) : bits<16>;
-        let dest_pair_high = binop lshr(dest_pair, pair_shift) : bits<32>;
-        let acc_im = trunc(dest_pair_high) : bits<16>;
-        static if has_embedded_rounding {
-            let partial_re = fp_fma_ex(src1_re, src2_re, acc_re) : bits<16> round(embedded);
-            let step_partial_re = const 0 : bits<32>;
-        } else {
-            let partial_re = fp_fma_ex(src1_re, src2_re, acc_re) : bits<16> round(control_reg MXCSR) status(step_partial_re);
-        }
-        static if has_embedded_rounding {
-            let partial_im = fp_fma_ex(src1_im, src2_re, acc_im) : bits<16> round(embedded);
-            let step_partial_im = const 0 : bits<32>;
-        } else {
-            let partial_im = fp_fma_ex(src1_im, src2_re, acc_im) : bits<16> round(control_reg MXCSR) status(step_partial_im);
-        }
     } else {
-        static if has_embedded_rounding {
-            let partial_re = fp_binop_ex mul(src1_re, src2_re) : bits<16> round(embedded);
-            let step_partial_re = const 0 : bits<32>;
-        } else {
-            let partial_re = fp_binop_ex mul(src1_re, src2_re) : bits<16> round(control_reg MXCSR) status(step_partial_re);
-        }
-        static if has_embedded_rounding {
-            let partial_im = fp_binop_ex mul(src1_im, src2_re) : bits<16> round(embedded);
-            let step_partial_im = const 0 : bits<32>;
-        } else {
-            let partial_im = fp_binop_ex mul(src1_im, src2_re) : bits<16> round(control_reg MXCSR) status(step_partial_im);
-        }
+        let dest_pair = const 0 : bits<32>;
     }
-    static if conjugate {
-        // SRC1 * conj(SRC2): re := tmp.re + im1*im2, im := tmp.im - re1*im2.
-        let product_re = snapshot(src1_im) : bits<16>;
-        let src1_re_magnitude = binop and(src1_re, magnitude_mask) : bits<16>;
-        let src1_re_is_nan = cmp ugt(src1_re_magnitude, infinity_bits);
-        let src1_re_flipped = binop xor(src1_re, sign_bit) : bits<16>;
-        let product_im = select(src1_re_is_nan, src1_re, src1_re_flipped);
-    } else {
-        // SRC1 * SRC2: re := tmp.re - im1*im2, im := tmp.im + re1*im2.
-        let src1_im_magnitude = binop and(src1_im, magnitude_mask) : bits<16>;
-        let src1_im_is_nan = cmp ugt(src1_im_magnitude, infinity_bits);
-        let src1_im_flipped = binop xor(src1_im, sign_bit) : bits<16>;
-        let product_re = select(src1_im_is_nan, src1_im, src1_im_flipped);
-        let product_im = snapshot(src1_re) : bits<16>;
-    }
-    static if has_embedded_rounding {
-        let result_re = fp_fma_ex(product_re, src2_im, partial_re) : bits<16> round(embedded);
-        let step_result_re = const 0 : bits<32>;
-    } else {
-        let result_re = fp_fma_ex(product_re, src2_im, partial_re) : bits<16> round(control_reg MXCSR) status(step_result_re);
-    }
-    static if has_embedded_rounding {
-        let result_im = fp_fma_ex(product_im, src2_im, partial_im) : bits<16> round(embedded);
-        let step_result_im = const 0 : bits<32>;
-    } else {
-        let result_im = fp_fma_ex(product_im, src2_im, partial_im) : bits<16> round(control_reg MXCSR) status(step_result_im);
-    }
-    let step = binop or(step_partial_re, step_partial_im) : bits<32>;
-    let step = binop or(step, step_result_re) : bits<32>;
-    let step = binop or(step, step_result_im) : bits<32>;
-    let result_re_wide = zext(result_re) : bits<32>;
-    let result_im_wide = zext(result_im) : bits<32>;
-    let result_im_wide = binop shl(result_im_wide, pair_shift) : bits<32>;
-    let result_pair = binop or(result_re_wide, result_im_wide) : bits<32>;
+    expand fp16_complex_pair(conjugate, accumulate, src1_pair, src2_pair, dest_pair) -> (pair, step);
     let quiet = const 0 : bits<32>;
     let raised = select(active, step, quiet);
     static if has_write_mask {
@@ -1326,9 +1319,9 @@ template fp16_complex_scalar(conjugate: width, accumulate: width) {
             let old_dest = read operand 0 : bits<128>;
             let fallback = vec_extract(old_dest, 0) : bits<32>;
         }
-        let selected = select(active, result_pair, fallback);
+        let selected = select(active, pair, fallback);
     } else {
-        let selected = snapshot(result_pair) : bits<32>;
+        let selected = snapshot(pair) : bits<32>;
     }
     let merged = vec_insert(src1_vec, selected, 0);
     write operand 0 <- merged;
@@ -1339,6 +1332,7 @@ template fp16_complex_scalar(conjugate: width, accumulate: width) {
 // VMINPH/VMAXPH. The result is one input verbatim, so `{sae}` only suppresses
 // the status fold; there is nothing to round.
 template fp16_minmax_packed(is_max: width) {
+    expand avx_require_state(1);
     let lhs = read operand 1 : bits<operand_width(0)>;
     let rhs = read vector operand 2 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
@@ -1372,6 +1366,7 @@ template fp16_minmax_packed(is_max: width) {
 
 // VMINSH/VMAXSH: lane 0 from SRC1/SRC2, DEST[127:16] := SRC1[127:16].
 template fp16_minmax_scalar(is_max: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     let lhs_lane = vec_extract(upper, 0) : bits<16>;
@@ -1539,6 +1534,7 @@ fragment fp16_getmant(source: value, immediate: value) -> (computed, raised) {
 }
 
 template packed_fp16_extract(mantissa: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
     let no_flags = const 0 : bits<32>;
@@ -1563,6 +1559,7 @@ template packed_fp16_extract(mantissa: width) {
 }
 
 template scalar_fp16_extract(mantissa: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -1597,48 +1594,48 @@ template scalar_fp16_extract(mantissa: width) {
     finish fallthrough;
 }
 
-template packed_vrcpph() {
-    let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
-    opaque (result) = vrcpph(source) : bits<operand_width(0)>;
-    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    finish fallthrough;
+// Bochs evaluates the RCP14/RSQRT14 interpolant with a normalized FP16
+// significand. Widening to FP32 exactly gives the same significand, exponent
+// parity, and table row. Bochs rounds its 16 fraction bits to FP16 with ties
+// away from zero. The same narrowing also handles reciprocal subnormals.
+fragment fp16_bochs_reciprocal(source: value, square_root: const) -> (computed) {
+    let subject = fp_convert_ex(source) from bits<16> to bits<32> round(static nearest);
+    let off = const 0 : bits<1>;
+    static if square_root {
+        expand rsqrt14_constants() -> (zero, one, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, exp_width, shift_mask, step_mask, step_bias, keep_shift, keep_mask, fraction_shift, byte_shift, word_shift, rsqrt_row_shift, rsqrt_step_shift, hi_scale, bias_value, half_bits, one_bits, default_nan);
+        let approx = rsqrt14_element(subject, sign_bit, magnitude_mask, hidden, off, mant_shift, mant_mask, zero, exp_width, shift_mask, one, bias_value, rsqrt_row_shift, rsqrt_step_shift, step_mask, byte_shift, word_shift, hi_scale, step_bias, keep_shift, keep_mask, fraction_shift, half_bits, one_bits, infinity, default_nan, quiet_bit);
+    } else {
+        expand rcp14_constants() -> (zero, one, sign_bit, magnitude_mask, mant_shift, mant_mask, hidden, infinity, quiet_bit, exp_width, shift_mask, step_mask, step_bias, keep_shift, keep_mask, fraction_shift, byte_shift, word_shift, rcp_row_shift, rcp_step_shift, hi_scale, twice_bias, twice_bias_less_one, small_subnormal);
+        let approx = rcp14_element(subject, sign_bit, magnitude_mask, mant_shift, mant_mask, zero, exp_width, shift_mask, one, rcp_row_shift, rcp_step_shift, step_mask, byte_shift, word_shift, hi_scale, step_bias, keep_shift, keep_mask, fraction_shift, twice_bias, twice_bias_less_one, hidden, off, small_subnormal, off, infinity, quiet_bit);
+    }
+    let computed = fp_convert_ex(approx) from bits<32> to bits<16> round(static nearest_away);
 }
 
-template scalar_vrcpsh() {
-    let upper = read operand 1 : bits<128>;
-    let (write_mask, active) = scalar_active();
-    static if operand_is_memory(2) {
-        let source_address = effective_address operand 2;
-        let source = load_cond(source_address, active) : bits<16>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let source = vec_extract(source_vector, 0) : bits<16>;
-    }
-    opaque (computed) = vrcpph(source) : bits<16>;
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<16>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<16>;
+template packed_fp16_reciprocal(square_root: width, bochs: width, elem_bits: width,
+                                mant_bits: width, exp_bits: width, bias: width) {
+    expand avx_require_state(1);
+    let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
+    static if bochs {
+        let result = const 0 : bits<operand_width(0)>;
+        static for lane in 0 .. shr(operand_width(0), 4) {
+            let element = vec_extract(source, lane) : bits<16>;
+            let (computed) = fp16_bochs_reciprocal(element, square_root);
+            let result = vec_insert(result, computed, lane);
         }
-        let selected = select(active, computed, fallback);
     } else {
-        let selected = snapshot(computed) : bits<16>;
+        static if square_root {
+            opaque (result) = vrsqrtph(source) : bits<operand_width(0)>;
+        } else {
+            opaque (result) = vrcpph(source) : bits<operand_width(0)>;
+        }
     }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template packed_vrsqrtph() {
-    let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
-    opaque (result) = vrsqrtph(source) : bits<operand_width(0)>;
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
     finish fallthrough;
 }
 
-template scalar_vrsqrtsh() {
+template scalar_fp16_reciprocal(square_root: width, bochs: width, elem_bits: width,
+                                mant_bits: width, exp_bits: width, bias: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -1648,7 +1645,15 @@ template scalar_vrsqrtsh() {
         let source_vector = read operand 2 : bits<128>;
         let source = vec_extract(source_vector, 0) : bits<16>;
     }
-    opaque (computed) = vrsqrtph(source) : bits<16>;
+    static if bochs {
+        let (computed) = fp16_bochs_reciprocal(source, square_root);
+    } else {
+        static if square_root {
+            opaque (computed) = vrsqrtph(source) : bits<16>;
+        } else {
+            opaque (computed) = vrcpph(source) : bits<16>;
+        }
+    }
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<16>;
@@ -1700,7 +1705,10 @@ fragment fp16_round_tiny(magnitude: value, sign: value, quantum_exponent: value,
     let rounded = binop or(rounded, sign) : bits<16>;
 }
 
-fragment fp16_reduce(source: value, quantum_exponent: value, rounding: value, spe: value) -> (computed, raised) {
+// Round to the binary16 grid without intermediate overflow. The caller
+// handles Precision after the subnormal correction.
+fragment fp16_round_scaled(source: value, quantum_exponent: value, rounding: value)
+                           -> (rounded, round_status, magnitude) {
     let daz_off = const 0 : bits<1>;
     let spe_on = const 1 : bits<1>;
     let (rounded, round_status) = rndscale_lane(source, quantum_exponent, rounding, daz_off, spe_on);
@@ -1714,7 +1722,11 @@ fragment fp16_reduce(source: value, quantum_exponent: value, rounding: value, sp
     let round_tiny = binop and(subnormal, small_quantum) : bits<1>;
     let (tiny_rounded) = fp16_round_tiny(magnitude, sign, quantum_exponent, rounding);
     let rounded = select(round_tiny, tiny_rounded, rounded);
+}
 
+fragment fp16_reduce(source: value, quantum_exponent: value, rounding: value, spe: value) -> (computed, raised) {
+    let (rounded, round_status, magnitude) = fp16_round_scaled(source, quantum_exponent, rounding);
+    let sign_bit = const 0x8000 : bits<16>;
     let infinity = const 0x7c00 : bits<16>;
     let finite = cmp ult(magnitude, infinity);
     let is_nan = cmp ugt(magnitude, infinity);
@@ -1749,6 +1761,7 @@ fragment fp16_reduce(source: value, quantum_exponent: value, rounding: value, sp
 }
 
 template packed_vreduceph(elem_bits: width, fraction_bits: width, exponent_bias: width, immediate_operand: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
     let immediate = const imm_of_operand(2) : bits<8>;
     let (quantum_exponent, rounding, daz_ignored, spe) = rndscale_control(immediate);
@@ -1770,6 +1783,7 @@ template packed_vreduceph(elem_bits: width, fraction_bits: width, exponent_bias:
 }
 
 template scalar_vreducesh(elem_bits: width, fraction_bits: width, exponent_bias: width, immediate_operand: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -1801,20 +1815,47 @@ template scalar_vreducesh(elem_bits: width, fraction_bits: width, exponent_bias:
     finish fallthrough;
 }
 
-template packed_vrndscaleph() {
+// Intel SDM Vol. 2C VRNDSCALEPH/SH. Rounding the scaled input to an integer
+// can signal Precision. Inverse scaling that integer is exact, including
+// the nonzero subnormal result possible at M=15. It can therefore signal
+// Underflow when UM is clear, even with SPE set. Bochs omits that UE case.
+fragment fp16_rndscale(source: value, quantum_exponent: value, rounding: value,
+                        spe: value, underflow_masked: value) -> (computed, raised) {
+    let (computed, round_status, magnitude) = fp16_round_scaled(source, quantum_exponent, rounding);
+    let finite = cmp ult(magnitude, (const 0x7c00 : bits<16>));
+    let changed = cmp ne(computed, source);
+    let inexact = binop and(finite, changed) : bits<1>;
+    let report_precision = binop andnot(inexact, spe) : bits<1>;
+    let precision = select(report_precision, (const 16 : bits<32>), (const 0 : bits<32>));
+    let status = binop or(round_status, precision) : bits<32>;
+    let (raised) = fp16_exact_underflow(computed, status, underflow_masked);
+}
+
+template packed_vrndscaleph(elem_bits: width, fraction_bits: width, exponent_bias: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
     let immediate = const imm_of_operand(2) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (result) = vrndscaleph_sae(source, immediate) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vrndscaleph(source, immediate, write_mask) : bits<operand_width(0)>;
+    let (quantum_exponent, rounding, daz_ignored, spe) = rndscale_control(immediate);
+    let (underflow_masked) = fp16_underflow_mask();
+    let write_mask = read write_mask : bits<64>;
+    let no_flags = const 0 : bits<32>;
+    let raised = const 0 : bits<32>;
+    let result = const 0 : bits<operand_width(0)>;
+    static for lane in 0 .. shr(operand_width(0), 4) {
+        let element = vec_extract(source, lane) : bits<16>;
+        let (computed, step) = fp16_rndscale(element, quantum_exponent, rounding, spe, underflow_masked);
+        let (lane_index, active) = packed_lane_active(write_mask);
+        let step = select(active, step, no_flags);
+        let raised = binop or(raised, step) : bits<32>;
+        let result = vec_insert(result, computed, lane);
     }
+    expand complete_mxcsr_status(raised);
     write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
     finish fallthrough;
 }
 
-template scalar_vrndscalesh() {
+template scalar_vrndscalesh(elem_bits: width, fraction_bits: width, exponent_bias: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(2) {
@@ -1825,58 +1866,11 @@ template scalar_vrndscalesh() {
         let source = vec_extract(source_vector, 0) : bits<16>;
     }
     let immediate = const imm_of_operand(3) : bits<8>;
-    static if suppresses_all_exceptions {
-        opaque (computed) = vrndscaleph_sae(source, immediate) : bits<16>;
-    } else {
-        opaque (computed) = vrndscaleph(source, immediate, write_mask) : bits<16>;
-    }
-    static if has_write_mask {
-        static if mask_zeroing {
-            let fallback = const 0 : bits<16>;
-        } else {
-            let old = read operand 0 : bits<128>;
-            let fallback = vec_extract(old, 0) : bits<16>;
-        }
-        let selected = select(active, computed, fallback);
-    } else {
-        let selected = snapshot(computed) : bits<16>;
-    }
-    let result = vec_insert(upper, selected, 0);
-    write operand 0 <- result;
-    finish fallthrough;
-}
-
-template packed_vscalefph() {
-    let lhs = read operand 1 : bits<operand_width(0)>;
-    let rhs = read vector operand 2 : lanes(16, shr(operand_width(0), 4));
-    static if has_embedded_rounding {
-        let rounding = const embedded_rounding : bits<8>;
-        opaque (result) = vscalefph_er(lhs, rhs, rounding) : bits<operand_width(0)>;
-    } else {
-        let write_mask = read write_mask : bits<64>;
-        opaque (result) = vscalefph(lhs, rhs, write_mask) : bits<operand_width(0)>;
-    }
-    write masked operand 0 <- result lanes(16, shr(operand_width(0), 4));
-    finish fallthrough;
-}
-
-template scalar_vscalefsh() {
-    let upper = read operand 1 : bits<128>;
-    let (write_mask, active) = scalar_active();
-    let lhs = vec_extract(upper, 0) : bits<16>;
-    static if operand_is_memory(2) {
-        let source_address = effective_address operand 2;
-        let rhs = load_cond(source_address, active) : bits<16>;
-    } else {
-        let source_vector = read operand 2 : bits<128>;
-        let rhs = vec_extract(source_vector, 0) : bits<16>;
-    }
-    static if has_embedded_rounding {
-        let rounding = const embedded_rounding : bits<8>;
-        opaque (computed) = vscalefph_er(lhs, rhs, rounding) : bits<16>;
-    } else {
-        opaque (computed) = vscalefph(lhs, rhs, write_mask) : bits<16>;
-    }
+    let (quantum_exponent, rounding, daz_ignored, spe) = rndscale_control(immediate);
+    let (underflow_masked) = fp16_underflow_mask();
+    let (computed, step) = fp16_rndscale(source, quantum_exponent, rounding, spe, underflow_masked);
+    let raised = select(active, step, (const 0 : bits<32>));
+    expand complete_mxcsr_status(raised);
     static if has_write_mask {
         static if mask_zeroing {
             let fallback = const 0 : bits<16>;
@@ -1897,6 +1891,7 @@ template scalar_vscalefsh() {
 // element width, so the vector length is a route parameter (`vl_bits`); the
 // k destination is zeroing-only.
 template packed_vfpclassph(vl_bits: width, elem_bits: width, fraction_bits: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(vl_bits, 4));
     let immediate = const imm_of_operand(2) : bits<8>;
     let daz_off = const 0 : bits<1>;
@@ -1916,6 +1911,7 @@ template packed_vfpclassph(vl_bits: width, elem_bits: width, fraction_bits: widt
 }
 
 template scalar_vfpclasssh(elem_bits: width, fraction_bits: width) {
+    expand avx_require_state(1);
     let (write_mask, active) = scalar_active();
     static if operand_is_memory(1) {
         let source_address = effective_address operand 1;
@@ -1941,6 +1937,7 @@ template scalar_vfpclasssh(elem_bits: width, fraction_bits: width) {
 // so the source vector length is the route parameter `src_bits`.
 // `from_int`/`from_unsigned` select an integer source; otherwise it is FP.
 template fp16_narrow_convert(from_int: width, from_unsigned: width, from_bits: width, log2_from: width, src_bits: width, daz_mant_bits: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(from_bits, shr(src_bits, log2_from));
     static if has_write_mask {
         static if mask_zeroing {
@@ -1952,10 +1949,7 @@ template fp16_narrow_convert(from_int: width, from_unsigned: width, from_bits: w
         let old_dest = const 0 : bits<operand_width(0)>;
     }
     let write_mask = read write_mask : bits<64>;
-    static if from_int {
-    } else {
-        let (underflow_masked) = fp16_underflow_mask();
-    }
+    let (overflow_masked, underflow_masked) = fp16_conversion_range_masks();
     let quiet = const 0 : bits<32>;
     let raised = const 0 : bits<32>;
     let result = const 0 : bits<operand_width(0)>;
@@ -1995,8 +1989,13 @@ template fp16_narrow_convert(from_int: width, from_unsigned: width, from_bits: w
             }
         }
         static if from_int {
+            static if suppresses_all_exceptions {
+            } else {
+                let (step) = fp16_integer_overflow_precision(element, step, overflow_masked, from_bits, from_unsigned);
+            }
         } else {
-            let (step) = fp16_exact_underflow(converted, step, underflow_masked);
+            let (step) = fp16_conversion_range_status(element, converted, step, from_bits, daz_mant_bits,
+                                                        overflow_masked, underflow_masked);
         }
         let gated = select(active, step, quiet);
         let raised = binop or(raised, gated) : bits<32>;
@@ -2018,6 +2017,7 @@ template fp16_narrow_convert(from_int: width, from_unsigned: width, from_bits: w
 // the source is the low KL halves of operand 1 (or one broadcast half).
 // `truncate` forms round toward zero and only take `{sae}`.
 template fp16_to_int_packed(to_bits: width, log2_to: width, to_unsigned: width, truncate: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), log2_to));
     let write_mask = read write_mask : bits<64>;
     let quiet = const 0 : bits<32>;
@@ -2060,6 +2060,7 @@ template fp16_to_int_packed(to_bits: width, log2_to: width, to_unsigned: width, 
 
 // VCVTW2PH/VCVTUW2PH: same-width word -> binary16.
 template int16_to_fp16_packed(from_unsigned: width) {
+    expand avx_require_state(1);
     let source = read vector operand 1 : lanes(16, shr(operand_width(0), 4));
     let write_mask = read write_mask : bits<64>;
     let quiet = const 0 : bits<32>;
@@ -2095,6 +2096,7 @@ template int16_to_fp16_packed(from_unsigned: width) {
 // VCVTSI2SH/VCVTUSI2SH xmm1, xmm2, r/m32|r/m64 {er}: no write mask;
 // DEST[127:16] := SRC1[127:16].
 template int_to_fp16_scalar(from_unsigned: width) {
+    expand avx_require_state(1);
     let upper = read operand 1 : bits<128>;
     let integer = read operand 2 : bits<operand_width(2)>;
     static if from_unsigned {
@@ -2113,6 +2115,11 @@ template int_to_fp16_scalar(from_unsigned: width) {
         }
     }
     let result = vec_insert(upper, converted, 0);
+    static if suppresses_all_exceptions {
+    } else {
+        let (overflow_masked, underflow_masked) = fp16_conversion_range_masks();
+        let (raised) = fp16_integer_overflow_precision(integer, raised, overflow_masked, operand_width(2), from_unsigned);
+    }
     expand complete_mxcsr_status(raised);
     write operand 0 <- result;
     finish fallthrough;
@@ -2122,6 +2129,7 @@ template int_to_fp16_scalar(from_unsigned: width) {
 // writes the low word, zeroing the upper GPR bits (the 32-bit GPR write itself
 // zero-extends to 64 in long mode).
 template vmovw() {
+    expand avx_require_state(1);
     static if operand_width(0) >= 128 {
         static if operand_is_memory(1) {
             let word = read operand 1 : bits<16>;
@@ -2144,18 +2152,18 @@ template vmovw() {
     finish fallthrough;
 }
 
-program VADDPH route "VADDPH" = fp16_arith_packed(0, 0, 0);
-program VSUBPH route "VSUBPH" = fp16_arith_packed(1, 0, 0);
-program VMULPH route "VMULPH" = fp16_arith_packed(0, 1, 0);
-program VDIVPH route "VDIVPH" = fp16_arith_packed(0, 0, 1);
+program VADDPH route "VADDPH" = fp16_arith_packed(16, 10, 0, 0, 0);
+program VSUBPH route "VSUBPH" = fp16_arith_packed(16, 10, 1, 0, 0);
+program VMULPH route "VMULPH" = fp16_arith_packed(16, 10, 0, 1, 0);
+program VDIVPH route "VDIVPH" = fp16_arith_packed(16, 10, 0, 0, 1);
 program VSQRTPH route "VSQRTPH" = fp16_sqrt_packed();
-program VADDSH route "VADDSH" = fp16_arith_scalar(0, 0, 0);
-program VSUBSH route "VSUBSH" = fp16_arith_scalar(1, 0, 0);
-program VMULSH route "VMULSH" = fp16_arith_scalar(0, 1, 0);
-program VDIVSH route "VDIVSH" = fp16_arith_scalar(0, 0, 1);
+program VADDSH route "VADDSH" = fp16_arith_scalar(16, 10, 0, 0, 0);
+program VSUBSH route "VSUBSH" = fp16_arith_scalar(16, 10, 1, 0, 0);
+program VMULSH route "VMULSH" = fp16_arith_scalar(16, 10, 0, 1, 0);
+program VDIVSH route "VDIVSH" = fp16_arith_scalar(16, 10, 0, 0, 1);
 program VSQRTSH route "VSQRTSH" = fp16_sqrt_scalar();
-program VCMPPH route "VCMPPH" = fp16_compare_packed();
-program VCMPSH route "VCMPSH" = fp16_compare_scalar();
+program VCMPPH route "VCMPPH" = fp16_compare_packed(16, 10);
+program VCMPSH route "VCMPSH" = fp16_compare_scalar(16, 10);
 program VCVTPH2PSX route "VCVTPH2PSX" = fp16_widen_packed(32, 5);
 program VCVTPH2PD route "VCVTPH2PD" = fp16_widen_packed(64, 6);
 program VCVTSH2SS route "VCVTSH2SS" = fp16_scalar_convert(16, 32, 0, 0);
@@ -2206,18 +2214,22 @@ program VMINSH route "VMINSH" = fp16_minmax_scalar(0);
 program VMAXSH route "VMAXSH" = fp16_minmax_scalar(1);
 program VGETEXPPH route "VGETEXPPH" = packed_fp16_extract(0);
 program VGETEXPSH route "VGETEXPSH" = scalar_fp16_extract(0);
-program VRCPPH route "VRCPPH" = packed_vrcpph();
-program VRCPSH route "VRCPSH" = scalar_vrcpsh();
-program VRSQRTPH route "VRSQRTPH" = packed_vrsqrtph();
-program VRSQRTSH route "VRSQRTSH" = scalar_vrsqrtsh();
+program VRCPPH route "VRCPPH" = packed_fp16_reciprocal(0, 0, 32, 23, 8, 127);
+program VRCPSH route "VRCPSH" = scalar_fp16_reciprocal(0, 0, 32, 23, 8, 127);
+program VRSQRTPH route "VRSQRTPH" = packed_fp16_reciprocal(1, 0, 32, 23, 8, 127);
+program VRSQRTSH route "VRSQRTSH" = scalar_fp16_reciprocal(1, 0, 32, 23, 8, 127);
+program VRCPPH_BOCHS @fidelity(exact, reasons(approximate_numeric_result)) route "VRCPPH.bochs" = packed_fp16_reciprocal(0, 1, 32, 23, 8, 127);
+program VRCPSH_BOCHS @fidelity(exact, reasons(approximate_numeric_result)) route "VRCPSH.bochs" = scalar_fp16_reciprocal(0, 1, 32, 23, 8, 127);
+program VRSQRTPH_BOCHS @fidelity(exact, reasons(approximate_numeric_result)) route "VRSQRTPH.bochs" = packed_fp16_reciprocal(1, 1, 32, 23, 8, 127);
+program VRSQRTSH_BOCHS @fidelity(exact, reasons(approximate_numeric_result)) route "VRSQRTSH.bochs" = scalar_fp16_reciprocal(1, 1, 32, 23, 8, 127);
 program VGETMANTPH route "VGETMANTPH" = packed_fp16_extract(1);
 program VGETMANTSH route "VGETMANTSH" = scalar_fp16_extract(1);
 program VREDUCEPH route "VREDUCEPH" = packed_vreduceph(16, 10, 15, 2);
 program VREDUCESH route "VREDUCESH" = scalar_vreducesh(16, 10, 15, 3);
-program VRNDSCALEPH route "VRNDSCALEPH" = packed_vrndscaleph();
-program VRNDSCALESH route "VRNDSCALESH" = scalar_vrndscalesh();
-program VSCALEFPH route "VSCALEFPH" = packed_vscalefph();
-program VSCALEFSH route "VSCALEFSH" = scalar_vscalefsh();
+program VRNDSCALEPH route "VRNDSCALEPH" = packed_vrndscaleph(16, 10, 15);
+program VRNDSCALESH route "VRNDSCALESH" = scalar_vrndscalesh(16, 10, 15);
+program VSCALEFPH route "VSCALEFPH" = packed_vscalef(16, 4, 10, 15, 1);
+program VSCALEFSH route "VSCALEFSH" = scalar_vscalef(16, 10, 15, 1);
 program VFPCLASSPH_128 route "VFPCLASSPH_128" = packed_vfpclassph(128, 16, 10);
 program VFPCLASSPH_256 route "VFPCLASSPH_256" = packed_vfpclassph(256, 16, 10);
 program VFPCLASSPH_512 route "VFPCLASSPH_512" = packed_vfpclassph(512, 16, 10);
@@ -5502,6 +5514,7 @@ form VSCALEFPH_XMM_K1Z_XMM_XMMM128B16 for VSCALEFPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFPH_YMM_K1Z_YMM_YMMM256B16 for VSCALEFPH {
     decoder "EVEX_Vscalefph_ymm_k1z_ymm_ymmm256b16";
@@ -5517,6 +5530,7 @@ form VSCALEFPH_YMM_K1Z_YMM_YMMM256B16 for VSCALEFPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VSCALEFPH {
     decoder "EVEX_Vscalefph_zmm_k1z_zmm_zmmm512b16_er";
@@ -5533,6 +5547,7 @@ form VSCALEFPH_ZMM_K1Z_ZMM_ZMMM512B16_ER for VSCALEFPH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSCALEFSH_XMM_K1Z_XMM_XMMM16_ER for VSCALEFSH {
     decoder "EVEX_Vscalefsh_xmm_k1z_xmm_xmmm16_er";
@@ -5549,6 +5564,7 @@ form VSCALEFSH_XMM_K1Z_XMM_XMMM16_ER for VSCALEFSH {
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VSQRTPH_XMM_K1Z_XMMM128B16 for VSQRTPH {
     decoder "EVEX_Vsqrtph_xmm_k1z_xmmm128b16";

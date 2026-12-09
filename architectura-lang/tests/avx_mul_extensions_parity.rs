@@ -11,6 +11,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 type Expr = ImmExprRef<'static>;
 
 fn repo_root() -> PathBuf {
@@ -456,12 +458,12 @@ fn expected_psadbw() -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_mul_extensions.asem"))
-            .expect("read avx_mul_extensions.asem");
-    let generated = architectura_lang::compile_to_rust("avx_mul_extensions.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_mul_extensions.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_mul_extensions.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_mul_extensions.asem");
+    let name = "avx_mul_extensions.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -470,25 +472,25 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn each_route_preserves_the_exact_handwritten_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_mul_extensions.asem"))
-            .expect("read avx_mul_extensions.asem");
-    let unit = architectura_lang::compile("avx_mul_extensions.asem", &source).unwrap_or_else(|d| {
-        panic!(
-            "avx_mul_extensions.asem must compile and verify:\n{}",
-            d.render()
-        )
-    });
+    let path = repo_root().join("architectura/semantics/x86/avx_mul_extensions.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_mul_extensions.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, expected) in [
         ("VPMULHW", expected_mulhi(BinOp::MulWideS)),
+        ("VPMULHW.evex", expected_mulhi(BinOp::MulWideS)),
         ("VPMULHUW", expected_mulhi(BinOp::MulWideU)),
+        ("VPMULHUW.evex", expected_mulhi(BinOp::MulWideU)),
         ("VPAVGB", expected_avg(8, 3)),
+        ("VPAVGB.evex", expected_avg(8, 3)),
         ("VPAVGW", expected_avg(16, 4)),
+        ("VPAVGW.evex", expected_avg(16, 4)),
         ("VPMULDQ", expected_even_dword(BinOp::MulWideS)),
+        ("VPMULDQ.evex", expected_even_dword(BinOp::MulWideS)),
         ("VPMULUDQ", expected_even_dword(BinOp::MulWideU)),
+        ("VPMULUDQ.evex", expected_even_dword(BinOp::MulWideU)),
         ("VPSADBW", expected_psadbw()),
+        ("VPSADBW.evex", expected_psadbw()),
         ("PMULDQ", expected_pmuldq()),
     ] {
         let program = unit
@@ -496,7 +498,7 @@ fn each_route_preserves_the_exact_handwritten_stream() {
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        let expected_slots = match route {
+        let expected_slots = match route.strip_suffix(".evex").unwrap_or(route) {
             "VPMULHW" | "VPMULHUW" => 9,
             "VPAVGB" | "VPAVGW" => 12,
             "VPMULDQ" | "VPMULUDQ" | "PMULDQ" => 6,
@@ -514,5 +516,5 @@ fn each_route_preserves_the_exact_handwritten_stream() {
             "{route} differs from the exact handwritten stream"
         );
     }
-    assert_eq!(unit.programs.len(), 8);
+    assert_eq!(unit.programs.len(), 15);
 }

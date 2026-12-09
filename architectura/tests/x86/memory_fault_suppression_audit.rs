@@ -29,9 +29,10 @@
 //!   A replicating broadcast (`VBROADCASTF32X4 …`) element `e` belongs to every
 //!   lane `j ≡ e (mod n)`. An access whose address is not a constant offset of
 //!   the operand (VSIB gathers/scatters, compress/expand cursors) must be
-//!   gated by a single lane. An opaque primitive whose memory
-//!   events may fault counts as an access at its address input, gated by its
-//!   predicate input;
+//!   gated by a single lane. The optional Bochs preflight probes must address
+//!   an endpoint of the selected bytes and require a nonempty mask. An opaque
+//!   primitive whose memory events may fault counts as an access at its
+//!   address input, gated by its predicate input;
 //! * documented whole-access classes ([`NO_FAULT_SUPPRESSION`], the MVEX
 //!   load-ops, the Tuple1_4X families of [`WHOLE_IF_ACTIVE`], KNC
 //!   `VLOADUNPACK*`'s 64-byte line): unconditional accesses cover the whole
@@ -49,7 +50,7 @@ use architectura_core::{
     BinOp, BinaryMode, ChoiceRequest, CmpOp, CpuMode, DecodeContext, Decoder, EnabledFeatures,
     FaultKind, InsnView, IrEmitter, LiftCtx, MayFaultPolicy, MemoryAccessRequest, NoDecodeState,
     NoState, OpaqueInputRole, OpaqueIntrinsic, OpaqueMemoryBehavior, OperandView, RegisterDesc,
-    RegisterId, ResourceLimits, UnOp,
+    RegisterId, RegisterWritePolicy, ResourceLimits, UnOp,
 };
 use iced_x86::{Code, Encoder, EncodingKind, Instruction, OpKind, Register};
 use smallvec::SmallVec;
@@ -294,12 +295,37 @@ impl Bit {
 /// Values at most this wide carry a per-bit [`Bit`] image.
 const TRACKED_BITS: u16 = 64;
 
+/// A 64-bit affine byte offset from an exact population or endpoint query on
+/// the low write-mask bits. Kept separate from constant and VSIB offsets.
+#[derive(Clone, Copy, Debug)]
+struct MaskOffset {
+    op: UnOp,
+    lanes: u64,
+    scale: u64,
+    displacement: u64,
+    relative_to_base: bool,
+}
+
+impl MaskOffset {
+    fn transform(self, scale: u64, displacement: u64) -> Self {
+        Self {
+            scale: self.scale.wrapping_mul(scale),
+            displacement: self
+                .displacement
+                .wrapping_mul(scale)
+                .wrapping_add(displacement),
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Node {
     bits: u16,
     image: Option<Vec<Bit>>,
     /// Byte offset from the audited memory operand's effective address.
     offset: Option<i128>,
+    mask_offset: Option<MaskOffset>,
 }
 
 impl Node {
@@ -332,6 +358,18 @@ impl Node {
             image.iter().fold(Bit::Zero, |acc, bit| acc.or(*bit))
         })
     }
+
+    fn exact_mask(&self) -> Option<u64> {
+        self.image
+            .as_ref()?
+            .iter()
+            .enumerate()
+            .try_fold(0, |lanes, (bit, image)| match *image {
+                Bit::Zero => Some(lanes),
+                Bit::K(lane) if usize::from(lane) == bit => Some(lanes | (1 << bit)),
+                _ => None,
+            })
+    }
 }
 
 /// One memory access of the lifted program.
@@ -340,6 +378,7 @@ struct Access {
     /// `load`, `store`, or the opaque primitive's identity.
     kind: String,
     offset: Option<i128>,
+    mask_offset: Option<MaskOffset>,
     bytes: u32,
     /// Lanes one of which must be active for the access to happen; `None`
     /// for an unconditional access.
@@ -370,6 +409,7 @@ impl MemoryEmitter {
             bits,
             image,
             offset,
+            mask_offset: None,
         });
         self.nodes.len() - 1
     }
@@ -390,9 +430,48 @@ impl MemoryEmitter {
         self.accesses.push(Access {
             kind: kind.to_owned(),
             offset: addr.and_then(|addr| self.nodes[addr].offset),
+            mask_offset: addr.and_then(|addr| self.nodes[addr].mask_offset),
             bytes: u32::from(bits).div_ceil(8),
             guard,
         });
+    }
+}
+
+fn immediate_image(value: u64, bits: u16) -> Option<Vec<Bit>> {
+    (bits <= TRACKED_BITS).then(|| {
+        (0..bits)
+            .map(|index| {
+                if value >> index & 1 == 1 {
+                    Bit::One
+                } else {
+                    Bit::Zero
+                }
+            })
+            .collect()
+    })
+}
+
+fn mask_offset(op: BinOp, a: &Node, b: &Node, bits: u16) -> Option<MaskOffset> {
+    if bits != 64 {
+        return None;
+    }
+    match (op, a.mask_offset, b.mask_offset) {
+        (BinOp::Add, Some(offset), None) => Some(match b.offset {
+            Some(base) if !offset.relative_to_base => MaskOffset {
+                relative_to_base: true,
+                ..offset.transform(1, base as u64)
+            },
+            _ => offset.transform(1, b.known()?),
+        }),
+        (BinOp::Add, None, Some(_)) | (BinOp::Mul, None, Some(_)) => mask_offset(op, b, a, bits),
+        (BinOp::Sub, Some(offset), None) => Some(offset.transform(1, b.known()?.wrapping_neg())),
+        (BinOp::Sub, None, Some(offset)) if !offset.relative_to_base => {
+            Some(offset.transform(u64::MAX, a.known()?))
+        }
+        (BinOp::Mul, Some(offset), None) if !offset.relative_to_base => {
+            Some(offset.transform(b.known()?, 0))
+        }
+        _ => None,
     }
 }
 
@@ -414,6 +493,10 @@ impl IrEmitter for MemoryEmitter {
     type Value = usize;
 
     fn preserves_guarded_faults(&self) -> bool {
+        true
+    }
+
+    fn preserves_guarded_register_writes(&self) -> bool {
         true
     }
 
@@ -468,18 +551,7 @@ impl IrEmitter for MemoryEmitter {
     }
 
     fn imm(&mut self, value: u64, bits: u16) -> usize {
-        let image = (bits <= TRACKED_BITS).then(|| {
-            (0..bits)
-                .map(|index| {
-                    if value >> index & 1 == 1 {
-                        Bit::One
-                    } else {
-                        Bit::Zero
-                    }
-                })
-                .collect()
-        });
-        self.push(bits, image, None)
+        self.push(bits, immediate_image(value, bits), None)
     }
 
     fn imm_wide(&mut self, limbs: &[u64], bits: u16) -> usize {
@@ -519,6 +591,18 @@ impl IrEmitter for MemoryEmitter {
             (BinOp::Shl | BinOp::LShr, Some(left), Some(_)) => self.nodes[b]
                 .known()
                 .map(|amount| shifted(left, amount, op == BinOp::Shl)),
+            (BinOp::Add | BinOp::Sub | BinOp::Mul, _, _) => self.nodes[a]
+                .known()
+                .zip(self.nodes[b].known())
+                .and_then(|(a, b)| {
+                    let value = match op {
+                        BinOp::Add => a.wrapping_add(b),
+                        BinOp::Sub => a.wrapping_sub(b),
+                        BinOp::Mul => a.wrapping_mul(b),
+                        _ => unreachable!(),
+                    };
+                    immediate_image(value, bits)
+                }),
             _ => None,
         };
         let offset = match op {
@@ -533,7 +617,10 @@ impl IrEmitter for MemoryEmitter {
                 .map(|(base, delta)| base - delta),
             _ => None,
         };
-        self.push(bits, image, offset)
+        let masked = mask_offset(op, &self.nodes[a], &self.nodes[b], bits);
+        let value = self.push(bits, image, offset);
+        self.nodes[value].mask_offset = masked;
+        value
     }
 
     fn unop(&mut self, op: UnOp, a: usize, bits: u16) -> usize {
@@ -543,7 +630,20 @@ impl IrEmitter for MemoryEmitter {
                 .map(|image| image.iter().map(|bit| bit.not()).collect()),
             _ => None,
         };
-        self.push(bits, image, None)
+        let offset = if bits == 64 && matches!(op, UnOp::Ctz | UnOp::Clz | UnOp::Popcnt) {
+            self.nodes[a].exact_mask().map(|lanes| MaskOffset {
+                op,
+                lanes,
+                scale: 1,
+                displacement: 0,
+                relative_to_base: false,
+            })
+        } else {
+            None
+        };
+        let value = self.push(bits, image, None);
+        self.nodes[value].mask_offset = offset;
+        value
     }
 
     fn compare(&mut self, op: CmpOp, a: usize, b: usize) -> usize {
@@ -598,7 +698,11 @@ impl IrEmitter for MemoryEmitter {
 
     fn snapshot(&mut self, value: usize, bits: u16) -> usize {
         let node = self.nodes[value].clone();
-        self.push(bits, node.image, node.offset)
+        let value = self.push(bits, node.image, node.offset);
+        if bits == node.bits {
+            self.nodes[value].mask_offset = node.mask_offset;
+        }
+        value
     }
 
     fn load(&mut self, addr: usize, request: MemoryAccessRequest) -> usize {
@@ -630,6 +734,15 @@ impl IrEmitter for MemoryEmitter {
     }
 
     fn write_reg(&mut self, _reg: RegisterDesc, _value: usize) {}
+
+    fn write_reg_cond_with_policy(
+        &mut self,
+        _reg: RegisterDesc,
+        _value: usize,
+        _cond: usize,
+        _policy: RegisterWritePolicy,
+    ) {
+    }
 
     fn select(&mut self, cond: usize, if_true: usize, if_false: usize) -> usize {
         let bits = self.nodes[if_true].bits;
@@ -848,6 +961,36 @@ fn owners(start: i128, end: i128, size: i128, mask_lanes: u32, replicate: Option
     owners
 }
 
+/// An endpoint is legal under any selected lane, provided its expression
+/// derives from that same set of lanes. Sparse stores use the first/last set
+/// bit. Compress stores have a dense output starting at byte zero.
+fn endpoint_owners(access: &Access, size: i128, mask_lanes: u32, dense: bool) -> Option<u64> {
+    if access.kind != "probe_write" || access.bytes != 1 || !(1..=64).contains(&mask_lanes) {
+        return None;
+    }
+    let size = u64::try_from(size).ok()?;
+    let lane_count = u64::from(mask_lanes);
+    if size == 0 || !size.is_multiple_of(lane_count) {
+        return None;
+    }
+    let element = size / lane_count;
+    let lanes = u64::MAX >> (64 - mask_lanes);
+    if dense && access.offset == Some(0) {
+        return Some(lanes);
+    }
+    let offset = access.mask_offset?;
+    if !offset.relative_to_base || offset.lanes != lanes {
+        return None;
+    }
+    let expected = match (dense, offset.op) {
+        (true, UnOp::Popcnt) => (element, u64::MAX),
+        (false, UnOp::Ctz) => (element, 0),
+        (false, UnOp::Clz) => (element.wrapping_neg(), 64 * element - 1),
+        _ => return None,
+    };
+    (expected == (offset.scale, offset.displacement)).then_some(lanes)
+}
+
 /// Every write-masked EVEX/MVEX decoder identity with a memory operand
 /// accesses each memory element only under the mask bit of a lane that uses
 /// it, unless its SDM exception class does not suppress memory faults.
@@ -1045,7 +1188,16 @@ fn masked_off_memory_elements_are_not_accessed() {
                                 ));
                                 continue;
                             };
-                            let allowed = match access.offset {
+                            let dense =
+                                name.starts_with("VCOMPRESS") || name.starts_with("VPCOMPRESS");
+                            let store_probe =
+                                !mvex && memory_destination && !vsib && kind == "probe_write";
+                            let endpoint = store_probe
+                                .then(|| endpoint_owners(access, size, mask_lanes, dense))
+                                .flatten();
+                            let allowed = endpoint.unwrap_or_else(|| match access.offset {
+                                // A dynamic store probe must prove it accesses an endpoint.
+                                None if store_probe => 0,
                                 // The shared element: read if any lane is active.
                                 _ if realization == Realization::Broadcast => u64::MAX,
                                 Some(offset) if !vsib => owners(
@@ -1063,7 +1215,7 @@ fn masked_off_memory_elements_are_not_accessed() {
                                         0
                                     }
                                 }
-                            };
+                            });
                             if guard & !allowed != 0 {
                                 offenders.insert(format!(
                                     "{label}: {}-byte {kind} at offset {:?} is guarded by k1 \

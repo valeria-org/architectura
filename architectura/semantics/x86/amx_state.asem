@@ -1,0 +1,151 @@
+language asem 1.0;
+module x86.amx_state;
+import "registers.asem";
+
+fault AMX_UD = "#UD" trigger undefined class fault;
+fault AMX_GP = "#GP" trigger privileged class fault;
+fault AMX_NM = "#NM" trigger undefined class fault;
+
+// Intel SDM Vol. 2A, AMX-E1/E2/E5/E6. Encoding and 64-bit mode admission
+// are handled by the decoder. TSX abort arbitration is external.
+fragment amx_require_xstate() {
+    let cr4 = read reg CR4 : bits<64>;
+    let xcr0 = read reg XCR0 : bits<64>;
+    let unavailable = cmp ne(xcr0[18:17], (const 3 : bits<2>));
+    let no_osxsave = unop not(cr4[CR4.OSXSAVE]) : bits<1>;
+    let disabled = binop or(unavailable, no_osxsave) : bits<1>;
+    fault AMX_UD when disabled;
+}
+
+// Only operations that use tile data, such as TILEZERO, take this #NM.
+// The XFD error MSR records the fault before architectural delivery.
+fragment amx_require_tiledata() {
+    let xfd = read reg IA32_XFD : bits<64>;
+    let disabled = xfd[18:18];
+    when disabled {
+        write reg IA32_XFD_ERR <- (const 0x40000 : bits<64>) : bits<64>;
+    }
+    commit;
+    fault AMX_NM when disabled;
+}
+
+fragment amx_clear_tiles() {
+    let zero = const 0 : bits<8192>;
+    write reg TMM0 <- zero : bits<8192>;
+    write reg TMM1 <- zero : bits<8192>;
+    write reg TMM2 <- zero : bits<8192>;
+    write reg TMM3 <- zero : bits<8192>;
+    write reg TMM4 <- zero : bits<8192>;
+    write reg TMM5 <- zero : bits<8192>;
+    write reg TMM6 <- zero : bits<8192>;
+    write reg TMM7 <- zero : bits<8192>;
+}
+
+fragment amx_clear_start_row(config: bits<512>) {
+    let start_row = const 0 : bits<8>;
+    let restarted = vec_insert(config, start_row, 1);
+    write reg TILECFG <- restarted : bits<512>;
+}
+
+// Palette 0 ignores all image bytes above its selector. The non-initial
+// palette implemented by AMX-TILE is 1, with eight tiles of up to 16 rows
+// and 64 bytes per row. An invalid image changes neither configuration
+// nor tile data. Unlike TILELOADD, LDTILECFG accepts nonzero start_row.
+fragment amx_config_image(image: bits<512>) -> (config) {
+    let palette = image[7:0];
+    let init = cmp eq(palette, (const 0 : bits<8>));
+    let bad_palette = cmp ugt(palette, (const 1 : bits<8>));
+    let reserved_header = cmp ne(image[127:16], (const 0 : bits<112>));
+    let reserved_middle = cmp ne(image[383:256], (const 0 : bits<128>));
+    let reserved_end = cmp ne(image[511:448], (const 0 : bits<64>));
+    let invalid = binop or(reserved_header, reserved_middle) : bits<1>;
+    let invalid = binop or(invalid, reserved_end) : bits<1>;
+    static for lane in 0 .. 8 {
+        let cols = vec_extract(image, add(8, lane)) : bits<16>;
+        let rows = vec_extract(image, add(48, lane)) : bits<8>;
+        let large_cols = cmp ugt(cols, (const 64 : bits<16>));
+        let large_rows = cmp ugt(rows, (const 16 : bits<8>));
+        let no_cols = cmp eq(cols, (const 0 : bits<16>));
+        let no_rows = cmp eq(rows, (const 0 : bits<8>));
+        let incomplete = binop xor(no_cols, no_rows) : bits<1>;
+        let bad_size = binop or(large_cols, large_rows) : bits<1>;
+        let bad_tile = binop or(bad_size, incomplete) : bits<1>;
+        let invalid = binop or(invalid, bad_tile) : bits<1>;
+    }
+    let malformed = binop andnot(invalid, init) : bits<1>;
+    let bad = binop or(bad_palette, malformed) : bits<1>;
+    fault AMX_GP when bad code (const 0 : bits<32>);
+    let config = select(init, (const 0 : bits<512>), image);
+}
+
+fragment amx_tile_shape(config: bits<512>, operand: const) -> (rows, columns) {
+    // TMM0..TMM7 map to CIDs 152..159, so their low three bits are the tile index.
+    let row_offset = const mul(add(48, and(operand_reg_num(operand), 7)), 8) : bits<512>;
+    let column_offset = const mul(add(8, and(operand_reg_num(operand), 7)), 16) : bits<512>;
+    let row_field = binop lshr(config, row_offset) : bits<512>;
+    let column_field = binop lshr(config, column_offset) : bits<512>;
+    let rows = trunc(row_field) : bits<8>;
+    let columns = trunc(column_field) : bits<16>;
+}
+
+// AMX-E3 and AMX-E4 use nonempty tiles with dword-sized columns.
+fragment amx_invalid_dword_tile(rows: bits<8>, columns: bits<16>) -> (invalid) {
+    let rows_empty = cmp eq(rows, (const 0 : bits<8>));
+    let rows_excess = cmp ugt(rows, (const 16 : bits<8>));
+    let columns_empty = cmp eq(columns, (const 0 : bits<16>));
+    let columns_excess = cmp ugt(columns, (const 64 : bits<16>));
+    let columns_unaligned = cmp ne(columns[1:0], (const 0 : bits<2>));
+    let invalid_rows = binop or(rows_empty, rows_excess) : bits<1>;
+    let invalid_columns = binop or(columns_empty, columns_excess) : bits<1>;
+    let invalid_columns = binop or(invalid_columns, columns_unaligned) : bits<1>;
+    let invalid = binop or(invalid_rows, invalid_columns) : bits<1>;
+}
+
+// AMX-E4 checks tile dimensions with the configured palette's TMUL limits.
+fragment amx_require_dot_tiles() -> (config, c_rows, c_dwords, a_dwords) {
+    expand amx_require_xstate();
+    let config = read reg TILECFG : bits<512>;
+    let configured = cmp eq(config[7:0], (const 1 : bits<8>));
+    expand amx_tile_shape(config, 0) -> (c_rows, c_columns);
+    expand amx_tile_shape(config, 1) -> (a_rows, a_columns);
+    expand amx_tile_shape(config, 2) -> (b_rows, b_columns);
+    expand amx_invalid_dword_tile(c_rows, c_columns) -> (invalid_c);
+    expand amx_invalid_dword_tile(a_rows, a_columns) -> (invalid_a);
+    expand amx_invalid_dword_tile(b_rows, b_columns) -> (invalid_b);
+
+    let c_id = const operand_reg_num(0) : bits<16>;
+    let a_id = const operand_reg_num(1) : bits<16>;
+    let b_id = const operand_reg_num(2) : bits<16>;
+    let c_is_a = cmp eq(c_id, a_id);
+    let c_is_b = cmp eq(c_id, b_id);
+    let a_is_b = cmp eq(a_id, b_id);
+    let reused_tile = binop or(c_is_a, c_is_b) : bits<1>;
+    let reused_tile = binop or(reused_tile, a_is_b) : bits<1>;
+
+    let a_dwords = a_columns[15:2];
+    let b_rows_wide = zext(b_rows) : bits<14>;
+    let mismatched_k = cmp ne(a_dwords, b_rows_wide);
+    let mismatched_m = cmp ne(c_rows, a_rows);
+    let mismatched_n = cmp ne(c_columns, b_columns);
+    let mismatched = binop or(mismatched_k, mismatched_m) : bits<1>;
+    let mismatched = binop or(mismatched, mismatched_n) : bits<1>;
+    let invalid = unop not(configured) : bits<1>;
+    let invalid = binop or(invalid, reused_tile) : bits<1>;
+    let invalid = binop or(invalid, invalid_c) : bits<1>;
+    let invalid = binop or(invalid, invalid_a) : bits<1>;
+    let invalid = binop or(invalid, invalid_b) : bits<1>;
+    let invalid = binop or(invalid, mismatched) : bits<1>;
+    fault AMX_UD when invalid;
+    expand amx_require_tiledata();
+    let c_dwords = c_columns[15:2];
+}
+
+fragment amx_require_destination_tile(config: bits<512>) {
+    let configured = cmp eq(config[7:0], (const 1 : bits<8>));
+    expand amx_tile_shape(config, 0) -> (rows, columns);
+    let has_rows = cmp ne(rows, (const 0 : bits<8>));
+    let has_columns = cmp ne(columns, (const 0 : bits<16>));
+    let used = binop and(has_rows, has_columns) : bits<1>;
+    let valid = binop and(configured, used) : bits<1>;
+    fault AMX_UD when unop not(valid) : bits<1>;
+}

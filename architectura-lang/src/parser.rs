@@ -3278,6 +3278,10 @@ impl Parser<'_> {
             };
             architectura_core::vm::CompareExchangeFailureOrderingSource::Explicit(explicit)
         };
+        let writeback_on_failure = self.is_keyword("writeback_on_failure");
+        if writeback_on_failure {
+            self.expect_keyword("writeback_on_failure")?;
+        }
         let width = self.parse_bits_suffix()?;
         let end = self.expect(&TokenKind::Semi, "after `atomic_cmpxchg`")?;
         Ok(AtomicCmpxchgStmt {
@@ -3290,6 +3294,7 @@ impl Parser<'_> {
             desired,
             event,
             failure_ordering: Spanned::new(failure_ordering, failure.span),
+            writeback_on_failure,
             width,
             span: start.to(end),
         })

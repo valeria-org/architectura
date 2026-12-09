@@ -8,6 +8,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -72,10 +74,12 @@ fn expected(op: BinOp, elem_bits: i64, log2: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_int_sat.asem")).unwrap();
-    let generated = architectura_lang::compile_to_rust("avx_int_sat.asem", &source).unwrap();
+    let path = repo_root().join("architectura/semantics/x86/avx_int_sat.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_int_sat.asem");
+    let name = "avx_int_sat.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -84,19 +88,26 @@ fn checked_in_module_is_reproducible() {
 
 #[test]
 fn every_route_matches_the_handwritten_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_int_sat.asem")).unwrap();
-    let unit = architectura_lang::compile("avx_int_sat.asem", &source).unwrap();
+    let path = repo_root().join("architectura/semantics/x86/avx_int_sat.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_int_sat.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
     for (route, op, eb, log2) in [
         ("VPADDSB", BinOp::AddSatS, 8, 3),
+        ("VPADDSB.evex", BinOp::AddSatS, 8, 3),
         ("VPADDSW", BinOp::AddSatS, 16, 4),
+        ("VPADDSW.evex", BinOp::AddSatS, 16, 4),
         ("VPADDUSB", BinOp::AddSatU, 8, 3),
+        ("VPADDUSB.evex", BinOp::AddSatU, 8, 3),
         ("VPADDUSW", BinOp::AddSatU, 16, 4),
+        ("VPADDUSW.evex", BinOp::AddSatU, 16, 4),
         ("VPSUBSB", BinOp::SubSatS, 8, 3),
+        ("VPSUBSB.evex", BinOp::SubSatS, 8, 3),
         ("VPSUBSW", BinOp::SubSatS, 16, 4),
+        ("VPSUBSW.evex", BinOp::SubSatS, 16, 4),
         ("VPSUBUSB", BinOp::SubSatU, 8, 3),
+        ("VPSUBUSB.evex", BinOp::SubSatU, 8, 3),
         ("VPSUBUSW", BinOp::SubSatU, 16, 4),
+        ("VPSUBUSW.evex", BinOp::SubSatU, 16, 4),
     ] {
         let program = unit
             .programs
@@ -109,5 +120,5 @@ fn every_route_matches_the_handwritten_stream() {
             "{route}"
         );
     }
-    assert_eq!(unit.programs.len(), 8);
+    assert_eq!(unit.programs.len(), 16);
 }

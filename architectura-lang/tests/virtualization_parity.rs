@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef};
+use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, RegRef, TargetSpecRef};
 use architectura_core::{
-    OpaqueControlBehavior, OpaqueFaultBehavior, OpaqueRegisterEffectKind, OpaqueRegisterTarget,
-    ResourceLimits,
+    ModeSwitch, OpaqueControlBehavior, OpaqueFaultBehavior, OpaqueRegisterEffectKind,
+    OpaqueRegisterTarget, ResourceLimits,
 };
 
 fn repo_root() -> PathBuf {
@@ -48,7 +48,7 @@ fn assert_read_operand(op: &MicroOpRef<'_>, dst: u16, operand: u8) {
     assert_width(w, ImmExprRef::OperandWidth(operand));
 }
 
-fn assert_read_reg(op: &MicroOpRef<'_>, dst: u16, cid: u32, width: u16) {
+fn assert_read_reg(op: &MicroOpRef<'_>, dst: u16, cid: u32, width: ImmExprRef<'_>) {
     let MicroOpRef::ReadReg {
         dst: actual_dst,
         reg,
@@ -62,7 +62,7 @@ fn assert_read_reg(op: &MicroOpRef<'_>, dst: u16, cid: u32, width: u16) {
     };
     assert_eq!(*actual_dst, dst);
     assert_eq!(register.cid, cid);
-    assert_width(w, ImmExprRef::Lit(i64::from(width)));
+    assert_width(w, width);
 }
 
 fn assert_write_operand(op: &MicroOpRef<'_>, operand: u8, src: u16) {
@@ -79,10 +79,18 @@ fn assert_fallthrough(op: &MicroOpRef<'_>) {
     assert!(matches!(op, MicroOpRef::Return(EffectSpecRef::FallThrough)));
 }
 
-/// Identities whose contract changed after their first release, at revision 1:
-/// VMCALL and VMMCALL replaced `faults: unknown` with the architectural
-/// `#UD`/`#GP` (Intel SDM VMCALL) and `#UD` (AMD APM VMMCALL) fault sets.
-const REVISED_IDENTITIES: &[&str] = &["x86.vmcall", "x86.vmmcall", "x86.vmread", "x86.vmwrite"];
+/// Identities whose contract changed after their first release.
+const REVISED_IDENTITIES: &[&str] = &[
+    "x86.vmcall",
+    "x86.vmmcall",
+    "x86.vmread",
+    "x86.vmwrite",
+    "x86.vmptrst",
+    "x86.vmrun",
+    "x86.vmload",
+    "x86.vmsave",
+    "x86.invlpga",
+];
 
 fn assert_opaque(
     op: &MicroOpRef<'_>,
@@ -123,7 +131,21 @@ fn assert_opaque(
     );
     assert_eq!(materialized.control, expected_control);
     assert!(materialized.volatile);
-    assert_eq!(materialized.registers.len(), usize::from(expect_flags));
+    let expected_register_count = match identity {
+        "x86.vmrun" => 1,
+        "x86.vmload" | "x86.vmsave" => 17,
+        _ => usize::from(expect_flags),
+    };
+    assert_eq!(materialized.registers.len(), expected_register_count);
+    if identity == "x86.vmrun" {
+        assert!(matches!(
+            materialized.registers[0],
+            architectura_core::OpaqueRegisterEffect {
+                target: OpaqueRegisterTarget::AllArchitecturalState,
+                effect: OpaqueRegisterEffectKind::ConservativeClobber,
+            }
+        ));
+    }
     if expect_flags {
         assert!(matches!(
             materialized.registers[0],
@@ -183,7 +205,44 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             diagnostics.render()
         )
     });
-    assert_eq!(unit.programs.len(), 22);
+    assert_eq!(unit.programs.len(), 46);
+    route(&unit, "APX_INVEPT");
+    route(&unit, "APX_INVVPID");
+    route(&unit, "VMXON.arch");
+    route(&unit, "VMXOFF.arch");
+    route(&unit, "VMCALL.arch");
+    route(&unit, "VMFUNC.arch");
+    route(&unit, "VMLAUNCH.arch");
+    route(&unit, "VMRESUME.arch");
+    for name in [
+        "CLGI.arch",
+        "STGI.arch",
+        "VMCLEAR.arch",
+        "VMPTRLD.arch",
+        "VMPTRST.arch",
+        "VMREAD.arch",
+        "VMWRITE.arch",
+        "INVEPT.arch",
+        "INVVPID.arch",
+    ] {
+        assert!(
+            matches!(
+                route(&unit, name).program.ops().last(),
+                Some(MicroOpRef::Return(EffectSpecRef::Branch {
+                    taken: TargetSpecRef::IndirectMode(_, ModeSwitch::Dynamic),
+                    ..
+                }))
+            ),
+            "{name} branches to the restored host instruction pointer"
+        );
+    }
+    route(&unit, "VMRUN.arch");
+    route(&unit, "VMMCALL.arch");
+    route(&unit, "VMLOAD.arch");
+    route(&unit, "VMSAVE.arch");
+    route(&unit, "VMGEXIT.arch");
+    route(&unit, "SKINIT.arch");
+    route(&unit, "INVLPGA.arch");
 
     let expected = [
         (
@@ -249,11 +308,11 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
         (
             "VMPTRST",
             "x86.vmptrst",
-            1,
+            2,
             &[][..],
             &[0][..],
-            OpaqueControlBehavior::FallThrough,
-            true,
+            OpaqueControlBehavior::Unknown,
+            false,
             &[][..],
         ),
         // VMREAD/VMWRITE return their VMX status as an output and write the
@@ -262,7 +321,7 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
         (
             "VMREAD",
             "x86.vmread",
-            17,
+            14,
             &[0][..],
             &[1, 2][..],
             OpaqueControlBehavior::FallThrough,
@@ -272,7 +331,7 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
         (
             "VMWRITE",
             "x86.vmwrite",
-            11,
+            10,
             &[0, 1][..],
             &[2][..],
             OpaqueControlBehavior::FallThrough,
@@ -327,7 +386,7 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             &[][..],
             OpaqueControlBehavior::Unknown,
             false,
-            &[][..],
+            &["#UD", "#GP"][..],
         ),
         (
             "VMMCALL",
@@ -345,9 +404,9 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             1,
             &[0][..],
             &[][..],
-            OpaqueControlBehavior::FallThrough,
+            OpaqueControlBehavior::Unknown,
             false,
-            &[][..],
+            &["#UD", "#GP"][..],
         ),
         (
             "VMSAVE",
@@ -355,9 +414,9 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             1,
             &[0][..],
             &[][..],
-            OpaqueControlBehavior::FallThrough,
+            OpaqueControlBehavior::Unknown,
             false,
-            &[][..],
+            &["#UD", "#GP"][..],
         ),
         (
             "CLGI",
@@ -395,9 +454,9 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
             2,
             &[0, 1][..],
             &[][..],
-            OpaqueControlBehavior::FallThrough,
+            OpaqueControlBehavior::Unknown,
             false,
-            &[][..],
+            &["#UD", "#GP"][..],
         ),
         (
             "VMGEXIT",
@@ -430,8 +489,8 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
     assert_write_operand(&vmptrst[1], 0, 0);
     let vmread = route(&unit, "VMREAD").program.ops();
     assert_read_operand(&vmread[0], 0, 1);
-    // A VMfail leaves the destination alone: its write sits in the
-    // memory/register `static if`, selected or stored under the status.
+    // A VMfail leaves the destination alone: either destination form is
+    // committed only under the success predicate.
     assert!(
         !vmread
             .iter()
@@ -449,13 +508,13 @@ fn virtualization_asem_reproduces_checked_in_module_and_all_routes() {
     assert_read_operand(&vmwrite[0], 0, 0);
     assert_read_operand(&vmwrite[1], 1, 1);
     let vmfunc = route(&unit, "VMFUNC").program.ops();
-    assert_read_reg(&vmfunc[0], 0, 0, 32);
-    assert_read_reg(&vmfunc[1], 1, 1, 32);
+    assert_read_reg(&vmfunc[0], 0, 0, ImmExprRef::Lit(32));
+    assert_read_reg(&vmfunc[1], 1, 1, ImmExprRef::Lit(32));
     let vmrun = route(&unit, "VMRUN").program.ops();
-    assert_read_reg(&vmrun[0], 0, 0, 64);
+    assert_read_reg(&vmrun[0], 0, 0, ImmExprRef::AddrWidth);
     let skinit = route(&unit, "SKINIT").program.ops();
-    assert_read_reg(&skinit[0], 0, 0, 32);
+    assert_read_reg(&skinit[0], 0, 0, ImmExprRef::Lit(32));
     let invlpga = route(&unit, "INVLPGA").program.ops();
-    assert_read_reg(&invlpga[0], 0, 0, 64);
-    assert_read_reg(&invlpga[1], 1, 1, 32);
+    assert_read_reg(&invlpga[0], 0, 0, ImmExprRef::AddrWidth);
+    assert_read_reg(&invlpga[1], 1, 1, ImmExprRef::Lit(32));
 }

@@ -1,6 +1,10 @@
 language asem 1.0;
 module x86.control_flow;
 import "registers.asem";
+import "mpx_branch.asem";
+import "near_target.asem";
+import "cet_near.asem";
+import "cet_ibt.asem";
 
 // Near CALL preserves the native ordering: an indirect target is read from
 // the decoded operand before the stack pointer is decremented and the return
@@ -19,7 +23,8 @@ import "registers.asem";
 //
 // Only target resolution and transfer differ between the forms; keep the
 // shared stack store in its own ordered phase.
-template call_near() {
+template call_near(mpx: width, checked: width, cet: width, amd: width,
+                   ibt: width, notrack: width) {
     phase operation 0 {
         let return_address = const next_addr : bits<dst_width>;
         // An indirect memory target uses the original stack pointer.
@@ -36,15 +41,94 @@ template call_near() {
         let stack_pointer = read reg stack_pointer : bits<addr_width>;
         let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
         let new_stack_pointer = binop sub(stack_pointer, slot_bytes) : bits<addr_width>;
+        static if cet {
+            static if amd {
+            } else {
+                static if long_mode {
+                } else {
+                    expand check_cet_call_target(target);
+                }
+            }
+        } else {
+            static if ibt {
+                static if long_mode {
+                } else {
+                    static if operand_is_immediate(0) {
+                    } else {
+                        // The indirect near target must be valid before the
+                        // return-address push and tracker transition.
+                        expand check_cet_call_target(target);
+                    }
+                }
+            }
+        }
     }
     phase memory 0 {
         store(new_stack_pointer, return_address);
+        static if cet {
+            static if amd {
+            } else {
+                // A later target or shadow-stack fault retains this store.
+                commit;
+            }
+        } else {
+            static if checked {
+                static if long_mode {
+                    // A target #GP leaves this store visible while RSP retains
+                    // its original value. Bochs and a Core i5-9600KF agree.
+                    commit;
+                }
+            }
+        }
     }
     phase completion {
+        static if cet {
+            static if amd {
+                // AMD APM Vol. 3, CALL: validate the target before the
+                // shadow-stack store. A published Zen 5 probe observes no
+                // ordinary return-address write after a target #GP, so defer
+                // committing that store until the target check succeeds.
+                // https://x86-64.net/insn/call/#operation
+                expand check_cet_call_target(target);
+                commit;
+            }
+            expand cet_near_call(return_address) -> (cet_next_ssp, cet_active);
+            static if amd {
+            } else {
+                static if long_mode {
+                    // Bochs stores the Intel shadow entry before checking
+                    // the canonical target.
+                    commit;
+                    expand check_cet_call_target(target);
+                }
+            }
+            expand commit_cet_near_ssp(cet_next_ssp, cet_active);
+        } else {
+            static if checked {
+                // Bochs CALL_Jq and CALL_EqR access the ordinary stack
+                // before validating the target.
+                static if operand_is_immediate(0) {
+                    let taken = const 1 : bits<1>;
+                    expand check_direct_near_target(taken);
+                } else {
+                    static if operand_width(0) >= 64 {
+                        let target64 = vec_resize unsigned(target) from(operand_width(0)) lanes(64, 1);
+                        expand check_unconditional_near_target(target64);
+                    }
+                }
+            }
+        }
         write reg stack_pointer <- new_stack_pointer : bits<addr_width>;
+        static if mpx {
+            expand init_mpx_bounds();
+        }
         static if operand_is_immediate(0) {
             call direct(imm_of_operand(0)) link return_address timing before_transfer;
         } else {
+            // Arm the tracker after the target checks and both stack paths.
+            static if ibt {
+                expand cet_ibt_arm_near(notrack);
+            }
             call indirect(target) link return_address timing before_transfer;
         }
     }
@@ -58,9 +142,42 @@ template call_near() {
 // instruction pointer in full: `66 C3` in 16-bit code loads the 32-bit EIP, as
 // `66 E8 rel32` reaches it. The architectural segmentation model checks that
 // target against the CS limit (#GP past it).
-template ret_near() {
+template ret_near(mpx: width, checked: width, cet: width, amd: width) {
     let stack_pointer = read reg stack_pointer : bits<addr_width>;
     let return_address = load(stack_pointer) : bits<dst_width>;
+    static if cet {
+        static if amd {
+            expand check_cet_near_target(return_address, dst_width);
+        } else {
+            static if long_mode {
+            } else {
+                static if dst_width_eq(16) {
+                    // Intel specifies the CS limit check before the
+                    // shadow-stack pop for 16-bit near RET.
+                    expand check_cet_near_target(return_address, dst_width);
+                }
+            }
+        }
+        expand cet_near_ret(return_address) -> (cet_next_ssp, cet_active);
+        static if amd {
+        } else {
+            static if long_mode {
+                expand check_cet_near_target(return_address, dst_width);
+            } else {
+                static if dst_width_eq(32) {
+                    expand check_cet_near_target(return_address, dst_width);
+                }
+            }
+        }
+        expand commit_cet_near_ssp(cet_next_ssp, cet_active);
+    } else {
+        static if checked {
+            static if dst_width_eq(64) {
+                let target64 = vec_resize unsigned(return_address) from(dst_width) lanes(64, 1);
+                expand check_unconditional_near_target(target64);
+            }
+        }
+    }
     let slot_bytes = const shr(dst_width, 3) : bits<addr_width>;
     let new_stack_pointer = binop add(stack_pointer, slot_bytes) : bits<addr_width>;
     static if operand_count >= 1 {
@@ -70,6 +187,9 @@ template ret_near() {
     write reg stack_pointer <- new_stack_pointer : bits<addr_width>;
     static if dst_width_eq(16) {
         let return_address = vec_resize unsigned(return_address) from(dst_width) lanes(addr_width, 1);
+    }
+    static if mpx {
+        expand init_mpx_bounds();
     }
     return return_address;
 }
@@ -104,21 +224,31 @@ template call_near_unmaterialized() {
     }
 }
 
-template loop() {
+template loop(checked: width) {
     let count = read reg RCX : bits<addr_width>;
     let one = const 1 : bits<addr_width>;
     let next_count = binop sub(count, one) : bits<addr_width>;
-    write reg RCX <- next_count : bits<addr_width>;
+    static if checked {
+    } else {
+        write reg RCX <- next_count : bits<addr_width>;
+    }
     let zero = const 0 : bits<addr_width>;
     let nonzero = cmp ne(next_count, zero);
+    static if checked {
+        expand check_direct_near_target(nonzero);
+        write reg RCX <- next_count : bits<addr_width>;
+    }
     branch nonzero to direct(imm_of_operand(0));
 }
 
-template loope() {
+template loope(checked: width) {
     let count = read reg RCX : bits<addr_width>;
     let one = const 1 : bits<addr_width>;
     let next_count = binop sub(count, one) : bits<addr_width>;
-    write reg RCX <- next_count : bits<addr_width>;
+    static if checked {
+    } else {
+        write reg RCX <- next_count : bits<addr_width>;
+    }
     let zero = const 0 : bits<addr_width>;
     let nonzero = cmp ne(next_count, zero);
     // The handwritten route spells this as EvalCond(Cond::Eq).  Asem exposes
@@ -126,14 +256,21 @@ template loope() {
     // predicate and keeps it after the RCX write and before the branch.
     let zf = read reg ZF : bits<1>;
     let condition = binop and(nonzero, zf) : bits<1>;
+    static if checked {
+        expand check_direct_near_target(condition);
+        write reg RCX <- next_count : bits<addr_width>;
+    }
     branch condition to direct(imm_of_operand(0));
 }
 
-template loopne() {
+template loopne(checked: width) {
     let count = read reg RCX : bits<addr_width>;
     let one = const 1 : bits<addr_width>;
     let next_count = binop sub(count, one) : bits<addr_width>;
-    write reg RCX <- next_count : bits<addr_width>;
+    static if checked {
+    } else {
+        write reg RCX <- next_count : bits<addr_width>;
+    }
     let zero = const 0 : bits<addr_width>;
     let nonzero = cmp ne(next_count, zero);
     // See LOOPE above.  XOR with one is the exact one-bit complement of ZF;
@@ -142,16 +279,53 @@ template loopne() {
     let one_bit = const 1 : bits<1>;
     let not_zf = binop xor(zf, one_bit) : bits<1>;
     let condition = binop and(nonzero, not_zf) : bits<1>;
+    static if checked {
+        expand check_direct_near_target(condition);
+        write reg RCX <- next_count : bits<addr_width>;
+    }
     branch condition to direct(imm_of_operand(0));
 }
 
-program CALL route "CALL" = call_near();
-program RET route "RET" = ret_near();
+program CALL route "CALL" = call_near(0, 0, 0, 0, 0, 0);
+program RET route "RET" = ret_near(0, 0, 0, 0);
+program CALL_MPX route "CALL.mpx" = call_near(1, 0, 0, 0, 0, 0);
+program RET_MPX route "RET.mpx" = ret_near(1, 0, 0, 0);
+// The fault-order lint treats the long-mode guards on the commit and the
+// target check independently.
+program CALL_ARCH @allow(fault_after_commit) route "CALL.arch" = call_near(0, 1, 0, 0, 0, 0);
+program RET_ARCH route "RET.arch" = ret_near(0, 1, 0, 0);
+program CALL_ARCH_MPX @allow(fault_after_commit) route "CALL.arch.mpx" = call_near(1, 1, 0, 0, 0, 0);
+program RET_ARCH_MPX route "RET.arch.mpx" = ret_near(1, 1, 0, 0);
+program CALL_CET_INTEL route "CALL.cet.intel" = call_near(0, 0, 1, 0, 0, 0);
+program CALL_CET_INTEL_MPX route "CALL.cet.intel.mpx" = call_near(1, 0, 1, 0, 0, 0);
+program RET_CET_INTEL route "RET.cet.intel" = ret_near(0, 0, 1, 0);
+program RET_CET_INTEL_MPX route "RET.cet.intel.mpx" = ret_near(1, 0, 1, 0);
+program CALL_CET_AMD @allow(fault_after_commit) route "CALL.cet.amd" = call_near(0, 0, 1, 1, 0, 0);
+program CALL_CET_AMD_MPX @allow(fault_after_commit) route "CALL.cet.amd.mpx" = call_near(1, 0, 1, 1, 0, 0);
+program RET_CET_AMD route "RET.cet.amd" = ret_near(0, 0, 1, 1);
+program RET_CET_AMD_MPX route "RET.cet.amd.mpx" = ret_near(1, 0, 1, 1);
+
+program CALL_IBT @allow(fault_after_commit) route "CALL.ibt" = call_near(0, 1, 0, 0, 1, 0);
+program CALL_IBT_NOTRACK @allow(fault_after_commit) route "CALL.ibt.notrack" = call_near(0, 1, 0, 0, 1, 1);
+program CALL_MPX_IBT @allow(fault_after_commit) route "CALL.mpx.ibt" = call_near(1, 1, 0, 0, 1, 0);
+program CALL_MPX_IBT_NOTRACK @allow(fault_after_commit) route "CALL.mpx.ibt.notrack" = call_near(1, 1, 0, 0, 1, 1);
+program CALL_CET_INTEL_IBT route "CALL.cet.intel.ibt" = call_near(0, 0, 1, 0, 1, 0);
+program CALL_CET_INTEL_IBT_NOTRACK route "CALL.cet.intel.ibt.notrack" = call_near(0, 0, 1, 0, 1, 1);
+program CALL_CET_INTEL_MPX_IBT route "CALL.cet.intel.mpx.ibt" = call_near(1, 0, 1, 0, 1, 0);
+program CALL_CET_INTEL_MPX_IBT_NOTRACK route "CALL.cet.intel.mpx.ibt.notrack" = call_near(1, 0, 1, 0, 1, 1);
+program CALL_CET_AMD_IBT @allow(fault_after_commit) route "CALL.cet.amd.ibt" = call_near(0, 0, 1, 1, 1, 0);
+program CALL_CET_AMD_IBT_NOTRACK @allow(fault_after_commit) route "CALL.cet.amd.ibt.notrack" = call_near(0, 0, 1, 1, 1, 1);
+program CALL_CET_AMD_MPX_IBT @allow(fault_after_commit) route "CALL.cet.amd.mpx.ibt" = call_near(1, 0, 1, 1, 1, 0);
+program CALL_CET_AMD_MPX_IBT_NOTRACK @allow(fault_after_commit) route "CALL.cet.amd.mpx.ibt.notrack" = call_near(1, 0, 1, 1, 1, 1);
+
 program RET_UNMATERIALIZED route "RET.unmaterialized" = ret_near_unmaterialized();
 program CALL_UNMATERIALIZED route "CALL.unmaterialized" = call_near_unmaterialized();
-program LOOP route "LOOP" = loop();
-program LOOPE route "LOOPE" = loope();
-program LOOPNE route "LOOPNE" = loopne();
+program LOOP route "LOOP" = loop(0);
+program LOOPE route "LOOPE" = loope(0);
+program LOOPNE route "LOOPNE" = loopne(0);
+program LOOP_ARCH route "LOOP.arch" = loop(1);
+program LOOPE_ARCH route "LOOPE.arch" = loope(1);
+program LOOPNE_ARCH route "LOOPNE.arch" = loopne(1);
 
 // `call_near`/`ret_near` size the pushed/popped slot from the operand size
 // (`dst_width`, which the decoder adapter reports from the encoding's

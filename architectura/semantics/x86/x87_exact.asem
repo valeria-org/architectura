@@ -2,6 +2,7 @@ language asem 1.0;
 module x86.x87_exact;
 import "registers.asem";
 import "choices.asem";
+import "x87_activation.asem";
 
 // The exact x87 routes: every x87 arithmetic, compare, conversion, load,
 // store and control row except the eight transcendentals
@@ -15,9 +16,8 @@ import "choices.asem";
 // the IP/EIP offset and the effective-address offset and FCS/FDS the CS and
 // operand segment selectors):
 //
-// * waiting instructions first deliver a pending unmasked exception as `#MF`
-//   (pending = an FSW exception flag whose FCW mask bit is clear; ES/B are
-//   derived from exactly that and are recomputed on every FSW write);
+// * waiting instructions test FSW.ES and deliver a pending unmasked
+//   exception as `#MF` under the native exception-delivery model;
 // * stack underflow/overflow set IE+SF with C1 = 0/1; masked, the destination
 //   receives the QNaN indefinite (a push still pushes);
 // * numeric work is bit-exact extended-precision integer arithmetic under
@@ -46,9 +46,10 @@ import "choices.asem";
 // | 8907 | machine profile  | the 387SL signature word (FNSTSG)                           |
 //
 // C0/C1/C2/C3 the SDM leaves undefined are `unspecified` choices; the 387SL
-// device word is an `environment` value. The residual fault facet is CPU/OS
-// activation (`#NM` from CR0.EM/TS/MP), the CR0.NE = 0 FERR# protocol (#MF is
-// modeled for CR0.NE = 1), and memory-operand limit/page faults.
+// device word is an `environment` value. The residual fault facet is the
+// CR0.NE = 0 FERR# protocol on waiting arithmetic and control opcodes, and
+// memory-operand limit/page faults. Architectural standalone WAIT delegates
+// its external wait to the platform service.
 //
 // Every route declares the fixed fidelity record: exact over every facet,
 // with unspecified, implementation-defined and environment choices, the
@@ -465,30 +466,39 @@ fragment round_ext(sign: value, exp: value, s: value, drop: value, nearest_even:
     let recovered = binop andnot(tiny_after, still_under) : bits<1>;
     let tiny_unmasked_adj = binop and(um_open, recovered) : bits<1>;
     let still_tiny = binop and(tiny_after, still_under) : bits<1>;
-    let masked_den = binop or(um, still_tiny) : bits<1>;
-    let use_den = binop and(tiny_pre, masked_den) : bits<1>;
+    let massive_underflow = binop and(um_open, still_tiny) : bits<1>;
+    let use_den = binop and(tiny_pre, um) : bits<1>;
     let use_unf_adj = binop and(tiny_pre, tiny_unmasked_adj) : bits<1>;
-    // UE: masked -> tiny and inexact; unmasked (adjusted or still under) -> tiny.
-    let ue_masked = binop and(tiny_after, den_inexact) : bits<1>;
-    let ue_den = select(um, ue_masked, tiny_after);
+    let ue_den = binop and(tiny_after, den_inexact) : bits<1>;
     let value = select(use_den, v_den, v_norm);
     let value = select(use_unf_adj, v_unf_adj, value);
     let ue_tiny = select(use_den, ue_den, f);
     let ue_tiny = select(use_unf_adj, t, ue_tiny);
     let pe = select(use_den, den_inexact, normal_inexact);
     let c1 = select(use_den, den_up, normal_up);
+    // Intel SDM Vol. 1 §§8.5.4–8.5.5: FSCALE can exceed even the adjusted range.
+    expand signed80(sign, (const 0 : bits<80>)) -> (v_zero);
+    let value = select(massive_underflow, v_zero, value);
+    let ue_tiny = binop or(ue_tiny, massive_underflow) : bits<1>;
+    let pe = binop or(pe, massive_underflow) : bits<1>;
+    let c1 = binop andnot(c1, massive_underflow) : bits<1>;
     // Overflow takes precedence: an overflowing result is never tiny.
     let om_open = unop not(om) : bits<1>;
     let back_in_range = unop not(still_over) : bits<1>;
     let adjustable = binop and(om_open, back_in_range) : bits<1>;
     let ovf_adj = binop and(overflow, adjustable) : bits<1>;
-    let ovf_masked = binop andnot(overflow, ovf_adj) : bits<1>;
+    let ovf_masked = binop and(overflow, om) : bits<1>;
+    let massive_overflow = binop and(overflow, om_open) : bits<1>;
+    let massive_overflow = binop and(massive_overflow, still_over) : bits<1>;
     let value = select(ovf_masked, v_masked_ovf, value);
     let value = select(ovf_adj, v_ovf_adj, value);
+    let value = select(massive_overflow, v_inf, value);
     let oe = snapshot(overflow) : bits<1>;
     let ue = binop andnot(ue_tiny, overflow) : bits<1>;
     let pe = select(ovf_masked, t, pe);
+    let pe = binop or(pe, massive_overflow) : bits<1>;
     let c1 = select(ovf_masked, inf_sel, c1);
+    let c1 = binop or(c1, massive_overflow) : bits<1>;
 }
 
 // Round an exact nonzero finite extended value to an IEEE memory format of
@@ -1184,14 +1194,10 @@ fragment unmasked(flags: value, cw: value) -> (pending) {
     let pending = cmp ne(pending_bits, zero16);
 }
 
-// A waiting instruction first delivers a pending unmasked exception.
+// Waiting x87 opcodes check the device before delivering a pending exception.
 fragment wait_check() {
-    let cw = read reg FPCW : bits<16>;
-    let sw = read reg FPSW : bits<16>;
-    let low6 = const 63 : bits<16>;
-    let flags = binop and(sw, low6) : bits<16>;
-    expand unmasked(flags, cw) -> (pending);
-    fault MF when pending;
+    expand x87_require_device();
+    expand x87_pending_exception();
 }
 
 // The six exception bits IE..PE at bits 0..5 and SF at bit 6.
@@ -1264,12 +1270,12 @@ fragment memory_result(ie: value, de: value, oe: value, ue: value, pe: value, c1
     expand status_bits(ie1, de1, ze1, oe2, ue2, pe2, empty0) -> (status);
 }
 
-// Commit FSW (sticky exception flags, ES/B from the unmasked ones, TOP, C1
-// and the condition codes), TOP and the tag word. `cc_keep`: C0/C2/C3
+// Compute FSW (sticky exception flags, ES/B from the unmasked ones, TOP, C1
+// and the condition codes). `cc_keep`: C0/C2/C3
 // unchanged; `cc_undefined`: an unspecified choice; otherwise c0/c2/c3.
 // `c1_undefined`: C1 is an unspecified choice. `raised` reports a newly
 // raised unmasked exception (it drives FOP/FDP recording).
-fragment commit(cw: value, sw: value, flags: value, c1: value, c0: value, c2: value, c3: value, top: value, tw: value, cc_keep: const, cc_undefined: const, c1_undefined: const) -> (raised) {
+fragment updated_status_word(cw: value, sw: value, flags: value, c1: value, c0: value, c2: value, c3: value, top: value, cc_keep: const, cc_undefined: const, c1_undefined: const) -> (status, raised) {
     static if cc_undefined {
         let cc_choice = choose unspecified : bits<3>;
     }
@@ -1309,6 +1315,10 @@ fragment commit(cw: value, sw: value, flags: value, c1: value, c0: value, c2: va
         }
     }
     let status = binop or(status, cc) : bits<16>;
+}
+
+fragment commit(cw: value, sw: value, flags: value, c1: value, c0: value, c2: value, c3: value, top: value, tw: value, cc_keep: const, cc_undefined: const, c1_undefined: const) -> (raised) {
+    expand updated_status_word(cw, sw, flags, c1, c0, c2, c3, top, cc_keep, cc_undefined, c1_undefined) -> (status, raised);
     write reg X87_TOP <- top : bits<3>;
     write reg FPTW <- tw : bits<16>;
     write reg FPSW <- status : bits<16>;
@@ -2131,7 +2141,7 @@ fragment store_ieee(st0: value, nearest_even: value, nearest_away: value, down: 
 }
 
 // FST/FSTP/FSTPNCE to ST(i) or m32fp/m64fp/m80fp.
-template store(pop: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
+template store(pop: width, no_check_encoding: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
     expand wait_check();
     expand machine() -> (cw, sw, top, tw, r0, r1, r2, r3, r4, r5, r6, r7, nearest_even, nearest_away, down, up, om, um);
     expand stack_at(r0, r1, r2, r3, r4, r5, r6, r7, top) -> (st0);
@@ -2157,15 +2167,26 @@ template store(pop: width) @fidelity(exact, determinism(architectural_choice), c
     } else {
         expand operand_slot(top, 0) -> (p);
         expand masks(cw) -> (im, dm, zm, om_unused, um_unused);
-        let blocked = binop andnot(empty0, im) : bits<1>;
-        let write = unop not(blocked) : bits<1>;
+        static if no_check_encoding {
+            // Intel SDM Vol. 3B, Obsolete Instructions and Undefined Opcodes.
+            // Bochs skips the register copy when the unchecked source is empty.
+            let check_underflow = choose FSTPNCE_CHECKS_STACK_UNDERFLOW;
+            let pop_only = binop andnot(empty0, check_underflow) : bits<1>;
+            let underflow = binop and(empty0, check_underflow) : bits<1>;
+        } else {
+            let pop_only = const 0 : bits<1>;
+            let underflow = snapshot(empty0) : bits<1>;
+        }
+        let blocked = binop andnot(underflow, im) : bits<1>;
+        let proceed = unop not(blocked) : bits<1>;
+        let write = binop andnot(proceed, pop_only) : bits<1>;
         expand indefinite80() -> (indefinite);
-        let value = select(empty0, indefinite, st0);
+        let value = select(underflow, indefinite, st0);
         expand put(r0, r1, r2, r3, r4, r5, r6, r7, tw, p, value, write);
         static if pop {
-            expand pop(tw, top, write);
+            expand pop(tw, top, proceed);
         }
-        expand status_bits(empty0, f, f, f, f, f, empty0) -> (status);
+        expand status_bits(underflow, f, f, f, f, f, underflow) -> (status);
         expand write_stack(r0, r1, r2, r3, r4, r5, r6, r7);
         expand commit(cw, sw, status, f, f, f, f, top, tw, 0, 1, 0) -> (raised);
         expand record_pointers(raised, 0);
@@ -2552,9 +2573,7 @@ template load_control() @fidelity(exact, determinism(architectural_choice), choi
 
 // FSTCW/FNSTCW m2byte: stores FCW and preserves FPSW (including C0..C3).
 template store_control(waits: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
-    static if waits {
-        expand wait_check();
-    }
+    expand x87_prepare_control(waits);
     expand read_control() -> (cw, sw, top, tw);
     write operand 0 <- cw;
     finish fallthrough;
@@ -2563,9 +2582,7 @@ template store_control(waits: width) @fidelity(exact, determinism(architectural_
 // FSTSW/FNSTSW m2byte or AX: FSW with TOP from the TOP cell and ES/B derived
 // from the flags and masks; preserves FPSW (including C0..C3).
 template store_status(waits: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
-    static if waits {
-        expand wait_check();
-    }
+    expand x87_prepare_control(waits);
     expand read_control() -> (cw, sw, top, tw);
     let base_mask = const 0x477f : bits<16>;
     let base = binop and(sw, base_mask) : bits<16>;
@@ -2585,9 +2602,7 @@ template store_status(waits: width) @fidelity(exact, determinism(architectural_c
 // FINIT/FNINIT: the default control word, cleared status, every register
 // empty, the pointer state reset.
 template init(waits: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
-    static if waits {
-        expand wait_check();
-    }
+    expand x87_prepare_control(waits);
     let cw = const 0x037f : bits<16>;
     let zero16 = const 0 : bits<16>;
     let empty = const 0xffff : bits<16>;
@@ -2610,9 +2625,7 @@ template init(waits: width) @fidelity(exact, determinism(architectural_choice), 
 // FCLEX/FNCLEX: IE..PE, SF, ES and B clear; TOP synced from X87_TOP; C0..C3
 // preserved (matches real Intel and AMD silicon).
 template clear(waits: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
-    static if waits {
-        expand wait_check();
-    }
+    expand x87_prepare_control(waits);
     let sw = read reg FPSW : bits<16>;
     let top = read reg X87_TOP : bits<3>;
     let cc_mask = const 0x4700 : bits<16>;
@@ -2627,11 +2640,9 @@ template clear(waits: width) @fidelity(exact, determinism(architectural_choice),
 
 // The 8087/287 controls the 387 and later ignore (FENI/FDISI/FSETPM and
 // their no-wait forms, FRSTPM): they record FIP/FCS/FOP exactly as FNOP
-// would only under choice 8906, and never raise.
+// would only under choice 8906.
 template legacy_nop(waits: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
-    static if waits {
-        expand wait_check();
-    }
+    expand x87_prepare_control(waits);
     let records = choose LEGACY_CONTROL_POINTER;
     let compat = choose FOP_COMPATIBILITY;
     let deprecated = choose FCS_FDS_DEPRECATED;
@@ -2677,9 +2688,7 @@ template legacy_nop(waits: width) @fidelity(exact, determinism(architectural_cho
 // The 387SL FSTDW/FNSTDW (device word, an environment value) and
 // FSTSG/FNSTSG (signature word, implementation choice 8907) to AX.
 template external_word(waits: width, signature: width) @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
-    static if waits {
-        expand wait_check();
-    }
+    expand x87_prepare_control(waits);
     static if signature {
         let value = choose SIGNATURE_WORD;
     } else {
@@ -2691,8 +2700,56 @@ template external_word(waits: width, signature: width) @fidelity(exact, determin
 
 // WAIT/FWAIT: deliver a pending unmasked exception.
 template wait_route() @fidelity(exact, determinism(architectural_choice), choice_kinds(unspecified, implementation_defined, environment), reasons(missing_fault_detail)) {
-    expand wait_check();
+    expand x87_wait_instruction();
     finish fallthrough;
+}
+
+// Intel SDM Vol. 1 §8.7.2 and AMD APM Vol. 1 §6.8.4.3. On a
+// pending legacy exception the platform samples IGNNE#, asserts FERR#
+// when needed, and owns any suspension and external interrupt delivery.
+// The supplied instruction address is the restart address on interrupt.
+// A successful service completion permits the waiting instruction to retire.
+opaque intrinsic x87_ferr_wait {
+    identity: "x86.x87.ferr_wait";
+    revision: 0;
+    reason: external_environment;
+    inputs: (address);
+    outputs: ();
+    registers: (all_architectural_state conservative_clobber);
+    memory: unknown;
+    faults: unknown;
+    control: unknown;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: (none);
+        facets: (external, ordering, control, registers, flags, memory, faults);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state, missing_fault_detail);
+    };
+}
+
+subprogram X87_FERR_WAIT {
+    let address = const insn_addr : bits<64>;
+    opaque () = x87_ferr_wait(address) : bits<1>;
+    finish fallthrough;
+}
+
+subprogram X87_FERR_WAIT_ONCE {
+    let repeat = const 0 : bits<1>;
+    finish loop_latch repeat;
+}
+
+template wait_arch() {
+    expand x87_require_wait_device() -> (cr0);
+    let sw = read reg FPSW : bits<16>;
+    let native_exception = binop and(sw[FPSW.ES], cr0[CR0.NE]) : bits<1>;
+    fault MF when native_exception;
+    let legacy_pending = binop andnot(sw[FPSW.ES], cr0[CR0.NE]) : bits<1>;
+    finish rep legacy_pending body X87_FERR_WAIT latch X87_FERR_WAIT_ONCE;
 }
 
 // ───────────────────────────── programs ─────────────────────────────
@@ -2744,9 +2801,9 @@ program FLDL2E route "FLDL2E" = load_constant(0x3fff, 0xb8aa_3b29_5c17_f0bb, 0xb
 program FLDLG2 route "FLDLG2" = load_constant(0x3ffd, 0x9a20_9a84_fbcf_f798, 0x9a20_9a84_fbcf_f799, 1, 1);
 program FLDLN2 route "FLDLN2" = load_constant(0x3ffe, 0xb172_17f7_d1cf_79ab, 0xb172_17f7_d1cf_79ac, 1, 1);
 
-program FST route "FST" = store(0);
-program FSTP route "FSTP" = store(1);
-program FSTPNCE route "FSTPNCE" = store(1);
+program FST route "FST" = store(0, 0);
+program FSTP route "FSTP" = store(1, 0);
+program FSTPNCE route "FSTPNCE" = store(1, 1);
 program FIST route "FIST" = store_integer(0, 0);
 program FISTP route "FISTP" = store_integer(1, 0);
 program FISTTP route "FISTTP" = store_integer(1, 1);
@@ -2807,6 +2864,7 @@ program FNSTDW route "FNSTDW" = external_word(0, 0);
 program FSTSG route "FSTSG" = external_word(1, 1);
 program FNSTSG route "FNSTSG" = external_word(0, 1);
 program WAIT route "WAIT" = wait_route();
+program WAIT_ARCH route "WAIT.arch" = wait_arch();
 
 // ───────────────────────────── forms ─────────────────────────────
 //
@@ -2819,6 +2877,7 @@ form FABS for FABS {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -2831,6 +2890,7 @@ form FADD_M32FP for FADD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -2844,6 +2904,7 @@ form FADD_M64FP for FADD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -2857,6 +2918,7 @@ form FADD_ST0_STI for FADD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -2872,6 +2934,7 @@ form FADD_STI_ST0 for FADD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -2887,6 +2950,7 @@ form FADDP_STI_ST0 for FADDP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -2902,6 +2966,7 @@ form FBLD_M80BCD for FBLD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -2915,6 +2980,7 @@ form FBSTP_M80BCD for FBSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -2928,6 +2994,7 @@ form FCHS for FCHS {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -2940,6 +3007,7 @@ form FCLEX for FCLEX {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "X87_TOP" reg read x87 : bits<3>;
@@ -2949,6 +3017,7 @@ form FCMOVB_ST0_STI for FCMOVB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -2965,6 +3034,7 @@ form FCMOVBE_ST0_STI for FCMOVBE {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -2982,6 +3052,7 @@ form FCMOVE_ST0_STI for FCMOVE {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -2998,6 +3069,7 @@ form FCMOVNB_ST0_STI for FCMOVNB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3014,6 +3086,7 @@ form FCMOVNBE_ST0_STI for FCMOVNBE {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3031,6 +3104,7 @@ form FCMOVNE_ST0_STI for FCMOVNE {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3047,6 +3121,7 @@ form FCMOVNU_ST0_STI for FCMOVNU {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3063,6 +3138,7 @@ form FCMOVU_ST0_STI for FCMOVU {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3079,6 +3155,7 @@ form FCOM_M32FP for FCOM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3092,6 +3169,7 @@ form FCOM_M64FP for FCOM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3105,6 +3183,7 @@ form FCOM_ST0_STI for FCOM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3120,6 +3199,7 @@ form FCOM_ST0_STI_DCD0 for FCOM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3135,6 +3215,7 @@ form FCOMI_ST0_STI for FCOMI {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3156,6 +3237,7 @@ form FCOMIP_ST0_STI for FCOMIP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3177,6 +3259,7 @@ form FCOMP_M32FP for FCOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3190,6 +3273,7 @@ form FCOMP_M64FP for FCOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3203,6 +3287,7 @@ form FCOMP_ST0_STI for FCOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3218,6 +3303,7 @@ form FCOMP_ST0_STI_DCD8 for FCOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3233,6 +3319,7 @@ form FCOMP_ST0_STI_DED0 for FCOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3248,6 +3335,7 @@ form FCOMPP for FCOMPP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3260,6 +3348,7 @@ form FDECSTP for FDECSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3272,6 +3361,7 @@ form FDISI for FDISI {
     family legacy;
     modes(16, 32, 64);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPU_POINTERS" state read_write;
 }
 form FDIV_M32FP for FDIV {
@@ -3279,6 +3369,7 @@ form FDIV_M32FP for FDIV {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3292,6 +3383,7 @@ form FDIV_M64FP for FDIV {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3305,6 +3397,7 @@ form FDIV_ST0_STI for FDIV {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3320,6 +3413,7 @@ form FDIV_STI_ST0 for FDIV {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -3335,6 +3429,7 @@ form FDIVP_STI_ST0 for FDIVP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -3350,6 +3445,7 @@ form FDIVR_M32FP for FDIVR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3363,6 +3459,7 @@ form FDIVR_M64FP for FDIVR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3376,6 +3473,7 @@ form FDIVR_ST0_STI for FDIVR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -3391,6 +3489,7 @@ form FDIVR_STI_ST0 for FDIVR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -3406,6 +3505,7 @@ form FDIVRP_STI_ST0 for FDIVRP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -3421,6 +3521,7 @@ form FENI for FENI {
     family legacy;
     modes(16, 32, 64);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPU_POINTERS" state read_write;
 }
 form FFREE_STI for FFREE {
@@ -3428,6 +3529,7 @@ form FFREE_STI for FFREE {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3441,6 +3543,7 @@ form FFREEP_STI for FFREEP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3454,6 +3557,7 @@ form FIADD_M16INT for FIADD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3467,6 +3571,7 @@ form FIADD_M32INT for FIADD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3480,6 +3585,7 @@ form FICOM_M16INT for FICOM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3493,6 +3599,7 @@ form FICOM_M32INT for FICOM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3506,6 +3613,7 @@ form FICOMP_M16INT for FICOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3519,6 +3627,7 @@ form FICOMP_M32INT for FICOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3532,6 +3641,7 @@ form FIDIV_M16INT for FIDIV {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3545,6 +3655,7 @@ form FIDIV_M32INT for FIDIV {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3558,6 +3669,7 @@ form FIDIVR_M16INT for FIDIVR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3571,6 +3683,7 @@ form FIDIVR_M32INT for FIDIVR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3584,6 +3697,7 @@ form FILD_M16INT for FILD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3597,6 +3711,7 @@ form FILD_M32INT for FILD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3610,6 +3725,7 @@ form FILD_M64INT for FILD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3623,6 +3739,7 @@ form FIMUL_M16INT for FIMUL {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3636,6 +3753,7 @@ form FIMUL_M32INT for FIMUL {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3649,6 +3767,7 @@ form FINCSTP for FINCSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3661,6 +3780,7 @@ form FINIT for FINIT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     // Read too: the waiting form first checks for a pending unmasked
     // exception (FPSW exception bits against the FPCW masks).
     implicit "FPCW" reg read_write x87 : bits<16>;
@@ -3674,6 +3794,7 @@ form FIST_M16INT for FIST {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3687,6 +3808,7 @@ form FIST_M32INT for FIST {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3700,6 +3822,7 @@ form FISTP_M16INT for FISTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3713,6 +3836,7 @@ form FISTP_M32INT for FISTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3726,6 +3850,7 @@ form FISTP_M64INT for FISTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3739,6 +3864,7 @@ form FISTTP_M16INT for FISTTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3752,6 +3878,7 @@ form FISTTP_M32INT for FISTTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3765,6 +3892,7 @@ form FISTTP_M64INT for FISTTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3778,6 +3906,7 @@ form FISUB_M16INT for FISUB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3791,6 +3920,7 @@ form FISUB_M32INT for FISUB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3804,6 +3934,7 @@ form FISUBR_M16INT for FISUBR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3817,6 +3948,7 @@ form FISUBR_M32INT for FISUBR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3830,6 +3962,7 @@ form FLD1 for FLD1 {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3842,6 +3975,7 @@ form FLD_M32FP for FLD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3855,6 +3989,7 @@ form FLD_M64FP for FLD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3868,6 +4003,7 @@ form FLD_M80FP for FLD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3881,6 +4017,7 @@ form FLD_STI for FLD {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3894,6 +4031,7 @@ form FLDCW_M2BYTE for FLDCW {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<16>;
     // Read too: the pending-exception check precedes the load.
     implicit "FPCW" reg read_write x87 : bits<16>;
@@ -3905,6 +4043,7 @@ form FLDL2E for FLDL2E {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3917,6 +4056,7 @@ form FLDL2T for FLDL2T {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3929,6 +4069,7 @@ form FLDLG2 for FLDLG2 {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3941,6 +4082,7 @@ form FLDLN2 for FLDLN2 {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3953,6 +4095,7 @@ form FLDPI for FLDPI {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3965,6 +4108,7 @@ form FLDZ for FLDZ {
     family legacy;
     modes(16, 32, 64);
     lowering x87_load;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -3977,6 +4121,7 @@ form FMUL_M32FP for FMUL {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -3990,6 +4135,7 @@ form FMUL_M64FP for FMUL {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4003,6 +4149,7 @@ form FMUL_ST0_STI for FMUL {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -4018,6 +4165,7 @@ form FMUL_STI_ST0 for FMUL {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -4033,6 +4181,7 @@ form FMULP_STI_ST0 for FMULP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -4048,6 +4197,7 @@ form FNCLEX for FNCLEX {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "X87_TOP" reg read x87 : bits<3>;
 }
@@ -4056,6 +4206,7 @@ form FNDISI for FNDISI {
     family legacy;
     modes(16, 32, 64);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPU_POINTERS" state read_write;
 }
 form FNENI for FNENI {
@@ -4063,6 +4214,7 @@ form FNENI for FNENI {
     family legacy;
     modes(16, 32, 64);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPU_POINTERS" state read_write;
 }
 form FNINIT for FNINIT {
@@ -4070,6 +4222,7 @@ form FNINIT for FNINIT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg write x87 : bits<16>;
     implicit "FPSW" reg write x87 : bits<16>;
     implicit "FPTW" reg write x87 : bits<16>;
@@ -4081,6 +4234,7 @@ form FNOP for FNOP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4093,6 +4247,7 @@ form FNSETPM for FNSETPM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPU_POINTERS" state read_write;
 }
 form FNSTCW_M2BYTE for FNSTCW {
@@ -4100,6 +4255,7 @@ form FNSTCW_M2BYTE for FNSTCW {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
 }
@@ -4108,6 +4264,7 @@ form FNSTDW_AX for FNSTDW {
     family legacy;
     modes(16, 32);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<16> parent bits<64> preserve;
     fixed operand 0 "AX";
 }
@@ -4116,6 +4273,7 @@ form FNSTSG_AX for FNSTSG {
     family legacy;
     modes(16, 32);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<16> parent bits<64> preserve;
     fixed operand 0 "AX";
 }
@@ -4124,6 +4282,7 @@ form FNSTSW_AX for FNSTSW {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<16> parent bits<64> preserve;
     fixed operand 0 "AX";
     implicit "FPSW" reg read x87 : bits<16>;
@@ -4134,6 +4293,7 @@ form FNSTSW_M2BYTE for FNSTSW {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<16>;
     implicit "FPSW" reg read x87 : bits<16>;
     implicit "X87_TOP" reg read x87 : bits<3>;
@@ -4143,6 +4303,7 @@ form FPREM for FPREM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4155,6 +4316,7 @@ form FPREM1 for FPREM1 {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4167,6 +4329,7 @@ form FRICHOP for FRICHOP {
     family legacy;
     modes(16, 32);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4179,6 +4342,7 @@ form FRINEAR for FRINEAR {
     family legacy;
     modes(16, 32);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4191,6 +4355,7 @@ form FRINT2 for FRINT2 {
     family legacy;
     modes(16, 32);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4203,6 +4368,7 @@ form FRNDINT for FRNDINT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4215,6 +4381,7 @@ form FRSTPM for FRSTPM {
     family legacy;
     modes(16, 32);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPU_POINTERS" state read_write;
 }
 form FSCALE for FSCALE {
@@ -4222,6 +4389,7 @@ form FSCALE for FSCALE {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4234,6 +4402,7 @@ form FSETPM for FSETPM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPU_POINTERS" state read_write;
 }
 form FSQRT for FSQRT {
@@ -4241,6 +4410,7 @@ form FSQRT for FSQRT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4253,6 +4423,7 @@ form FST_M32FP for FST {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4266,6 +4437,7 @@ form FST_M64FP for FST {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4279,6 +4451,7 @@ form FST_STI for FST {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4292,6 +4465,7 @@ form FSTCW_M2BYTE for FSTCW {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read x87 : bits<16>;
@@ -4301,6 +4475,7 @@ form FSTDW_AX for FSTDW {
     family legacy;
     modes(16, 32);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<16> parent bits<64> preserve;
     fixed operand 0 "AX";
 }
@@ -4309,6 +4484,7 @@ form FSTP_M32FP for FSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4322,6 +4498,7 @@ form FSTP_M64FP for FSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4335,6 +4512,7 @@ form FSTP_M80FP for FSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4348,6 +4526,7 @@ form FSTP_STI for FSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4361,6 +4540,7 @@ form FSTP_STI_DFD0 for FSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4374,6 +4554,7 @@ form FSTP_STI_DFD8 for FSTP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4387,6 +4568,7 @@ form FSTPNCE_STI for FSTPNCE {
     family legacy;
     modes(16, 32, 64);
     lowering x87_store;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg x87 : bits<80>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4400,6 +4582,7 @@ form FSTSG_AX for FSTSG {
     family legacy;
     modes(16, 32);
     lowering x87_legacy_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<16> parent bits<64> preserve;
     fixed operand 0 "AX";
 }
@@ -4408,6 +4591,7 @@ form FSTSW_AX for FSTSW {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write reg gpr : bits<16> parent bits<64> preserve;
     fixed operand 0 "AX";
     implicit "FPCW" reg read x87 : bits<16>;
@@ -4419,6 +4603,7 @@ form FSTSW_M2BYTE for FSTSW {
     family legacy;
     modes(16, 32, 64);
     lowering x87_control;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 write mem any : bits<16>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read x87 : bits<16>;
@@ -4429,6 +4614,7 @@ form FSUB_M32FP for FSUB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4442,6 +4628,7 @@ form FSUB_M64FP for FSUB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4455,6 +4642,7 @@ form FSUB_ST0_STI for FSUB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -4470,6 +4658,7 @@ form FSUB_STI_ST0 for FSUB {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -4485,6 +4674,7 @@ form FSUBP_STI_ST0 for FSUBP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -4500,6 +4690,7 @@ form FSUBR_M32FP for FSUBR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<32>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4513,6 +4704,7 @@ form FSUBR_M64FP for FSUBR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read mem any : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
@@ -4526,6 +4718,7 @@ form FSUBR_ST0_STI for FSUBR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -4541,6 +4734,7 @@ form FSUBR_STI_ST0 for FSUBR {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -4556,6 +4750,7 @@ form FSUBRP_STI_ST0 for FSUBRP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     operand 1 read reg x87 : bits<80>;
     fixed operand 1 "ST0";
@@ -4571,6 +4766,7 @@ form FTST for FTST {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4583,6 +4779,7 @@ form FTSTP for FTSTP {
     family legacy;
     modes(16, 32);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4595,6 +4792,7 @@ form FUCOM_ST0_STI for FUCOM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -4610,6 +4808,7 @@ form FUCOMI_ST0_STI for FUCOMI {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -4631,6 +4830,7 @@ form FUCOMIP_ST0_STI for FUCOMIP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -4652,6 +4852,7 @@ form FUCOMP_ST0_STI for FUCOMP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read reg x87 : bits<80>;
@@ -4667,6 +4868,7 @@ form FUCOMPP for FUCOMPP {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4679,6 +4881,7 @@ form FXAM for FXAM {
     family legacy;
     modes(16, 32, 64);
     lowering x87_compare;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4691,6 +4894,7 @@ form FXCH_ST0_STI for FXCH {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read_write reg x87 : bits<80>;
@@ -4706,6 +4910,7 @@ form FXCH_ST0_STI_DDC8 for FXCH {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read_write reg x87 : bits<80>;
@@ -4721,6 +4926,7 @@ form FXCH_ST0_STI_DFC8 for FXCH {
     family legacy;
     modes(16, 32, 64);
     lowering x87_move;
+    implicit "CR0" reg read system : bits<64>;
     operand 0 read_write reg x87 : bits<80>;
     fixed operand 0 "ST0";
     operand 1 read_write reg x87 : bits<80>;
@@ -4736,6 +4942,7 @@ form FXTRACT for FXTRACT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_arith;
+    implicit "CR0" reg read system : bits<64>;
     implicit "FPCW" reg read x87 : bits<16>;
     implicit "FPSW" reg read_write x87 : bits<16>;
     implicit "FPTW" reg read_write x87 : bits<16>;
@@ -4748,6 +4955,7 @@ form WAIT for WAIT {
     family legacy;
     modes(16, 32, 64);
     lowering x87_wait;
+    implicit "CR0" reg read system : bits<64>;
     // The pending-exception check: unmasked FPSW exception bits against the
     // FPCW masks raise #MF; neither word is written.
     implicit "FPCW" reg read x87 : bits<16>;

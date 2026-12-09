@@ -1,0 +1,192 @@
+language asem 1.0;
+module x86.apx_alu;
+import "apx_activation.asem";
+import "scalar_alu.asem";
+
+// Intel APX rev. 9 §3.1.4.2.1 requires APX state for every REX2 encoding.
+template rex2_activation() {
+    expand require_apx();
+}
+
+program REX2_ACTIVATION route "REX2_ACTIVATION" = rex2_activation();
+
+// Intel APX rev. 9 §§3.1.2.3.1 and 3.1.2.4. The decoder normalizes NDD to
+// (destination, left, right) and ND=0 to (destination/left, right). All source
+// reads use the encoded arithmetic width, including any memory operand.
+fragment apx_alu_inputs(ndd: const) -> (lhs, rhs) {
+    expand require_apx();
+    let active = const 1 : bits<1>;
+    static if ndd {
+        static if operand_is_memory(1) {
+            expand check_apx_memory_operand(1, active);
+        }
+        static if operand_is_memory(2) {
+            expand check_apx_memory_operand(2, active);
+        }
+        let left = read operand 1 : bits<operand_width(0)>;
+        let right = read operand 2 : bits<operand_width(0)>;
+    } else {
+        static if operand_is_memory(0) {
+            expand check_apx_memory_operand(0, active);
+        }
+        static if operand_is_memory(1) {
+            expand check_apx_memory_operand(1, active);
+        }
+        let left = read operand 0 : bits<operand_width(0)>;
+        let right = read operand 1 : bits<operand_width(0)>;
+    }
+    let lhs = snapshot(left) : bits<operand_width(0)>;
+    let rhs = snapshot(right) : bits<operand_width(0)>;
+}
+
+fragment apx_alu_write(ndd: const, result: value) {
+    static if ndd {
+        expand write_apx_zero_upper(result);
+    } else {
+        write operand 0 <- result;
+    }
+}
+
+template apx_arithmetic<Op: binop>(ndd: width, nf: width, subtract: width) {
+    expand apx_alu_inputs(ndd) -> (lhs, rhs);
+    let result = binop Op(lhs, rhs) : bits<operand_width(0)>;
+    expand apx_alu_write(ndd, result);
+    static if nf {
+    } else {
+        static if subtract {
+            emit_flags sub(result: result, a: lhs, b: rhs) : bits<operand_width(0)>;
+        } else {
+            emit_flags add(result: result, a: lhs, b: rhs) : bits<operand_width(0)>;
+        }
+    }
+    finish fallthrough;
+}
+
+// ADC and SBB reserve NF=1. The input carry participates in the result and
+// the corresponding flags recipe before any update of the architectural CF.
+template apx_carry_arithmetic<Op: binop>(ndd: width, subtract: width) {
+    expand apx_alu_inputs(ndd) -> (lhs, rhs);
+    let cf = read flag carry;
+    let carry = zext(cf) : bits<operand_width(0)>;
+    let partial = binop Op(lhs, rhs) : bits<operand_width(0)>;
+    let result = binop Op(partial, carry) : bits<operand_width(0)>;
+    expand apx_alu_write(ndd, result);
+    static if subtract {
+        emit_flags sbb(result: result, a: lhs, b: rhs) : bits<operand_width(0)>;
+    } else {
+        emit_flags adc(result: result, a: lhs, b: rhs) : bits<operand_width(0)>;
+    }
+    finish fallthrough;
+}
+
+template apx_logic<Op: binop>(ndd: width, nf: width) {
+    expand apx_alu_inputs(ndd) -> (lhs, rhs);
+    let result = binop Op(lhs, rhs) : bits<operand_width(0)>;
+    expand apx_alu_write(ndd, result);
+    static if nf {
+    } else {
+        emit_flags logic(result: result, a: lhs, b: rhs) : bits<operand_width(0)>;
+        expand clear_logical_auxiliary();
+    }
+    finish fallthrough;
+}
+
+// Unary map 4 operations use operand 1 as the source with NDD and read
+// operand 0 before writing it in the destructive form.
+fragment apx_unary_input(ndd: const) -> (source) {
+    expand require_apx();
+    let active = const 1 : bits<1>;
+    static if ndd {
+        static if operand_is_memory(1) {
+            expand check_apx_memory_operand(1, active);
+        }
+        let input = read operand 1 : bits<operand_width(0)>;
+    } else {
+        static if operand_is_memory(0) {
+            expand check_apx_memory_operand(0, active);
+        }
+        let input = read operand 0 : bits<operand_width(0)>;
+    }
+    let source = snapshot(input) : bits<operand_width(0)>;
+}
+
+template apx_incdec<Op: binop>(ndd: width, nf: width, subtract: width) {
+    expand apx_unary_input(ndd) -> (source);
+    let one = const 1 : bits<operand_width(0)>;
+    let result = binop Op(source, one) : bits<operand_width(0)>;
+    expand apx_alu_write(ndd, result);
+    static if nf {
+    } else {
+        static if subtract {
+            flags over(result: result, a: source, b: one) : bits<operand_width(0)> {
+                status <- sub;
+                carry  <- preserve;
+            }
+        } else {
+            flags over(result: result, a: source, b: one) : bits<operand_width(0)> {
+                status <- add;
+                carry  <- preserve;
+            }
+        }
+    }
+    finish fallthrough;
+}
+
+template apx_neg(ndd: width, nf: width) {
+    expand apx_unary_input(ndd) -> (source);
+    let zero = const 0 : bits<operand_width(0)>;
+    let result = binop sub(zero, source) : bits<operand_width(0)>;
+    expand apx_alu_write(ndd, result);
+    static if nf {
+    } else {
+        emit_flags sub(result: result, a: zero, b: source) : bits<operand_width(0)>;
+    }
+    finish fallthrough;
+}
+
+// NOT always preserves status flags. Its EVEX.NF bit is reserved.
+template apx_not(ndd: width) {
+    expand apx_unary_input(ndd) -> (source);
+    let result = unop not(source) : bits<operand_width(0)>;
+    expand apx_alu_write(ndd, result);
+    finish fallthrough;
+}
+
+program APX_ADD route "APX_ADD" = apx_arithmetic<add>(0, 0, 0);
+program APX_ADD_NDD route "APX_ADD_NDD" = apx_arithmetic<add>(1, 0, 0);
+program APX_ADD_NF route "APX_ADD_NF" = apx_arithmetic<add>(0, 1, 0);
+program APX_ADD_NDD_NF route "APX_ADD_NDD_NF" = apx_arithmetic<add>(1, 1, 0);
+program APX_OR route "APX_OR" = apx_logic<or>(0, 0);
+program APX_OR_NDD route "APX_OR_NDD" = apx_logic<or>(1, 0);
+program APX_OR_NF route "APX_OR_NF" = apx_logic<or>(0, 1);
+program APX_OR_NDD_NF route "APX_OR_NDD_NF" = apx_logic<or>(1, 1);
+program APX_ADC route "APX_ADC" = apx_carry_arithmetic<add>(0, 0);
+program APX_ADC_NDD route "APX_ADC_NDD" = apx_carry_arithmetic<add>(1, 0);
+program APX_SBB route "APX_SBB" = apx_carry_arithmetic<sub>(0, 1);
+program APX_SBB_NDD route "APX_SBB_NDD" = apx_carry_arithmetic<sub>(1, 1);
+program APX_AND route "APX_AND" = apx_logic<and>(0, 0);
+program APX_AND_NDD route "APX_AND_NDD" = apx_logic<and>(1, 0);
+program APX_AND_NF route "APX_AND_NF" = apx_logic<and>(0, 1);
+program APX_AND_NDD_NF route "APX_AND_NDD_NF" = apx_logic<and>(1, 1);
+program APX_SUB route "APX_SUB" = apx_arithmetic<sub>(0, 0, 1);
+program APX_SUB_NDD route "APX_SUB_NDD" = apx_arithmetic<sub>(1, 0, 1);
+program APX_SUB_NF route "APX_SUB_NF" = apx_arithmetic<sub>(0, 1, 1);
+program APX_SUB_NDD_NF route "APX_SUB_NDD_NF" = apx_arithmetic<sub>(1, 1, 1);
+program APX_XOR route "APX_XOR" = apx_logic<xor>(0, 0);
+program APX_XOR_NDD route "APX_XOR_NDD" = apx_logic<xor>(1, 0);
+program APX_XOR_NF route "APX_XOR_NF" = apx_logic<xor>(0, 1);
+program APX_XOR_NDD_NF route "APX_XOR_NDD_NF" = apx_logic<xor>(1, 1);
+program APX_INC route "APX_INC" = apx_incdec<add>(0, 0, 0);
+program APX_INC_NDD route "APX_INC_NDD" = apx_incdec<add>(1, 0, 0);
+program APX_INC_NF route "APX_INC_NF" = apx_incdec<add>(0, 1, 0);
+program APX_INC_NDD_NF route "APX_INC_NDD_NF" = apx_incdec<add>(1, 1, 0);
+program APX_DEC route "APX_DEC" = apx_incdec<sub>(0, 0, 1);
+program APX_DEC_NDD route "APX_DEC_NDD" = apx_incdec<sub>(1, 0, 1);
+program APX_DEC_NF route "APX_DEC_NF" = apx_incdec<sub>(0, 1, 1);
+program APX_DEC_NDD_NF route "APX_DEC_NDD_NF" = apx_incdec<sub>(1, 1, 1);
+program APX_NEG route "APX_NEG" = apx_neg(0, 0);
+program APX_NEG_NDD route "APX_NEG_NDD" = apx_neg(1, 0);
+program APX_NEG_NF route "APX_NEG_NF" = apx_neg(0, 1);
+program APX_NEG_NDD_NF route "APX_NEG_NDD_NF" = apx_neg(1, 1);
+program APX_NOT route "APX_NOT" = apx_not(0);
+program APX_NOT_NDD route "APX_NOT_NDD" = apx_not(1);

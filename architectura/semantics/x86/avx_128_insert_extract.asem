@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.avx_128_insert_extract;
+import "avx_activation.asem";
 
 // Explicit AVX 128-bit insert/extract programs from the handwritten
 // VINSERT128 and VEXTRACT128 definitions in archsem-x86/src/programs.rs.
@@ -7,6 +8,7 @@ module x86.avx_128_insert_extract;
 // 128-bit lanes in the 256-bit vector via imm8 & 1.
 
 template extract_128() {
+    expand avx_require_state(0);
     let src = read operand 1 : bits<operand_width(1)>;
     let elem = vec_extract(src, and(imm_of_operand(2), 1)) : bits<128>;
     write operand 0 <- elem;
@@ -14,6 +16,7 @@ template extract_128() {
 }
 
 template insert_128() {
+    expand avx_require_state(0);
     let dst = read operand 1 : bits<operand_width(0)>;
     let elem = read operand 2 : bits<128>;
     let dst = vec_insert(dst, elem, and(imm_of_operand(3), 1));
@@ -31,6 +34,10 @@ form VINSERTF128_YMM_YMM_XMMM128_IMM8 for VINSERTF128 {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering lane_insert;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -42,6 +49,10 @@ form VEXTRACTF128_XMMM128_YMM_IMM8 for VEXTRACTF128 {
     family vex;
     modes(32, 64);
     features(avx);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering lane_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<256>;
@@ -52,6 +63,10 @@ form VINSERTI128_YMM_YMM_XMMM128_IMM8 for VINSERTI128 {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering lane_insert;
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
@@ -63,6 +78,10 @@ form VEXTRACTI128_XMMM128_YMM_IMM8 for VEXTRACTI128 {
     family vex;
     modes(32, 64);
     features(avx2);
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
     lowering lane_extract;
     operand 0 write rm vector : bits<128>;
     operand 1 read reg vector : bits<256>;

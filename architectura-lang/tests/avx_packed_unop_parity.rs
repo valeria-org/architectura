@@ -6,6 +6,8 @@
 //! compiler's lowest-free-slot allocation: the broadcast scalar is slot 0, the
 //! source vector slot 1, and the result slot 2.
 
+mod common;
+
 use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
@@ -74,17 +76,17 @@ fn expected_avx_packed_unop(op: UnOp, elem_bits: i64, log2_lanes: i64) -> String
 
 #[test]
 fn avx_packed_unop_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_packed_unop.asem"))
-            .expect("read avx_packed_unop.asem");
-    let generated = architectura_lang::compile_to_rust("avx_packed_unop.asem", &source)
-        .unwrap_or_else(|diagnostics| {
-            panic!(
-                "avx_packed_unop.asem must compile:\n{}",
-                diagnostics.render()
-            )
-        });
+    let path = repo_root().join("architectura/semantics/x86/avx_packed_unop.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_packed_unop.asem");
+    let loader = architectura_lang::FileLoader::new("avx_packed_unop.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_packed_unop.asem", &source, &loader)
+            .unwrap_or_else(|diagnostics| {
+                panic!(
+                    "avx_packed_unop.asem must compile:\n{}",
+                    diagnostics.render()
+                )
+            });
 
     assert!(
         !generated.trim().is_empty(),
@@ -94,12 +96,9 @@ fn avx_packed_unop_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_preserves_unary_operation_width_and_lane_count() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_packed_unop.asem"))
-            .expect("read avx_packed_unop.asem");
-    let unit = architectura_lang::compile("avx_packed_unop.asem", &source)
-        .unwrap_or_else(|diagnostics| panic!("must compile:\n{}", diagnostics.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_packed_unop.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_packed_unop.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, op, elem_bits, log2_lanes) in [
         ("VPLZCNTD", UnOp::Clz, 32, 5),

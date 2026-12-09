@@ -1,0 +1,42 @@
+language asem 1.0;
+module x86.x87_activation;
+import "registers.asem";
+
+fault X87_NM = "#NM" trigger floating_point class fault;
+
+// Intel SDM Vol. 3A §2.5 and AMD APM Vol. 2 "Control Registers".
+// x87 opcodes and FXSAVE/FXRSTOR trap before touching operand memory.
+fragment x87_require_device() {
+    let cr0 = read reg CR0 : bits<64>;
+    let disabled = binop or(cr0[CR0.EM], cr0[CR0.TS]) : bits<1>;
+    fault X87_NM when disabled;
+}
+
+// Intel SDM Vol. 1 §8.7.1: waiting operations test the saved exception
+// summary flag. Mask changes and state restores update it separately.
+// The current delivery model is CR0.NE=1 (#MF).
+fragment x87_pending_exception() {
+    let sw = read reg FPSW : bits<16>;
+    fault MF when sw[FPSW.ES];
+}
+
+// WAIT/FWAIT checks MP and TS independently of EM.
+fragment x87_require_wait_device() -> (cr0) {
+    let cr0 = read reg CR0 : bits<64>;
+    let switched = binop and(cr0[CR0.MP], cr0[CR0.TS]) : bits<1>;
+    fault X87_NM when switched;
+}
+
+fragment x87_wait_instruction() {
+    expand x87_require_wait_device() -> (cr0);
+    expand x87_pending_exception();
+}
+
+// The assembler's waiting spelling puts a standalone WAIT before an FN
+// opcode. WAIT can deliver a pending exception before the FN device check.
+fragment x87_prepare_control(waits: const) {
+    static if waits {
+        expand x87_wait_instruction();
+    }
+    expand x87_require_device();
+}

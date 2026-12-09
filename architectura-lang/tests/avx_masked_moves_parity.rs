@@ -10,6 +10,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::BinOp;
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -240,22 +242,19 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
 }
 
 fn load_unit() -> architectura_lang::CompiledUnit {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_masked_moves.asem"))
-            .expect("read avx_masked_moves.asem");
-    architectura_lang::compile("avx_masked_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("Asem source must compile and verify:\n{}", d.render()))
+    let path = repo_root().join("architectura/semantics/x86/avx_masked_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_masked_moves.asem");
+    common::compile_with_avx_enabled(&path, &source)
 }
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_masked_moves.asem"))
-            .expect("read avx_masked_moves.asem");
-    let generated = architectura_lang::compile_to_rust("avx_masked_moves.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_masked_moves.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_masked_moves.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_masked_moves.asem");
+    let loader = architectura_lang::FileLoader::new("avx_masked_moves.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_masked_moves.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_masked_moves.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -270,6 +269,10 @@ fn packed_moves_match_handwritten_streams() {
         ("VMOVAPS", 32, 5),
         ("VMOVUPD", 64, 6),
         ("VMOVAPD", 64, 6),
+        ("VMOVUPS.evex", 32, 5),
+        ("VMOVAPS.evex", 32, 5),
+        ("VMOVUPD.evex", 64, 6),
+        ("VMOVAPD.evex", 64, 6),
         ("VMOVDQA32", 32, 5),
         ("VMOVDQA64", 64, 6),
         ("VMOVDQU8", 8, 3),

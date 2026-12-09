@@ -2,46 +2,104 @@ language asem 1.0;
 module x86.fp_sqrt;
 import "mxcsr.asem";
 
-// MXCSR.RC is named by every arithmetic op in this module, via
-// `round(control_reg MXCSR)`.
-//
-// addps.pdf (and divps/mulps/subps/sqrtps), EVEX Operation:
-//   IF (VL = 512) AND (EVEX.b = 1) THEN SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(EVEX.RC);
-//   ELSE SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(MXCSR.RC); FI;
-// The `{er}` arm models the first branch; the `else` arm now names MXCSR rather
-// than reaching a rounding-free `vec_fp_binop`/`fp_binop`, which carried no
-// `RoundSrc` at all and so recorded no MXCSR read — an omission in a summary
-// documented as a conservative *may*-effect set, i.e. the unsound direction.
-//
-// Both halves bind the IEEE exception status of the square root and fold it
-// into MXCSR's sticky flags. The packed form raises one status for the whole
-// vector -- the union of what every lane raised -- because MXCSR has one set of
-// six bits, as in `packed_fp_binary.asem`. Unmasked-exception `#XM` delivery is
-// the residual fault facet named by the coverage audit.
+fragment simd_sqrt_daz() -> (daz) {
+    let control = read reg MXCSR : bits<32>;
+    let daz = snapshot(control[MXCSR.DAZ]) : bits<1>;
+}
 
-template packed_sqrt(elem_bits: width, lane_count: width) {
+// Intel SDM Vol. 1, Tables D-10 and D-13. Handle x86's NaN payload and
+// denormal rules before asking for the rounded result. A negative denormal
+// raises invalid alone, or becomes negative zero with DAZ.
+fragment simd_sqrt_element(source: value, daz: value, elem_bits: const, mant_bits: const)
+    -> (result, raised) {
+    let zero = const 0 : bits<elem_bits>;
+    let magnitude_mask = const mask(sub(elem_bits, 1)) : bits<elem_bits>;
+    let min_normal = const shl(1, mant_bits) : bits<elem_bits>;
+    let infinity = const xor(mask(sub(elem_bits, 1)), mask(mant_bits)) : bits<elem_bits>;
+    let quiet_bit = const shl(1, sub(mant_bits, 1)) : bits<elem_bits>;
+    let sign_bit = const shl(1, sub(elem_bits, 1)) : bits<elem_bits>;
+    let indefinite = binop or(infinity, quiet_bit) : bits<elem_bits>;
+    let indefinite = binop or(indefinite, sign_bit) : bits<elem_bits>;
+    let magnitude = binop and(source, magnitude_mask) : bits<elem_bits>;
+    let nonzero = cmp ne(magnitude, zero);
+    let negative = cmp slt(source, zero);
+    let tiny = cmp ult(magnitude, min_normal);
+    let denormal = binop and(tiny, nonzero) : bits<1>;
+    let flush = binop and(daz, denormal) : bits<1>;
+    let sign = binop andnot(source, magnitude_mask) : bits<elem_bits>;
+    let nan = cmp ugt(magnitude, infinity);
+    let negative_nonzero = binop and(negative, nonzero) : bits<1>;
+    let negative_number = binop andnot(negative_nonzero, nan) : bits<1>;
+    let invalid_number = binop andnot(negative_number, flush) : bits<1>;
+    let exceptional = binop or(invalid_number, nan) : bits<1>;
+    let adjusted = select(flush, sign, source);
+    let input = select(exceptional, zero, adjusted);
+    static if has_embedded_rounding {
+        let root = fp_unop_ex sqrt(input) : bits<elem_bits> round(embedded, control_reg MXCSR);
+        let status = const 0 : bits<32>;
+    } else {
+        let root = fp_unop_ex sqrt(input) : bits<elem_bits> round(control_reg MXCSR) status(status);
+    }
+    let quieted = binop or(source, quiet_bit) : bits<elem_bits>;
+    let exception_result = select(nan, quieted, indefinite);
+    let result = select(exceptional, exception_result, root);
+
+    static if suppresses_all_exceptions {
+        let raised = const 0 : bits<32>;
+    } else {
+        let quiet_field = binop and(source, quiet_bit) : bits<elem_bits>;
+        let signaling = cmp eq(quiet_field, zero);
+        let snan = binop and(nan, signaling) : bits<1>;
+        let invalid = binop or(invalid_number, snan) : bits<1>;
+        let positive_denormal = binop andnot(denormal, negative) : bits<1>;
+        let denormal_used = binop andnot(positive_denormal, flush) : bits<1>;
+        let invalid_flag = zext(invalid) : bits<32>;
+        let denormal_flag = select(denormal_used, (const 32 : bits<32>), (const 0 : bits<32>));
+        let precision_flag = binop and(status, (const 16 : bits<32>)) : bits<32>;
+        let raised = binop or(invalid_flag, denormal_flag) : bits<32>;
+        let raised = binop or(raised, precision_flag) : bits<32>;
+    }
+}
+
+template packed_sqrt(elem_bits: width, mant_bits: width, lane_count: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let src = read operand 1 : bits<128>;
-    let result = vec_fp_unop_ex sqrt(src) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
+    let (daz) = simd_sqrt_daz();
+    let result = const 0 : bits<128>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+        let element = vec_extract(src, lane) : bits<elem_bits>;
+        expand simd_sqrt_element(element, daz, elem_bits, mant_bits) -> (root, status);
+        let result = vec_insert(result, root, lane);
+        let raised = binop or(raised, status) : bits<32>;
+    }
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
-template scalar_sqrt(elem_bits: width) {
+template scalar_sqrt(elem_bits: width, mant_bits: width) {
+    expand sse_require_state();
     let dst = read operand 0 : bits<128>;
-    let src = read operand 1 : bits<128>;
-    let element = vec_extract(src, 0) : bits<elem_bits>;
-    let root = fp_unop_ex sqrt(element) : bits<elem_bits> round(control_reg MXCSR) status(raised);
+    static if operand_is_memory(1) {
+        let element = read operand 1 : bits<elem_bits>;
+    } else {
+        let src = read operand 1 : bits<128>;
+        let element = vec_extract(src, 0) : bits<elem_bits>;
+    }
+    let (daz) = simd_sqrt_daz();
+    expand simd_sqrt_element(element, daz, elem_bits, mant_bits) -> (root, raised);
     let result = vec_insert(dst, root, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
-program SQRTPS route "SQRTPS" = packed_sqrt(32, 4);
-program SQRTPD route "SQRTPD" = packed_sqrt(64, 2);
-program SQRTSS route "SQRTSS" = scalar_sqrt(32);
-program SQRTSD route "SQRTSD" = scalar_sqrt(64);
+program SQRTPS route "SQRTPS" = packed_sqrt(32, 23, 4);
+program SQRTPD route "SQRTPD" = packed_sqrt(64, 52, 2);
+program SQRTSS route "SQRTSS" = scalar_sqrt(32, 23);
+program SQRTSD route "SQRTSD" = scalar_sqrt(64, 52);
 form SQRTPS_XMM_XMMM128 for SQRTPS {
     decoder "Sqrtps_xmm_xmmm128";
     family legacy;
@@ -52,6 +110,8 @@ form SQRTPS_XMM_XMMM128 for SQRTPS {
     operand 1 read rm vector : bits<128>;
     // MXCSR.RC is the rounding source; the sticky status flags are updated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form SQRTPD_XMM_XMMM128 for SQRTPD {
@@ -64,6 +124,8 @@ form SQRTPD_XMM_XMMM128 for SQRTPD {
     operand 1 read rm vector : bits<128>;
     // MXCSR.RC is the rounding source; the sticky status flags are updated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form SQRTSS_XMM_XMMM32 for SQRTSS {
@@ -76,6 +138,8 @@ form SQRTSS_XMM_XMMM32 for SQRTSS {
     operand 1 read rm vector : bits<32>;
     // MXCSR.RC is the rounding source; the sticky status flags are updated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 
 form SQRTSD_XMM_XMMM64 for SQRTSD {
@@ -88,4 +152,6 @@ form SQRTSD_XMM_XMMM64 for SQRTSD {
     operand 1 read rm vector : bits<64>;
     // MXCSR.RC is the rounding source; the sticky status flags are updated.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }

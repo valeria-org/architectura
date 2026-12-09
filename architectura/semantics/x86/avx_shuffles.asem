@@ -1,16 +1,19 @@
 language asem 1.0;
 module x86.avx_shuffles;
+import "avx_activation.asem";
 
 // VEX/EVEX packed shuffle family.  The selectors stay within each 128-bit
 // lane, while the destination width determines how many 128-bit lanes are
 // materialized (128, 256, or 512 bits).  Every route uses a masked vector
 // write so EVEX merge/zero masking is preserved; the VEX forms naturally take
 // the unmasked path and clear the inactive upper destination bits.
+// EVEX classes E4NF and E4NF.nb access memory even with every output masked off.
 
 // VPSHUFD is the one member of this family that accepts an EVEX memory
 // broadcast.  With {1toN}, the one 32-bit source element is replicated before
 // the immediate-controlled per-128-bit-lane shuffle.
-template vpshufd() {
+template vpshufd(evex: width) {
+    expand avx_require_state(evex);
     static if has_broadcast {
         let scalar = read operand 1 : bits<32>;
         let source = vec_broadcast(scalar) lanes(32, shr(operand_width(0), 5));
@@ -35,7 +38,8 @@ template vpshufd() {
 // VPSHUFB has no EVEX broadcast form: the data and control operands are both
 // full-width vectors.  The low nibble selects a byte in the current 128-bit
 // lane, and bit 7 selects a zero result.
-template vpshufb() {
+template vpshufb(evex: width) {
+    expand avx_require_state(evex);
     let source = read operand 1 : bits<operand_width(0)>;
     let control = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -67,7 +71,8 @@ template vpshufb() {
 // VPSHUFLW/VPSHUFHW operate on the selected four words of every 128-bit
 // lane and copy the other four words unchanged.  The loop index is the output
 // word within the full vector; four iterations correspond to one 128-bit lane.
-template vpshuf_word(word_offset: width) {
+template vpshuf_word(word_offset: width, evex: width) {
+    expand avx_require_state(evex);
     let source = read operand 1 : bits<operand_width(0)>;
     let result = snapshot(source) : bits<operand_width(0)>;
     static for lane in 0 .. shr(operand_width(0), 5) {
@@ -91,10 +96,14 @@ template vpshuf_word(word_offset: width) {
     finish fallthrough;
 }
 
-program VPSHUFD route "VPSHUFD" = vpshufd();
-program VPSHUFB route "VPSHUFB" = vpshufb();
-program VPSHUFLW route "VPSHUFLW" = vpshuf_word(0);
-program VPSHUFHW route "VPSHUFHW" = vpshuf_word(4);
+program VPSHUFD route "VPSHUFD" = vpshufd(0);
+program VPSHUFB route "VPSHUFB" = vpshufb(0);
+program VPSHUFLW route "VPSHUFLW" = vpshuf_word(0, 0);
+program VPSHUFHW route "VPSHUFHW" = vpshuf_word(4, 0);
+program VPSHUFD_EVEX route "VPSHUFD.evex" = vpshufd(1);
+program VPSHUFB_EVEX route "VPSHUFB.evex" = vpshufb(1);
+program VPSHUFLW_EVEX route "VPSHUFLW.evex" = vpshuf_word(0, 1);
+program VPSHUFHW_EVEX route "VPSHUFHW.evex" = vpshuf_word(4, 1);
 
 form VPSHUFD_XMM_XMMM128_IMM8 for VPSHUFD {
     decoder "VEX_Vpshufd_xmm_xmmm128_imm8";
@@ -105,6 +114,12 @@ form VPSHUFD_XMM_XMMM128_IMM8 for VPSHUFD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSHUFD_YMM_YMMM256_IMM8 for VPSHUFD {
     decoder "VEX_Vpshufd_ymm_ymmm256_imm8";
@@ -115,6 +130,12 @@ form VPSHUFD_YMM_YMMM256_IMM8 for VPSHUFD {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSHUFHW_XMM_XMMM128_IMM8 for VPSHUFHW {
     decoder "VEX_Vpshufhw_xmm_xmmm128_imm8";
@@ -125,6 +146,12 @@ form VPSHUFHW_XMM_XMMM128_IMM8 for VPSHUFHW {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSHUFHW_YMM_YMMM256_IMM8 for VPSHUFHW {
     decoder "VEX_Vpshufhw_ymm_ymmm256_imm8";
@@ -135,6 +162,12 @@ form VPSHUFHW_YMM_YMMM256_IMM8 for VPSHUFHW {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSHUFLW_XMM_XMMM128_IMM8 for VPSHUFLW {
     decoder "VEX_Vpshuflw_xmm_xmmm128_imm8";
@@ -145,6 +178,12 @@ form VPSHUFLW_XMM_XMMM128_IMM8 for VPSHUFLW {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSHUFLW_YMM_YMMM256_IMM8 for VPSHUFLW {
     decoder "VEX_Vpshuflw_ymm_ymmm256_imm8";
@@ -155,6 +194,12 @@ form VPSHUFLW_YMM_YMMM256_IMM8 for VPSHUFLW {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSHUFB_XMM_XMM_XMMM128 for VPSHUFB {
     decoder "VEX_Vpshufb_xmm_xmm_xmmm128";
@@ -165,6 +210,12 @@ form VPSHUFB_XMM_XMM_XMMM128 for VPSHUFB {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPSHUFB_YMM_YMM_YMMM256 for VPSHUFB {
     decoder "VEX_Vpshufb_ymm_ymm_ymmm256";
@@ -175,8 +226,14 @@ form VPSHUFB_YMM_YMM_YMMM256 for VPSHUFB {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFD_XMM_K1Z_XMMM128B32_IMM8 for VPSHUFD {
+form EVEX_VPSHUFD_XMM_K1Z_XMMM128B32_IMM8 for VPSHUFD_EVEX {
     decoder "EVEX_Vpshufd_xmm_k1z_xmmm128b32_imm8";
     family evex;
     modes(32, 64);
@@ -189,8 +246,12 @@ form EVEX_VPSHUFD_XMM_K1Z_XMMM128B32_IMM8 for VPSHUFD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFD_YMM_K1Z_YMMM256B32_IMM8 for VPSHUFD {
+form EVEX_VPSHUFD_YMM_K1Z_YMMM256B32_IMM8 for VPSHUFD_EVEX {
     decoder "EVEX_Vpshufd_ymm_k1z_ymmm256b32_imm8";
     family evex;
     modes(32, 64);
@@ -203,8 +264,12 @@ form EVEX_VPSHUFD_YMM_K1Z_YMMM256B32_IMM8 for VPSHUFD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSHUFD {
+form EVEX_VPSHUFD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSHUFD_EVEX {
     decoder "EVEX_Vpshufd_zmm_k1z_zmmm512b32_imm8";
     family evex;
     modes(32, 64);
@@ -217,8 +282,12 @@ form EVEX_VPSHUFD_ZMM_K1Z_ZMMM512B32_IMM8 for VPSHUFD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFHW_XMM_K1Z_XMMM128_IMM8 for VPSHUFHW {
+form EVEX_VPSHUFHW_XMM_K1Z_XMMM128_IMM8 for VPSHUFHW_EVEX {
     decoder "EVEX_Vpshufhw_xmm_k1z_xmmm128_imm8";
     family evex;
     modes(32, 64);
@@ -230,8 +299,12 @@ form EVEX_VPSHUFHW_XMM_K1Z_XMMM128_IMM8 for VPSHUFHW {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFHW_YMM_K1Z_YMMM256_IMM8 for VPSHUFHW {
+form EVEX_VPSHUFHW_YMM_K1Z_YMMM256_IMM8 for VPSHUFHW_EVEX {
     decoder "EVEX_Vpshufhw_ymm_k1z_ymmm256_imm8";
     family evex;
     modes(32, 64);
@@ -243,8 +316,12 @@ form EVEX_VPSHUFHW_YMM_K1Z_YMMM256_IMM8 for VPSHUFHW {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFHW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFHW {
+form EVEX_VPSHUFHW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFHW_EVEX {
     decoder "EVEX_Vpshufhw_zmm_k1z_zmmm512_imm8";
     family evex;
     modes(32, 64);
@@ -256,8 +333,12 @@ form EVEX_VPSHUFHW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFHW {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFLW_XMM_K1Z_XMMM128_IMM8 for VPSHUFLW {
+form EVEX_VPSHUFLW_XMM_K1Z_XMMM128_IMM8 for VPSHUFLW_EVEX {
     decoder "EVEX_Vpshuflw_xmm_k1z_xmmm128_imm8";
     family evex;
     modes(32, 64);
@@ -269,8 +350,12 @@ form EVEX_VPSHUFLW_XMM_K1Z_XMMM128_IMM8 for VPSHUFLW {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFLW_YMM_K1Z_YMMM256_IMM8 for VPSHUFLW {
+form EVEX_VPSHUFLW_YMM_K1Z_YMMM256_IMM8 for VPSHUFLW_EVEX {
     decoder "EVEX_Vpshuflw_ymm_k1z_ymmm256_imm8";
     family evex;
     modes(32, 64);
@@ -282,8 +367,12 @@ form EVEX_VPSHUFLW_YMM_K1Z_YMMM256_IMM8 for VPSHUFLW {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFLW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFLW {
+form EVEX_VPSHUFLW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFLW_EVEX {
     decoder "EVEX_Vpshuflw_zmm_k1z_zmmm512_imm8";
     family evex;
     modes(32, 64);
@@ -295,8 +384,12 @@ form EVEX_VPSHUFLW_ZMM_K1Z_ZMMM512_IMM8 for VPSHUFLW {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFB_XMM_K1Z_XMM_XMMM128 for VPSHUFB {
+form EVEX_VPSHUFB_XMM_K1Z_XMM_XMMM128 for VPSHUFB_EVEX {
     decoder "EVEX_Vpshufb_xmm_k1z_xmm_xmmm128";
     family evex;
     modes(32, 64);
@@ -308,8 +401,12 @@ form EVEX_VPSHUFB_XMM_K1Z_XMM_XMMM128 for VPSHUFB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFB_YMM_K1Z_YMM_YMMM256 for VPSHUFB {
+form EVEX_VPSHUFB_YMM_K1Z_YMM_YMMM256 for VPSHUFB_EVEX {
     decoder "EVEX_Vpshufb_ymm_k1z_ymm_ymmm256";
     family evex;
     modes(32, 64);
@@ -321,8 +418,12 @@ form EVEX_VPSHUFB_YMM_K1Z_YMM_YMMM256 for VPSHUFB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPSHUFB_ZMM_K1Z_ZMM_ZMMM512 for VPSHUFB {
+form EVEX_VPSHUFB_ZMM_K1Z_ZMM_ZMMM512 for VPSHUFB_EVEX {
     decoder "EVEX_Vpshufb_zmm_k1z_zmm_zmmm512";
     family evex;
     modes(32, 64);
@@ -334,4 +435,8 @@ form EVEX_VPSHUFB_ZMM_K1Z_ZMM_ZMMM512 for VPSHUFB {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

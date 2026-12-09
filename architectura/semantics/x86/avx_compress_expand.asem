@@ -1,34 +1,45 @@
 language asem 1.0;
 module x86.avx_compress_expand;
+import "avx_activation.asem";
+import "masked_store.asem";
 
-// Exact translations of the handwritten VPCOMPRESS*/VPEXPAND* programs.
+// A memory form without a writemask transfers the full packed operand.
+// A masked memory form accesses only the dense prefix selected by the mask.
 // The cursor is the runtime popcount of the mask prefix, and therefore remains
 // an ordinary value in the stream rather than a compile-time loop index.
 
 template compress(elem_bits: width, log2_lanes: width, byte_width: width) {
+    expand avx_require_state(1);
     static if operand_is_memory(0) {
-        let address = effective_address operand 0;
-        let source = read operand 1 : bits<operand_width(1)>;
-        let mask = read write_mask : bits<64>;
-        let cursor = const 0 : bits<addr_width>;
-        let element_bytes = const byte_width : bits<addr_width>;
+        static if has_write_mask {
+            let address = effective_address operand 0;
+            let source = read operand 1 : bits<operand_width(1)>;
+            let mask = read write_mask : bits<64>;
+            expand probe_masked_store(address, mask, shr(operand_width(1), log2_lanes), byte_width, 1);
+            let cursor = const 0 : bits<addr_width>;
+            let element_bytes = const byte_width : bits<addr_width>;
 
-        static for lane in 0 .. shr(operand_width(1), log2_lanes) {
-            let lane_index = const lane : bits<64>;
-            let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
-            let one = const 1 : bits<64>;
-            let selected = binop and(shifted_mask, one) : bits<64>;
-            let zero = const 0 : bits<64>;
-            let active = cmp ne(selected, zero);
-            let value = vec_extract(source, lane) : bits<elem_bits>;
-            let byte_offset = binop mul(cursor, element_bytes) : bits<addr_width>;
-            let destination = binop add(address, byte_offset) : bits<addr_width>;
-            store_cond(destination, value, active);
-            let cursor_increment = zext(selected) : bits<addr_width>;
-            let cursor = binop add(cursor, cursor_increment) : bits<addr_width>;
+            static for lane in 0 .. shr(operand_width(1), log2_lanes) {
+                let lane_index = const lane : bits<64>;
+                let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
+                let one = const 1 : bits<64>;
+                let selected = binop and(shifted_mask, one) : bits<64>;
+                let zero = const 0 : bits<64>;
+                let active = cmp ne(selected, zero);
+                let value = vec_extract(source, lane) : bits<elem_bits>;
+                let byte_offset = binop mul(cursor, element_bytes) : bits<addr_width>;
+                let destination = binop add(address, byte_offset) : bits<addr_width>;
+                store_cond(destination, value, active);
+                let cursor_increment = zext(selected) : bits<addr_width>;
+                let cursor = binop add(cursor, cursor_increment) : bits<addr_width>;
+            }
+
+            finish fallthrough;
+        } else {
+            let source = read operand 1 : bits<operand_width(1)>;
+            write operand 0 <- source;
+            finish fallthrough;
         }
-
-        finish fallthrough;
     } else {
         let source = read operand 1 : bits<operand_width(1)>;
         let mask = read write_mask : bits<64>;
@@ -82,30 +93,37 @@ template compress(elem_bits: width, log2_lanes: width, byte_width: width) {
 }
 
 template expand(elem_bits: width, log2_lanes: width, byte_width: width) {
+    expand avx_require_state(1);
     static if operand_is_memory(1) {
-        let address = effective_address operand 1;
-        let mask = read write_mask : bits<64>;
-        let result = const 0 : bits<operand_width(0)>;
-        let cursor = const 0 : bits<addr_width>;
-        let element_bytes = const byte_width : bits<addr_width>;
+        static if has_write_mask {
+            let address = effective_address operand 1;
+            let mask = read write_mask : bits<64>;
+            let result = const 0 : bits<operand_width(0)>;
+            let cursor = const 0 : bits<addr_width>;
+            let element_bytes = const byte_width : bits<addr_width>;
 
-        static for lane in 0 .. shr(operand_width(0), log2_lanes) {
-            let lane_index = const lane : bits<64>;
-            let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
-            let one = const 1 : bits<64>;
-            let selected = binop and(shifted_mask, one) : bits<64>;
-            let zero = const 0 : bits<64>;
-            let active = cmp ne(selected, zero);
-            let byte_offset = binop mul(cursor, element_bytes) : bits<addr_width>;
-            let source_address = binop add(address, byte_offset) : bits<addr_width>;
-            let value = load_cond(source_address, active) : bits<elem_bits>;
-            let result = vec_insert(result, value, lane);
-            let cursor_increment = zext(selected) : bits<addr_width>;
-            let cursor = binop add(cursor, cursor_increment) : bits<addr_width>;
+            static for lane in 0 .. shr(operand_width(0), log2_lanes) {
+                let lane_index = const lane : bits<64>;
+                let shifted_mask = binop lshr(mask, lane_index) : bits<64>;
+                let one = const 1 : bits<64>;
+                let selected = binop and(shifted_mask, one) : bits<64>;
+                let zero = const 0 : bits<64>;
+                let active = cmp ne(selected, zero);
+                let byte_offset = binop mul(cursor, element_bytes) : bits<addr_width>;
+                let source_address = binop add(address, byte_offset) : bits<addr_width>;
+                let value = load_cond(source_address, active) : bits<elem_bits>;
+                let result = vec_insert(result, value, lane);
+                let cursor_increment = zext(selected) : bits<addr_width>;
+                let cursor = binop add(cursor, cursor_increment) : bits<addr_width>;
+            }
+
+            write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
+            finish fallthrough;
+        } else {
+            let source = read operand 1 : bits<operand_width(0)>;
+            write operand 0 <- source;
+            finish fallthrough;
         }
-
-        write masked operand 0 <- result lanes(elem_bits, shr(operand_width(0), log2_lanes));
-        finish fallthrough;
     } else {
         let source = read operand 1 : bits<operand_width(1)>;
         let mask = read write_mask : bits<64>;

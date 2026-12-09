@@ -1,8 +1,9 @@
-//! Exact parity for the runtime-mask VPCOMPRESS*/VPEXPAND* family. A binding
-//! name keeps one slot across the memory and register arms, so register-only
-//! bindings take fresh slots after the memory arm's.
+//! Exact parity for the VPCOMPRESS*/VPEXPAND* family. Unmasked memory forms
+//! use a full-width transfer, while masked forms retain the lane stream.
 
 use std::path::PathBuf;
+
+mod common;
 
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
@@ -102,80 +103,80 @@ fn expected_compress(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Str
     ]);
     let merge_body = ops([
         MicroOpRef::Const {
-            dst: 5,
+            dst: 4,
             val: ImmExprRef::Lane,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 6,
+            dst: 5,
             op: BinOp::LShr,
-            a: 2,
-            b: 5,
+            a: 0,
+            b: 4,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 7,
             op: BinOp::And,
-            a: 6,
-            b: 7,
+            a: 5,
+            b: 6,
             w: lit(64),
         },
         MicroOpRef::VExtract {
-            dst: 11,
+            dst: 8,
             vec: 1,
             lane: ImmExprRef::Lane,
             elem_bits: lit(elem_bits),
         },
         MicroOpRef::Zext {
-            dst: 16,
-            a: 11,
+            dst: 9,
+            a: 8,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 18,
+            dst: 11,
             op: BinOp::Mul,
             a: 3,
-            b: 17,
+            b: 10,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 19,
+            dst: 12,
             op: BinOp::Shl,
-            a: 16,
-            b: 18,
+            a: 9,
+            b: 11,
             w: operand_width(1),
         },
         MicroOpRef::Zext {
-            dst: 20,
-            a: 8,
+            dst: 13,
+            a: 7,
             w: operand_width(1),
         },
         // `0 - below_boundary`, previously a subtraction from the zero in slot 9.
         MicroOpRef::UnOp {
-            dst: 21,
-            op: UnOp::Neg,
-            a: 20,
-            w: operand_width(1),
-        },
-        MicroOpRef::BinOp {
-            dst: 22,
-            op: BinOp::And,
-            a: 19,
-            b: 21,
-            w: operand_width(1),
-        },
-        MicroOpRef::BinOp {
             dst: 15,
+            op: UnOp::Neg,
+            a: 13,
+            w: operand_width(1),
+        },
+        MicroOpRef::BinOp {
+            dst: 16,
+            op: BinOp::And,
+            a: 12,
+            b: 15,
+            w: operand_width(1),
+        },
+        MicroOpRef::BinOp {
+            dst: 2,
             op: BinOp::Or,
-            a: 15,
-            b: 22,
+            a: 2,
+            b: 16,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
             dst: 3,
             op: BinOp::Add,
             a: 3,
-            b: 20,
+            b: 13,
             w: operand_width(1),
         },
     ]);
@@ -183,93 +184,93 @@ fn expected_compress(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Str
     // so nothing above the packed elements survives, take the packed vector as
     // is; only merge-masking keeps the destination bits above them.
     let packed = [MicroOpRef::Snapshot {
-        dst: 23,
-        a: 15,
+        dst: 17,
+        a: 2,
         w: operand_width(1),
     }];
     let merge = [
         MicroOpRef::Const {
-            dst: 24,
+            dst: 18,
             val: lit(elem_bits),
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 25,
+            dst: 19,
             op: BinOp::Mul,
             a: 3,
-            b: 24,
+            b: 18,
             w: operand_width(1),
         },
         MicroOpRef::Const {
-            dst: 26,
+            dst: 20,
             val: operand_width(1),
             w: operand_width(1),
         },
         MicroOpRef::Cmp {
-            dst: 27,
+            dst: 21,
             op: CmpOp::ULt,
-            a: 25,
-            b: 26,
+            a: 19,
+            b: 20,
         },
         MicroOpRef::Const {
-            dst: 28,
+            dst: 22,
             val: lit(0),
             w: operand_width(1),
         },
         MicroOpRef::Select {
-            dst: 25,
-            cond: 27,
-            a: 25,
-            b: 28,
+            dst: 19,
+            cond: 21,
+            a: 19,
+            b: 22,
         },
         MicroOpRef::Const {
-            dst: 29,
+            dst: 23,
             val: lit(1),
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 30,
+            dst: 24,
             op: BinOp::Shl,
-            a: 29,
-            b: 25,
+            a: 23,
+            b: 19,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 31,
+            dst: 25,
             op: BinOp::Sub,
-            a: 30,
-            b: 29,
+            a: 24,
+            b: 23,
             w: operand_width(1),
         },
         MicroOpRef::UnOp {
-            dst: 32,
+            dst: 26,
             op: architectura_core::UnOp::Not,
-            a: 31,
+            a: 25,
             w: operand_width(1),
         },
         MicroOpRef::Select {
-            dst: 32,
-            cond: 27,
-            a: 32,
-            b: 28,
+            dst: 26,
+            cond: 21,
+            a: 26,
+            b: 22,
         },
         MicroOpRef::ReadOp {
-            dst: 33,
+            dst: 27,
             op: 0,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 34,
+            dst: 28,
             op: BinOp::And,
-            a: 33,
-            b: 32,
+            a: 27,
+            b: 26,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 23,
+            dst: 17,
             op: BinOp::Or,
-            a: 15,
-            b: 34,
+            a: 2,
+            b: 28,
             w: operand_width(1),
         },
     ];
@@ -319,9 +320,9 @@ fn expected_compress(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Str
             op: 1,
             w: operand_width(1),
         },
-        MicroOpRef::ReadWriteMask { dst: 2, w: lit(64) },
+        MicroOpRef::ReadWriteMask { dst: 0, w: lit(64) },
         MicroOpRef::Const {
-            dst: 15,
+            dst: 2,
             val: lit(0),
             w: operand_width(1),
         },
@@ -332,17 +333,17 @@ fn expected_compress(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Str
         },
         // Lane-independent, so hoisted out of the loop.
         MicroOpRef::Const {
-            dst: 7,
+            dst: 6,
             val: lit(1),
             w: lit(64),
         },
         MicroOpRef::Const {
-            dst: 17,
+            dst: 10,
             val: lit(elem_bits),
             w: operand_width(1),
         },
         MicroOpRef::Const {
-            dst: 9,
+            dst: 14,
             val: lit(0),
             w: operand_width(1),
         },
@@ -355,15 +356,29 @@ fn expected_compress(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Str
             then: &masked,
             els: &packed,
         },
-        MicroOpRef::WriteOp { op: 0, src: 23 },
+        MicroOpRef::WriteOp { op: 0, src: 17 },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
+    let unmasked = [
+        MicroOpRef::ReadOp {
+            dst: 1,
+            op: 1,
+            w: operand_width(1),
+        },
+        MicroOpRef::WriteOp { op: 0, src: 1 },
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ];
+    let memory_form = [MicroOpRef::StaticIf {
+        pred: BuildPred::HasWriteMask,
+        then: &then,
+        els: &unmasked,
+    }];
     let outer = [MicroOpRef::StaticIf {
         pred: BuildPred::OperandIsMemory(0),
-        then: &then,
+        then: &memory_form,
         els: &els,
     }];
-    format!("{}", display_sem_program(&SemProgramRef::new(35, &outer)))
+    format!("{}", display_sem_program(&SemProgramRef::new(29, &outer)))
 }
 
 fn expected_expand(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> String {
@@ -434,59 +449,59 @@ fn expected_expand(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Strin
     ]);
     let register_body = ops([
         MicroOpRef::Const {
-            dst: 5,
+            dst: 4,
             val: ImmExprRef::Lane,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 6,
+            dst: 5,
             op: BinOp::LShr,
             a: 1,
-            b: 5,
+            b: 4,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 8,
+            dst: 7,
             op: BinOp::And,
-            a: 6,
-            b: 7,
+            a: 5,
+            b: 6,
             w: lit(64),
         },
         MicroOpRef::BinOp {
-            dst: 17,
+            dst: 9,
             op: BinOp::Mul,
             a: 3,
-            b: 16,
+            b: 8,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
-            dst: 18,
+            dst: 10,
             op: BinOp::LShr,
-            a: 15,
-            b: 17,
+            a: 0,
+            b: 9,
             w: operand_width(1),
         },
         MicroOpRef::Trunc {
-            dst: 13,
-            a: 18,
+            dst: 11,
+            a: 10,
             w: lit(elem_bits),
         },
         MicroOpRef::VInsert {
             dst: 2,
             vec: 2,
-            elem: 13,
+            elem: 11,
             lane: ImmExprRef::Lane,
         },
         MicroOpRef::Zext {
-            dst: 14,
-            a: 8,
+            dst: 12,
+            a: 7,
             w: operand_width(1),
         },
         MicroOpRef::BinOp {
             dst: 3,
             op: BinOp::Add,
             a: 3,
-            b: 14,
+            b: 12,
             w: operand_width(1),
         },
     ]);
@@ -533,7 +548,7 @@ fn expected_expand(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Strin
     ];
     let register = [
         MicroOpRef::ReadOp {
-            dst: 15,
+            dst: 0,
             op: 1,
             w: operand_width(1),
         },
@@ -550,12 +565,12 @@ fn expected_expand(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Strin
         },
         // Lane-independent, so hoisted out of the loop.
         MicroOpRef::Const {
-            dst: 7,
+            dst: 6,
             val: lit(1),
             w: lit(64),
         },
         MicroOpRef::Const {
-            dst: 16,
+            dst: 8,
             val: lit(elem_bits),
             w: operand_width(1),
         },
@@ -571,22 +586,44 @@ fn expected_expand(elem_bits: i64, log2_lanes: i64, element_bytes: i64) -> Strin
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
+    let unmasked = [
+        MicroOpRef::ReadOp {
+            dst: 15,
+            op: 1,
+            w: operand_width(0),
+        },
+        MicroOpRef::WriteOp { op: 0, src: 15 },
+        MicroOpRef::Return(EffectSpecRef::FallThrough),
+    ];
+    let memory_form = [MicroOpRef::StaticIf {
+        pred: BuildPred::HasWriteMask,
+        then: &memory,
+        els: &unmasked,
+    }];
     let outer = [MicroOpRef::StaticIf {
         pred: BuildPred::OperandIsMemory(1),
-        then: &memory,
+        then: &memory_form,
         els: &register,
     }];
-    format!("{}", display_sem_program(&SemProgramRef::new(19, &outer)))
+    format!("{}", display_sem_program(&SemProgramRef::new(16, &outer)))
 }
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_compress_expand.asem"))
-            .expect("read avx_compress_expand.asem");
-    let generated = architectura_lang::compile_to_rust("avx_compress_expand.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_compress_expand.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_compress_expand.asem");
+    let loader = architectura_lang::FileLoader::new("avx_compress_expand.asem", &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(
+        "avx_compress_expand.asem",
+        &source,
+        &loader,
+    )
+    .unwrap_or_else(|diagnostics| {
+        panic!(
+            "avx_compress_expand.asem must compile:\n{}",
+            diagnostics.render()
+        )
+    });
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -594,13 +631,10 @@ fn checked_in_module_is_reproducible_from_asem() {
 }
 
 #[test]
-fn every_route_matches_the_exact_handwritten_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_compress_expand.asem"))
-            .expect("read avx_compress_expand.asem");
-    let unit = architectura_lang::compile("avx_compress_expand.asem", &source)
-        .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+fn every_route_matches_the_memory_and_register_streams() {
+    let path = repo_root().join("architectura/semantics/x86/avx_compress_expand.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_compress_expand.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
     for (route, expected) in [
         ("VPCOMPRESSB", expected_compress(8, 3, 1)),
         ("VPCOMPRESSW", expected_compress(16, 4, 2)),

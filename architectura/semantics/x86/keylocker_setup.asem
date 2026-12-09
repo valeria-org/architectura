@@ -1,0 +1,143 @@
+language asem 1.0;
+module x86.keylocker_setup;
+import "registers.asem";
+import "privilege.asem";
+
+fault KEYLOCKER_BAD_CONTROL = "#GP" trigger undefined class fault;
+
+// Inputs are EAX, the integrity key, and the low/high encryption halves.
+// Only entropy failure returns 1. In that case the internal wrapping key
+// stays intact.
+opaque intrinsic keylocker_install_wrapping_key {
+    identity: "x86.loadiwkey";
+    revision: 1;
+    reason: external_environment;
+    inputs: (state_selector, value, value, value);
+    outputs: (value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+// The provider takes the handle metadata followed by the AES key halves.
+// Results are IWKey attributes, the integrity tag, and the ciphertext halves.
+opaque intrinsic keylocker_wrap_key128 {
+    identity: "x86.encodekey128";
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value);
+    outputs: (value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+opaque intrinsic keylocker_wrap_key256 {
+    identity: "x86.encodekey256";
+    revision: 1;
+    reason: external_environment;
+    inputs: (value, value, value);
+    outputs: (value unknown, value unknown, value unknown, value unknown);
+    registers: ();
+    memory: none;
+    faults: none;
+    control: fall_through;
+    choices: none;
+    volatile: true;
+    fidelity: {
+        coverage: opaque_dataflow;
+        determinism: unknown;
+        choice_kinds: ();
+        facets: (external, ordering);
+        approximation: unknown;
+        evidence: (specification_review);
+        reasons: (opaque_primitive, missing_architectural_state);
+    };
+}
+
+fragment keylocker_setup_flags(zf: bits<1>) {
+    let zero = const 0 : bits<1>;
+    write flag zero <- zf;
+    write flag carry <- zero;
+    write flag overflow <- zero;
+    write flag sign <- zero;
+    write flag aux_carry <- zero;
+    write flag parity <- zero;
+}
+
+// Intel SDM Vol. 2A, LOADIWKEY.
+fragment keylocker_load_iwkey(load_options: bits<2>) {
+    expand require_ring0();
+    let control = read reg RAX : bits<32>;
+    // EAX[0] is NoBackup and the only valid KeySource values are 0 and 1.
+    let reserved = cmp ne(control[31:2], (const 0 : bits<30>));
+    let unavailable = binop andnot(control[1:0], load_options) : bits<2>;
+    let unsupported = cmp ne(unavailable, (const 0 : bits<2>));
+    let invalid = binop or(reserved, unsupported) : bits<1>;
+    fault KEYLOCKER_BAD_CONTROL when invalid code (const 0 : bits<32>);
+    let integrity = read reg VEC0 : bits<128>;
+    let high = read operand 0 : bits<128>;
+    let low = read operand 1 : bits<128>;
+    opaque (entropy_failed) = keylocker_install_wrapping_key(control, integrity, low, high) : bits<1>;
+    let failed = binop and(control[1:1], entropy_failed) : bits<1>;
+    expand keylocker_setup_flags(failed);
+}
+
+// Intel SDM Vol. 2A, ENCODEKEY128 and ENCODEKEY256.
+fragment keylocker_encode_key(wide: const, supported: bits<3>) {
+    let restrictions = read operand 1 : bits<32>;
+    let reserved = cmp ne(restrictions[31:3], (const 0 : bits<29>));
+    let unavailable = binop andnot(restrictions[2:0], supported) : bits<3>;
+    let unsupported = cmp ne(unavailable, (const 0 : bits<3>));
+    let invalid = binop or(reserved, unsupported) : bits<1>;
+    fault KEYLOCKER_BAD_CONTROL when invalid code (const 0 : bits<32>);
+    let metadata = zext(restrictions) : bits<128>;
+    let key_low = read reg VEC0 : bits<128>;
+    static if wide {
+        let metadata = binop or(metadata, (const 0x0100_0000 : bits<128>)) : bits<128>;
+        let key_high = read reg VEC1 : bits<128>;
+        opaque (attributes, tag, encrypted_low, encrypted_high) =
+            keylocker_wrap_key256(metadata, key_low, key_high) : bits<128>;
+    } else {
+        opaque (attributes, tag, encrypted_low) =
+            keylocker_wrap_key128(metadata, key_low) : bits<128>;
+    }
+
+    let destination = zext(attributes[4:0]) : bits<32>;
+    write operand 0 <- destination;
+    write reg VEC0 <- metadata : bits<128>;
+    write reg VEC1 <- tag : bits<128>;
+    write reg VEC2 <- encrypted_low : bits<128>;
+    static if wide {
+        write reg VEC3 <- encrypted_high : bits<128>;
+    }
+    let zero = const 0 : bits<128>;
+    write reg VEC4 <- zero : bits<128>;
+    write reg VEC5 <- zero : bits<128>;
+    write reg VEC6 <- zero : bits<128>;
+    expand keylocker_setup_flags((const 0 : bits<1>));
+}

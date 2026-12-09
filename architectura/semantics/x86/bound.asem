@@ -1,5 +1,7 @@
 language asem 1.0;
 module x86.bound;
+import "registers.asem";
+@allow(fault_after_commit)
 
 // BOUND r16, m16&16 / BOUND r32, m32&32 (invalid in 64-bit mode, where 62h is
 // the EVEX escape).
@@ -13,14 +15,23 @@ module x86.bound;
 //     FI;
 //
 // #BR is a fault (vector 5): the saved instruction pointer is the BOUND itself.
-// Nothing else is written -- no register, no flag -- so the only outcomes are
-// the fall-through and the conditional fault, which is exactly the
-// conditional-terminal shape INTO uses for #OF.
+// When MPX is enabled, the fault also clears BNDSTATUS (SDM Vol. 1 Appendix
+// E.5.4). Both delivery routes commit the status before delivering #BR.
 //
 // Both bounds are read with one access of the full m16&16 / m32&32 operand
 // (`dst_width_x2` bits) and split, so the program performs the same single
 // memory read the decoded operand describes.
 fault BOUND_RANGE = "#BR" trigger bound_range class fault;
+
+fragment bound_clear_status(out_of_range: bits<1>) {
+    let mpx_enabled = read reg MPX_ENABLED : bits<1>;
+    let clear_status = binop and(out_of_range, mpx_enabled) : bits<1>;
+    let zero = const 0 : bits<64>;
+    when clear_status {
+        write reg BNDSTATUS <- zero : bits<64>;
+    }
+    commit;
+}
 
 template bound() {
     let index  = read operand 0 : bits<dst_width>;
@@ -32,6 +43,7 @@ template bound() {
     let below  = cmp slt(index, lower);
     let above  = cmp sgt(index, upper);
     let out_of_range = binop or(below, above) : bits<1>;
+    expand bound_clear_status(out_of_range);
     trap BOUND_RANGE payload vector implicit(5) : bits<8> when out_of_range;
 }
 
@@ -44,6 +56,8 @@ form BOUND_R16_M1616 for BOUND {
     lowering trap;
     operand 0 read reg gpr : bits<16>;
     operand 1 read mem any : bits<32>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
 }
 form BOUND_R32_M3232 for BOUND {
@@ -53,5 +67,7 @@ form BOUND_R32_M3232 for BOUND {
     lowering trap;
     operand 0 read reg gpr : bits<32>;
     operand 1 read mem any : bits<64>;
+    implicit "MPX_ENABLED" state read : bits<1>;
+    implicit "BNDSTATUS" reg write system : bits<64>;
     memory operand 1 read may_fault may_alias nonatomic;
 }

@@ -1,10 +1,7 @@
 //! Migration parity for the x86 atomic RMW memory family.
 //!
-//! The checked-in generated programs preserve the former four-route streams:
-//! effective address, register read, typed atomic RMW, and fallthrough.
-//!
-//! The routes are deliberately `Ordinary` rather than `Atomic`: see the route
-//! kind assertion for why that is what makes RAO-INT reachable at all.
+//! Legacy and APX RAO-INT enter through the ordinary dispatcher and emit the
+//! same relaxed indivisible event after their address and activation checks.
 
 use std::path::PathBuf;
 
@@ -13,10 +10,11 @@ use architectura_core::vm::{
     AtomicEventSpec, EffectSpecRef, ImmExprRef, MemoryOrderingSource, MicroOpRef, SemProgramRef,
 };
 use architectura_core::{
-    AtomicAccess, AtomicDomain, AtomicInterleaving, AtomicOp, AtomicScope, AtomicUnit,
-    MemoryOrdering, ReservationAction,
+    AtomicAccess, AtomicDomain, AtomicInterleaving, AtomicOp, AtomicScope, AtomicUnit, BinOp,
+    CmpOp, FaultClass, FaultKind, FaultTrigger, MemoryOrdering, MemoryPrivilegePolicy,
+    ReservationAction, SegmentAccess,
 };
-use architectura_lang::RouteKind;
+use architectura_lang::{FileLoader, RegisterEnv, RouteKind};
 
 // RAO-INT's event is weakly ordered — see the ordering assertion below.
 const X86_ATOMIC_EVENT: AtomicEventSpec = AtomicEventSpec::new(
@@ -32,42 +30,88 @@ const X86_ATOMIC_EVENT: AtomicEventSpec = AtomicEventSpec::new(
     ReservationAction::None,
 );
 
-fn repo_root() -> PathBuf {
+fn source_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("archsem-lang is a direct workspace member")
-        .to_path_buf()
+        .expect("architectura-lang is a direct workspace member")
+        .join("architectura/semantics/x86/atomic_rmw_mem.asem")
 }
 
-fn expected_stream(op: AtomicOp) -> String {
+fn expected_legacy_stream(op: AtomicOp) -> String {
+    use ImmExprRef::{Div, DstWidth, GuestAddrWidth, Lit, Sub};
+
     let ops = [
-        MicroOpRef::EffAddr { dst: 0, op: 0 },
+        MicroOpRef::OperandGuestBase {
+            dst: 0,
+            op: 0,
+            bytes: Div(&DstWidth, &Lit(8)),
+            access: SegmentAccess::Write,
+            w: GuestAddrWidth,
+        },
+        MicroOpRef::Const {
+            dst: 1,
+            val: Sub(&Div(&DstWidth, &Lit(8)), &Lit(1)),
+            w: Lit(8),
+        },
+        MicroOpRef::Trunc {
+            dst: 2,
+            a: 0,
+            w: Lit(8),
+        },
+        MicroOpRef::BinOp {
+            dst: 3,
+            op: BinOp::And,
+            a: 2,
+            b: 1,
+            w: Lit(8),
+        },
+        MicroOpRef::Const {
+            dst: 4,
+            val: Lit(0),
+            w: Lit(8),
+        },
+        MicroOpRef::Cmp {
+            dst: 5,
+            op: CmpOp::Ne,
+            a: 3,
+            b: 4,
+        },
+        MicroOpRef::Const {
+            dst: 6,
+            val: Lit(0),
+            w: Lit(32),
+        },
+        MicroOpRef::TrapIfCode {
+            cond: 5,
+            kind: FaultKind::new("#GP", FaultTrigger::Alignment, FaultClass::Fault),
+            code: 6,
+        },
         MicroOpRef::ReadOp {
             dst: 1,
             op: 1,
-            w: ImmExprRef::DstWidth,
+            w: DstWidth,
         },
         MicroOpRef::AtomicRmw {
             dst: 2,
             op,
             addr: 0,
             val: 1,
-            w: ImmExprRef::DstWidth,
+            w: DstWidth,
             event: X86_ATOMIC_EVENT,
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(3, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(7, &ops)))
 }
 
 #[test]
 fn atomic_rmw_mem_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/atomic_rmw_mem.asem"))
-            .expect("read atomic_rmw_mem.asem");
-    let generated = architectura_lang::compile_to_rust("atomic_rmw_mem.asem", &source)
-        .unwrap_or_else(|d| panic!("atomic_rmw_mem.asem must compile:\n{}", d.render()));
+    let path = source_path();
+    let source = std::fs::read_to_string(&path).expect("read atomic_rmw_mem.asem");
+    let loader = FileLoader::new("atomic_rmw_mem.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("atomic_rmw_mem.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("atomic_rmw_mem.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -76,111 +120,129 @@ fn atomic_rmw_mem_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_is_the_exact_typed_atomic_rmw_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/atomic_rmw_mem.asem"))
-            .expect("read atomic_rmw_mem.asem");
-    let unit = architectura_lang::compile("atomic_rmw_mem.asem", &source).unwrap_or_else(|d| {
+    let path = source_path();
+    let source = std::fs::read_to_string(&path).expect("read atomic_rmw_mem.asem");
+    let loader = FileLoader::new("atomic_rmw_mem.asem", &path);
+    let unit = architectura_lang::compile_with_loader(
+        "atomic_rmw_mem.asem",
+        &source,
+        &RegisterEnv::new(),
+        &loader,
+    )
+    .unwrap_or_else(|d| {
         panic!(
             "atomic_rmw_mem.asem must compile and verify:\n{}",
             d.render()
         )
     });
 
-    for (route, op) in [
-        ("AADD", AtomicOp::Add),
-        ("AAND", AtomicOp::And),
-        ("AOR", AtomicOp::Or),
-        ("AXOR", AtomicOp::Xor),
+    for (route, op, apx) in [
+        ("AADD", AtomicOp::Add, false),
+        ("AAND", AtomicOp::And, false),
+        ("AOR", AtomicOp::Or, false),
+        ("AXOR", AtomicOp::Xor, false),
+        ("APX_AADD", AtomicOp::Add, true),
+        ("APX_AAND", AtomicOp::And, true),
+        ("APX_AOR", AtomicOp::Or, true),
+        ("APX_AXOR", AtomicOp::Xor, true),
     ] {
         let program = unit
             .programs
             .iter()
             .find(|program| program.route == route)
             .unwrap_or_else(|| panic!("{route} present"));
-        // Ordinary, *not* atomic. `RouteKind::Atomic` registers a program behind
-        // `atomic_program_for`, which x86 lifting consults only for an explicit
-        // LOCK prefix (or memory XCHG). RAO-INT carries no LOCK prefix — it is
-        // unconditionally atomic — so an atomic route put these four programs
-        // where lift would never look and the rows audited as unreachable
-        // natives. The indivisibility is carried by the `AtomicRmw` op asserted
-        // below, which is the right place for it; the route kind only selects a
-        // dispatcher.
+        // The atomic dispatcher is for LOCK or implicit-LOCK XCHG. RAO-INT
+        // carries its indivisibility in the memory event on an ordinary route.
         assert_eq!(
             program.route_kind,
             RouteKind::Ordinary,
             "{route} route kind"
         );
-        assert_eq!(program.program.slot_count(), 3, "{route} n_slots");
-        assert_eq!(program.program.ops().len(), 4, "{route} op count");
+        let [checks @ .., MicroOpRef::ReadOp {
+            dst: source,
+            op: 1,
+            w: ImmExprRef::DstWidth,
+        }, MicroOpRef::AtomicRmw {
+            op: actual_op,
+            addr,
+            val,
+            w: ImmExprRef::DstWidth,
+            event,
+            ..
+        }, MicroOpRef::Return(EffectSpecRef::FallThrough)] = program.program.ops()
+        else {
+            panic!("{route} must end with operand 1 feeding an atomic RMW and fallthrough");
+        };
+        assert_eq!(val, source, "{route} atomic source");
+        assert_eq!(*actual_op, op, "{route} atomic operator");
+        assert_eq!(event.memory_operand, 0, "{route} event memory operand");
+        assert_eq!(event.privilege, MemoryPrivilegePolicy::Current);
         assert!(matches!(
-            program.program.ops()[0],
-            MicroOpRef::EffAddr { dst: 0, op: 0 }
+            event.ordering,
+            MemoryOrderingSource::Explicit(MemoryOrdering::Relaxed)
         ));
-        assert!(matches!(
-            program.program.ops()[1],
-            MicroOpRef::ReadOp {
-                dst: 1,
-                op: 1,
-                w: ImmExprRef::DstWidth
-            }
-        ));
-        match program.program.ops()[2] {
-            MicroOpRef::AtomicRmw {
-                dst: 2,
-                op: actual_op,
-                addr: 0,
-                val: 1,
-                w: ImmExprRef::DstWidth,
-                event,
-            } => {
-                assert_eq!(actual_op, op, "{route} atomic operator");
-                assert_eq!(event.memory_operand, 0, "{route} event memory operand");
-                // RAO-INT is weakly ordered: AADD/AAND/AOR/AXOR are not ordered
-                // against older or younger loads and stores, so the event is
-                // `relaxed`, not sequentially consistent.
-                assert!(
-                    matches!(
-                        event.ordering,
-                        MemoryOrderingSource::Explicit(MemoryOrdering::Relaxed)
-                    ),
-                    "{route} must be weakly ordered"
-                );
-                assert_eq!(event.access.unit, AtomicUnit::Access, "{route} event unit");
-                assert_eq!(
-                    event.access.scope,
-                    AtomicScope::System,
-                    "{route} event scope"
-                );
-                assert_eq!(
-                    event.access.domain,
-                    AtomicDomain::FullSystem,
-                    "{route} event domain"
-                );
-                assert_eq!(
-                    event.access.interleaving,
-                    AtomicInterleaving::EventIndivisible,
-                    "{route} event interleaving"
-                );
-                assert_eq!(event.access.group, None, "{route} event group");
-                assert_eq!(
-                    event.reservation,
-                    ReservationAction::None,
-                    "{route} reservation"
-                );
-            }
-            other => panic!("{route} has unexpected atomic slot: {other:?}"),
-        }
-        assert!(matches!(
-            program.program.ops()[3],
-            MicroOpRef::Return(EffectSpecRef::FallThrough)
-        ));
+        assert_eq!(event.access, X86_ATOMIC_EVENT.access, "{route} access");
         assert_eq!(
-            format!("{}", display_sem_program(&program.program.as_program())),
-            expected_stream(op),
-            "{route} is not the exact atomic RMW stream"
+            event.reservation,
+            ReservationAction::None,
+            "{route} reservation"
         );
+
+        if apx {
+            let offset = checks
+                .iter()
+                .position(|op| matches!(op, MicroOpRef::EffOffset { op: 0, .. }))
+                .expect("APX uses the decoded memory offset");
+            assert_eq!(
+                checks[..offset]
+                    .iter()
+                    .filter(
+                        |op| matches!(op, MicroOpRef::TrapIf { kind, .. } if kind.name == "#UD")
+                    )
+                    .count(),
+                2
+            );
+            let [.., MicroOpRef::Const {
+                val: ImmExprRef::Sub(..),
+                w: ImmExprRef::Lit(8),
+                ..
+            }, MicroOpRef::Trunc {
+                a,
+                w: ImmExprRef::Lit(8),
+                ..
+            }, MicroOpRef::BinOp { op: BinOp::And, .. }, MicroOpRef::Const {
+                val: ImmExprRef::Lit(0),
+                ..
+            }, MicroOpRef::Cmp { op: CmpOp::Ne, .. }, MicroOpRef::Const {
+                dst: zero,
+                val: ImmExprRef::Lit(0),
+                w: ImmExprRef::Lit(32),
+            }, MicroOpRef::TrapIfCode { kind, code, .. }, MicroOpRef::Const {
+                val: ImmExprRef::Lit(1),
+                ..
+            }, MicroOpRef::StaticIf {
+                then: canonical, ..
+            }] = &checks[offset..]
+            else {
+                panic!("{route} must check natural alignment before canonicality");
+            };
+            assert_eq!(a, addr, "{route} checks the address used for RMW");
+            assert_eq!(code, zero, "{route} reports #GP(0)");
+            assert_eq!(
+                *kind,
+                FaultKind::new("#GP", FaultTrigger::Alignment, FaultClass::Fault)
+            );
+            assert!(
+                matches!(canonical, [.., MicroOpRef::TrapIfCode { kind: ss, .. }, MicroOpRef::TrapIfCode { kind: gp, .. }] if ss.name == "#SS" && gp.name == "#GP")
+            );
+        } else {
+            assert_eq!(
+                format!("{}", display_sem_program(&program.program.as_program())),
+                expected_legacy_stream(op),
+                "{route} is not the exact legacy atomic RMW stream"
+            );
+        }
     }
 
-    assert_eq!(unit.programs.len(), 4);
+    assert_eq!(unit.programs.len(), 8);
 }

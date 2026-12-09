@@ -21,9 +21,11 @@ mod generated_system_state {
 }
 
 fn opaque_contracts(program: &SemProgram) -> Vec<(String, bool, bool)> {
-    program
-        .ops
-        .iter()
+    opaque_op_contracts(program.ops)
+}
+
+fn opaque_op_contracts(ops: &[MicroOpRef<'_>]) -> Vec<(String, bool, bool)> {
+    ops.iter()
         .filter_map(|operation| {
             let MicroOpRef::OpaqueIntrinsic { descriptor, .. } = operation else {
                 return None;
@@ -58,10 +60,6 @@ fn system_state_routes_are_generated_and_opaque() {
         ("CLTS", "x86.clts"),
         ("CLAC", "x86.clac"),
         ("STAC", "x86.stac"),
-        ("RDFSBASE", "x86.rdfsbase"),
-        ("RDGSBASE", "x86.rdgsbase"),
-        ("WRFSBASE", "x86.wrfsbase"),
-        ("WRGSBASE", "x86.wrgsbase"),
     ];
 
     for (mnemonic, identity) in expected {
@@ -218,8 +216,6 @@ fn related_system_state_routes_remain_explicitly_opaque() {
         ("LTR", "x86.ltr"),
         ("LMSW", "x86.lmsw"),
         ("LKGS", "x86.lkgs"),
-        ("RDPKRU", "x86.rdpkru"),
-        ("WRPKRU", "x86.wrpkru"),
         ("WRMSRNS", "x86.wrmsrns"),
         ("INVLPGB", "x86.invlpgb"),
         ("TLBSYNC", "x86.tlbsync"),
@@ -315,6 +311,19 @@ fn descriptor_store_reads_are_exact_dataflow() {
 /// architectural write or opaque boundary.
 #[test]
 fn privilege_checks_precede_every_effect() {
+    fn has_effect(operation: &MicroOpRef<'_>) -> bool {
+        match operation {
+            MicroOpRef::StaticIf { then, els, .. } => then.iter().chain(els.iter()).any(has_effect),
+            MicroOpRef::WriteReg { .. }
+            | MicroOpRef::WriteRegCond { .. }
+            | MicroOpRef::WriteOp { .. }
+            | MicroOpRef::OpaqueIntrinsic { .. }
+            | MicroOpRef::Fence { .. }
+            | MicroOpRef::Choice { .. } => true,
+            _ => false,
+        }
+    }
+
     for mnemonic in [
         "MOV_FROM_CR",
         "MOV_TO_CR",
@@ -338,16 +347,7 @@ fn privilege_checks_precede_every_effect() {
         let first_effect = program
             .ops
             .iter()
-            .position(|operation| {
-                matches!(
-                    operation,
-                    MicroOpRef::WriteReg { .. }
-                        | MicroOpRef::WriteOp { .. }
-                        | MicroOpRef::OpaqueIntrinsic { .. }
-                        | MicroOpRef::Fence { .. }
-                        | MicroOpRef::Choice { .. }
-                )
-            })
+            .position(has_effect)
             .unwrap_or_else(|| panic!("{mnemonic} has no effect"));
         assert!(
             privilege_trap_before(program, first_effect),
@@ -357,47 +357,102 @@ fn privilege_checks_precede_every_effect() {
     }
 }
 
-/// MOV to a control or debug register writes the register only after the
-/// volatile unknown-fault boundary for its unmodelled reserved-bit checks and
-/// side effects; MOV from one is a plain copy with no boundary.
+/// Writes to control and debug registers cross their environment boundary
+/// before committing state, including the DR4/DR5 aliases of DR6/DR7.
 #[test]
 fn system_register_loads_cross_an_opaque_boundary() {
-    for (mnemonic, identity) in [
-        ("MOV_TO_CR", "x86.mov_to_cr"),
-        ("MOV_TO_DR", "x86.mov_to_dr"),
-    ] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
+    use architectura::x86::regmap::{ARCH, DR_BASE};
+    use architectura_core::vm::{BuildPred, RegRef};
+    use architectura_core::{FaultClass, FaultTrigger};
+
+    let control = architectura::x86::programs::program_for("MOV_TO_CR").expect("MOV_TO_CR route");
+    assert_eq!(
+        opaque_contracts(control),
+        vec![("x86.mov_to_cr".to_owned(), true, true)]
+    );
+    let boundary = control
+        .ops
+        .iter()
+        .position(|op| matches!(op, MicroOpRef::OpaqueIntrinsic { .. }))
+        .expect("control register boundary");
+    let write = control
+        .ops
+        .iter()
+        .position(|op| matches!(op, MicroOpRef::WriteOp { op: 0, .. }))
+        .expect("control register write");
+    assert!(boundary < write);
+
+    let debug = architectura::x86::programs::program_for("MOV_TO_DR").expect("MOV_TO_DR route");
+    let (alias, direct) = debug
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            MicroOpRef::StaticIf {
+                pred:
+                    BuildPred::OperandRegisterInRange {
+                        op: 0,
+                        first,
+                        count: 2,
+                    },
+                then,
+                els,
+            } if *first == RegisterId::system(DR_BASE + 4, ARCH) && !els.is_empty() => {
+                Some((*then, *els))
+            }
+            _ => None,
+        })
+        .expect("debug register write branches");
+    for ops in [alias, direct] {
         assert_eq!(
-            opaque_contracts(program),
-            vec![(identity.to_owned(), true, true)],
-            "{mnemonic}"
-        );
-        let boundary = program
-            .ops
-            .iter()
-            .position(|operation| matches!(operation, MicroOpRef::OpaqueIntrinsic { .. }))
-            .expect("boundary");
-        let write = program
-            .ops
-            .iter()
-            .position(|operation| matches!(operation, MicroOpRef::WriteOp { op: 0, .. }))
-            .expect("register write");
-        assert!(boundary < write, "{mnemonic}");
-    }
-    for mnemonic in ["MOV_FROM_CR", "MOV_FROM_DR"] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
-        assert!(opaque_contracts(program).is_empty(), "{mnemonic}");
-    }
-    for mnemonic in ["MOV_FROM_DR", "MOV_TO_DR"] {
-        let program = architectura::x86::programs::program_for(mnemonic)
-            .unwrap_or_else(|| panic!("missing {mnemonic} route"));
-        assert!(
-            program.ops.iter().any(
-                |operation| matches!(operation, MicroOpRef::TrapIf { kind, .. } if kind.name == "#DB")
-            ),
-            "{mnemonic} DR7.GD check"
+            opaque_op_contracts(ops),
+            vec![("x86.mov_to_dr".to_owned(), true, true)]
         );
     }
+    assert!(matches!(
+        alias,
+        [.., MicroOpRef::OpaqueIntrinsic { .. }, MicroOpRef::WriteReg {
+            reg: RegRef::RebasedOperand { operand: 0, base, from_cid, count: 2, xor: 0 }, ..
+        }] if *base == RegisterId::system(DR_BASE + 6, ARCH) && *from_cid == DR_BASE + 4
+    ));
+    assert!(matches!(
+        direct,
+        [
+            ..,
+            MicroOpRef::OpaqueIntrinsic { .. },
+            MicroOpRef::WriteOp { op: 0, .. }
+        ]
+    ));
+
+    let read_control =
+        architectura::x86::programs::program_for("MOV_FROM_CR").expect("MOV_FROM_CR route");
+    let read_debug =
+        architectura::x86::programs::program_for("MOV_FROM_DR").expect("MOV_FROM_DR route");
+    assert!(opaque_contracts(read_control).is_empty(), "MOV_FROM_CR");
+    assert!(opaque_contracts(read_debug).is_empty(), "MOV_FROM_DR");
+
+    let has_general_detect_fault = |ops: &[MicroOpRef<'_>]| {
+        ops.iter().any(|op| {
+            matches!(op, MicroOpRef::TrapIf { kind, .. }
+                if kind.name == "#DB"
+                    && kind.trigger == FaultTrigger::Breakpoint
+                    && kind.class == FaultClass::Fault)
+        })
+    };
+    assert!(
+        has_general_detect_fault(debug.ops),
+        "MOV_TO_DR DR7.GD check"
+    );
+    assert!(
+        read_debug.ops.iter().any(|op| matches!(
+            op,
+            MicroOpRef::StaticIf {
+                pred: BuildPred::OperandRegisterInRange { op: 1, first, count: 2 },
+                then,
+                els,
+            } if *first == RegisterId::system(DR_BASE + 4, ARCH)
+                && has_general_detect_fault(then)
+                && has_general_detect_fault(els)
+        )),
+        "MOV_FROM_DR DR7.GD check on both read paths"
+    );
 }

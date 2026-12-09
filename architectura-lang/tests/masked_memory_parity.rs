@@ -2,16 +2,16 @@
 //!
 //! The expected streams mirror `maskmov_implicit_rdi!`, `vmaskmov_load!`, and
 //! `vmaskmov_store!` in `archsem-x86/src/programs.rs`, including the
-//! memory-vs-register `StaticIf` dispatch and every lane-level slot. A binding
-//! name keeps one slot across both arms, so the VMASKMOV load arm's
-//! arm-specific `result` vector and `loaded` element take fresh slots (9 and
-//! 10) instead of reusing slots of store-arm-only bindings.
+//! memory-vs-register dispatch, lane predication, and the optional full-width
+//! load used by QEMU.
 
 use std::path::PathBuf;
 
 use architectura_core::display_sem_program;
 use architectura_core::vm::{BuildPred, EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
+
+mod common;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -175,6 +175,13 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
             a: 5,
             b: 3,
         },
+        MicroOpRef::BinOp {
+            dst: 12,
+            op: BinOp::AndNot,
+            a: 6,
+            b: 9,
+            w: lit(1),
+        },
         MicroOpRef::Const {
             dst: 7,
             val: lane_offset(bytes),
@@ -188,15 +195,33 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
             w: ImmExprRef::AddrWidth,
         },
         MicroOpRef::LoadCond {
-            dst: 10,
+            dst: 13,
             addr: 8,
-            cond: 6,
+            cond: 12,
             w: lit(elem_bits),
         },
+        MicroOpRef::VExtract {
+            dst: 14,
+            vec: 10,
+            lane: ImmExprRef::Lane,
+            elem_bits: lit(elem_bits),
+        },
+        MicroOpRef::Select {
+            dst: 15,
+            cond: 9,
+            a: 14,
+            b: 13,
+        },
+        MicroOpRef::Select {
+            dst: 15,
+            cond: 6,
+            a: 15,
+            b: 3,
+        },
         MicroOpRef::VInsert {
-            dst: 9,
-            vec: 9,
-            elem: 10,
+            dst: 11,
+            vec: 11,
+            elem: 15,
             lane: ImmExprRef::Lane,
         },
     ];
@@ -229,8 +254,24 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
             op: 1,
             w: operand_width(0),
         },
-        MicroOpRef::Const {
+        MicroOpRef::Choice {
             dst: 9,
+            w: lit(1),
+            request: architectura_core::ChoiceTemplateRef {
+                kind: architectura_core::ChoiceKind::ImplementationDefined,
+                scope: architectura_core::ChoiceScope::MachineProfile,
+                correlation: Some(architectura_core::ChoiceKey(9204)),
+                domain: architectura_core::ChoiceDomainRef::Any,
+            },
+        },
+        MicroOpRef::LoadCond {
+            dst: 10,
+            addr: 0,
+            cond: 9,
+            w: operand_width(0),
+        },
+        MicroOpRef::Const {
+            dst: 11,
             val: lit(0),
             w: operand_width(0),
         },
@@ -243,7 +284,7 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
             count: lane_count(0, log2_elem_bytes),
             body: &load_body,
         },
-        MicroOpRef::WriteOp { op: 0, src: 9 },
+        MicroOpRef::WriteOp { op: 0, src: 11 },
     ];
     let ops = [
         MicroOpRef::StaticIf {
@@ -253,7 +294,7 @@ fn expected_vmaskmov(elem_bits: i64, log2_elem_bytes: i64, bytes: i64) -> String
         },
         MicroOpRef::Return(EffectSpecRef::FallThrough),
     ];
-    format!("{}", display_sem_program(&SemProgramRef::new(11, &ops)))
+    format!("{}", display_sem_program(&SemProgramRef::new(16, &ops)))
 }
 
 #[test]
@@ -279,20 +320,9 @@ fn masked_memory_asem_reproduces_checked_in_module() {
 
 #[test]
 fn each_route_matches_the_exact_handwritten_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/masked_memory.asem"))
-            .expect("read masked_memory.asem");
-    let unit = architectura_lang::compile_with_loader(
-        "masked_memory.asem",
-        &source,
-        &architectura_lang::RegisterEnv::new(),
-        &architectura_lang::FileLoader::new(
-            "masked_memory.asem",
-            &root.join("architectura/semantics/x86/masked_memory.asem"),
-        ),
-    )
-    .unwrap_or_else(|d| panic!("must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/masked_memory.asem");
+    let source = std::fs::read_to_string(&path).expect("read masked_memory.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
 
     for (route, expected) in [
         ("MASKMOVDQU", expected_maskmov(128, 16)),

@@ -62,26 +62,19 @@ fn checked_in_module_is_reproducible() {
 
 #[test]
 fn vector_broadcasts_preserve_the_source_element_and_mask() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/vector_broadcast.asem"))
-            .unwrap();
-    let unit = architectura_lang::compile_with_loader(
-        "vector_broadcast.asem",
-        &source,
-        &architectura_lang::RegisterEnv::new(),
-        &architectura_lang::FileLoader::new(
-            "vector_broadcast.asem",
-            &root.join("architectura/semantics/x86/vector_broadcast.asem"),
-        ),
-    )
-    .unwrap();
+    let path = repo_root().join("architectura/semantics/x86/vector_broadcast.asem");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
     for (route, eb, log2) in [
         ("VPBROADCASTB", 8, 3),
         ("VPBROADCASTW", 16, 4),
         ("VPBROADCASTD", 32, 5),
         ("VPBROADCASTQ", 64, 6),
-        ("VBROADCASTSD", 64, 6),
+        ("VPBROADCASTB.evex", 8, 3),
+        ("VPBROADCASTW.evex", 16, 4),
+        ("VPBROADCASTD.evex", 32, 5),
+        ("VPBROADCASTQ.evex", 64, 6),
+        ("VBROADCASTSD.evex", 64, 6),
         ("VBROADCAST128", 128, 7),
         ("VBROADCASTF128", 128, 7),
         ("VBROADCASTI128", 128, 7),
@@ -91,9 +84,9 @@ fn vector_broadcasts_preserve_the_source_element_and_mask() {
             .iter()
             .find(|program| program.route == route)
             .unwrap();
-        if route == "VBROADCASTSD" {
+        if route == "VBROADCASTSD.evex" {
             crate::x86_parity::check_broadcast(
-                route,
+                "VBROADCASTSD",
                 program.program.clone().leak_static(),
                 8,
                 8,
@@ -107,5 +100,5 @@ fn vector_broadcasts_preserve_the_source_element_and_mask() {
             "{route}"
         );
     }
-    assert_eq!(unit.programs.len(), 8);
+    assert_eq!(unit.programs.len(), 13);
 }

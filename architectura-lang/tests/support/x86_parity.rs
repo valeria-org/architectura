@@ -135,13 +135,19 @@ fn outcome(route: &str, insn: &IcedInsn, program: &SemProgram, seed: usize) -> (
     machine.set_fp_oracle(exact_fp);
     machine.set_k(7, 0xaaaa);
     machine.set_mxcsr(0x1f84);
-    machine
-        .env
-        .set_register(
-            regmap::system(regmap::CR_BASE + 4, 64),
-            BitVector::from_u64(1 << 10, 64).unwrap(),
-        )
-        .unwrap();
+    for (cid, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 9) | (1 << 10) | (1 << 18)),
+        (regmap::XCR0, 0xe7),
+    ] {
+        machine
+            .env
+            .set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     let src = route
         .trim_start_matches('V')
         .trim_start_matches("CVTT")
@@ -328,6 +334,19 @@ pub fn check_broadcast(
             for mask in [0_u64, 1, 2, 1 << (lanes - 1), 0xaaaa, u64::MAX, 1 << lanes] {
                 for policy in 0..3 {
                     let mut machine = knc::Machine::new();
+                    for (cid, value) in [
+                        (regmap::CR_BASE, 0),
+                        (regmap::CR_BASE + 4, 1 << 18),
+                        (regmap::XCR0, 0xe7),
+                    ] {
+                        machine
+                            .env
+                            .set_register(
+                                regmap::system(cid, 64),
+                                BitVector::from_u64(value, 64).unwrap(),
+                            )
+                            .unwrap();
+                    }
                     machine.set_choice(9202, policy);
                     machine.set_k(1, mask);
                     machine.set_gpr(0, 0x2000);

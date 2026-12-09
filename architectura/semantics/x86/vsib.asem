@@ -1,0 +1,16 @@
+language asem 1.0;
+module x86.vsib;
+
+// The decoder pins addr_width to the VSIB address size, including a
+// base-free SIB. Compute the offset at that width. The memory-base tag
+// carries the segment through to the access, after offset wrapping.
+// Intel SDM Vol. 1 §3.3.7 and Vol. 2A §2.3.12.
+fragment vsib_lane_address(base: value, index: bits<index_bits>, index_bits: const,
+                           memory_operand: const) -> (address) {
+    let signed_index = vec_resize signed(index) from(index_bits) lanes(addr_width, 1);
+    let scale = const mem_scale(memory_operand) : bits<addr_width>;
+    let scaled = binop mul(signed_index, scale) : bits<addr_width>;
+    let base_index = binop add(base, scaled) : bits<addr_width>;
+    let displacement = const mem_disp(memory_operand) : bits<addr_width>;
+    let address = binop add(base_index, displacement) : bits<addr_width>;
+}

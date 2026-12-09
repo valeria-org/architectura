@@ -1,5 +1,6 @@
 language asem 1.0;
 module x86.kshift;
+import "avx_activation.asem";
 
 // AVX-512 opmask shift family: KSHIFTL/KSHIFTR at B/W/D/Q widths.
 //
@@ -25,6 +26,7 @@ module x86.kshift;
 // and widening afterwards would say the same thing for B/W/D but needs a cast
 // that is the identity at Q, and the mask is needed either way.
 template kshift_by_imm<Op: binop>(w: width) {
+    expand avx_require_state(1);
     let width_mask = const mask(w) : bits<64>;
     let raw      = read operand 1 : bits<64>;
     let mask     = binop and(raw, width_mask) : bits<64>;

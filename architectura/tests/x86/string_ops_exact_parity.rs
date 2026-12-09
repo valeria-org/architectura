@@ -31,11 +31,11 @@ fn all_string_routes_resolve_to_the_checked_in_generated_streams() {
     // Slot counts are the compiler's allocation now that the source pins none:
     // The plain CMPS arm supplies its access-order choice to the operand reads.
     for (mnemonic, routed, generated, slots) in [
-        ("MOVS", &programs::MOVS, &generated_string_ops::MOVS, 13),
-        ("STOS", &programs::STOS, &generated_string_ops::STOS, 10),
-        ("LODS", &programs::LODS, &generated_string_ops::LODS, 11),
+        ("MOVS", &programs::MOVS, &generated_string_ops::MOVS, 16),
+        ("STOS", &programs::STOS, &generated_string_ops::STOS, 15),
+        ("LODS", &programs::LODS, &generated_string_ops::LODS, 12),
         ("SCAS", &programs::SCAS, &generated_string_ops::SCAS, 12),
-        ("CMPS", &programs::CMPS, &generated_string_ops::CMPS, 15),
+        ("CMPS", &programs::CMPS, &generated_string_ops::CMPS, 13),
     ] {
         // Without this the stream comparison below would be an identity check on
         // one object, and would hold no matter what either side contained.

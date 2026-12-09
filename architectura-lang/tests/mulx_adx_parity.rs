@@ -144,7 +144,7 @@ fn mulx_adx_asem_reproduces_checked_in_module() {
 }
 
 #[test]
-fn each_mulx_adx_program_matches_the_handwritten_stream() {
+fn legacy_mulx_adx_programs_match_the_handwritten_streams() {
     let root = repo_root();
     let source = std::fs::read_to_string(root.join("architectura/semantics/x86/mulx_adx.asem"))
         .expect("read mulx_adx.asem");
@@ -174,5 +174,23 @@ fn each_mulx_adx_program_matches_the_handwritten_stream() {
             "{route} differs from the handwritten stream"
         );
     }
-    assert_eq!(unit.programs.len(), 3);
+    let mut routes: Vec<_> = unit
+        .programs
+        .iter()
+        .map(|program| program.route.as_str())
+        .collect();
+    routes.sort_unstable();
+    assert_eq!(
+        routes,
+        [
+            "ADCX",
+            "ADOX",
+            "APX_ADCX",
+            "APX_ADCX_NDD",
+            "APX_ADOX",
+            "APX_ADOX_NDD",
+            "APX_MULX",
+            "MULX"
+        ]
+    );
 }

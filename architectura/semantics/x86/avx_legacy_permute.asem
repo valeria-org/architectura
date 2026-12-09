@@ -1,12 +1,14 @@
 language asem 1.0;
 module x86.avx_legacy_permute;
+import "avx_activation.asem";
 
 // Legacy AVX permute/shuffle streams copied structurally from the explicit
 // VPERMIL*, VPERM2X128, VPERM{Q,D} programs in archsem-x86/src/programs.rs.
 // The two operand-shape branches are kept inside the generated program so the
 // immediate and vector encodings retain their distinct scratch-slot streams.
 
-template vpermilps() {
+template vpermilps(evex: width) {
+    expand avx_require_state(evex);
     static if operand_is_immediate(2) {
         // The EVEX encodings of this permute take an embedded broadcast on their
         // r/m source (`...b32`/`...b64`), so the memory operand is one element
@@ -59,7 +61,8 @@ template vpermilps() {
     finish fallthrough;
 }
 
-template vpermilpd() {
+template vpermilpd(evex: width) {
+    expand avx_require_state(evex);
     static if operand_is_immediate(2) {
         // The EVEX encodings of this permute take an embedded broadcast on their
         // r/m source (`...b32`/`...b64`), so the memory operand is one element
@@ -115,6 +118,7 @@ template vpermilpd() {
 }
 
 template vperm2x128() {
+    expand avx_require_state(0);
     let source1 = read operand 1 : bits<operand_width(0)>;
     let source2 = read operand 2 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -147,7 +151,8 @@ template vperm2x128() {
     finish fallthrough;
 }
 
-template vpermq() {
+template vpermq(evex: width) {
+    expand avx_require_state(evex);
     static if operand_is_immediate(2) {
         // The EVEX encodings of this permute take an embedded broadcast on their
         // r/m source (`...b32`/`...b64`), so the memory operand is one element
@@ -198,7 +203,8 @@ template vpermq() {
     finish fallthrough;
 }
 
-template permd() {
+template permd(evex: width) {
+    expand avx_require_state(evex);
     // The EVEX encodings of this permute take an embedded broadcast on their
     // r/m source (`...b32`/`...b64`), so the memory operand is one element
     // replicated across the vector rather than a full-width read.
@@ -225,14 +231,21 @@ template permd() {
     finish fallthrough;
 }
 
-program VPERMILPS route "VPERMILPS" = vpermilps();
-program VPERMILPD route "VPERMILPD" = vpermilpd();
+program VPERMILPS route "VPERMILPS" = vpermilps(0);
+program VPERMILPD route "VPERMILPD" = vpermilpd(0);
 program VPERM2I128 route "VPERM2I128" = vperm2x128();
 program VPERM2F128 route "VPERM2F128" = vperm2x128();
-program VPERMQ route "VPERMQ" = vpermq();
-program VPERMPD route "VPERMPD" = vpermq();
-program VPERMD route "VPERMD" = permd();
-program VPERMPS route "VPERMPS" = permd();
+program VPERMQ route "VPERMQ" = vpermq(0);
+program VPERMPD route "VPERMPD" = vpermq(0);
+program VPERMD route "VPERMD" = permd(0);
+program VPERMPS route "VPERMPS" = permd(0);
+
+program VPERMILPS_EVEX route "VPERMILPS.evex" = vpermilps(1);
+program VPERMILPD_EVEX route "VPERMILPD.evex" = vpermilpd(1);
+program VPERMQ_EVEX route "VPERMQ.evex" = vpermq(1);
+program VPERMPD_EVEX route "VPERMPD.evex" = vpermq(1);
+program VPERMD_EVEX route "VPERMD.evex" = permd(1);
+program VPERMPS_EVEX route "VPERMPS.evex" = permd(1);
 
 form VPERM2F128_YMM_YMM_YMMM256_IMM8 for VPERM2F128 {
     decoder "VEX_Vperm2f128_ymm_ymm_ymmm256_imm8";
@@ -244,6 +257,12 @@ form VPERM2F128_YMM_YMM_YMMM256_IMM8 for VPERM2F128 {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERM2I128_YMM_YMM_YMMM256_IMM8 for VPERM2I128 {
     decoder "VEX_Vperm2i128_ymm_ymm_ymmm256_imm8";
@@ -255,6 +274,12 @@ form VPERM2I128_YMM_YMM_YMMM256_IMM8 for VPERM2I128 {
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
     operand 3 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPS_XMM_XMMM128_IMM8 for VPERMILPS {
     decoder "VEX_Vpermilps_xmm_xmmm128_imm8";
@@ -265,6 +290,12 @@ form VPERMILPS_XMM_XMMM128_IMM8 for VPERMILPS {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPS_YMM_YMMM256_IMM8 for VPERMILPS {
     decoder "VEX_Vpermilps_ymm_ymmm256_imm8";
@@ -275,6 +306,12 @@ form VPERMILPS_YMM_YMMM256_IMM8 for VPERMILPS {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPD_XMM_XMMM128_IMM8 for VPERMILPD {
     decoder "VEX_Vpermilpd_xmm_xmmm128_imm8";
@@ -285,6 +322,12 @@ form VPERMILPD_XMM_XMMM128_IMM8 for VPERMILPD {
     operand 0 write reg vector : bits<128>;
     operand 1 read rm vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPD_YMM_YMMM256_IMM8 for VPERMILPD {
     decoder "VEX_Vpermilpd_ymm_ymmm256_imm8";
@@ -295,6 +338,12 @@ form VPERMILPD_YMM_YMMM256_IMM8 for VPERMILPD {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPS_XMM_XMM_XMMM128 for VPERMILPS {
     decoder "VEX_Vpermilps_xmm_xmm_xmmm128";
@@ -305,6 +354,12 @@ form VPERMILPS_XMM_XMM_XMMM128 for VPERMILPS {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPS_YMM_YMM_YMMM256 for VPERMILPS {
     decoder "VEX_Vpermilps_ymm_ymm_ymmm256";
@@ -315,6 +370,12 @@ form VPERMILPS_YMM_YMM_YMMM256 for VPERMILPS {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPD_XMM_XMM_XMMM128 for VPERMILPD {
     decoder "VEX_Vpermilpd_xmm_xmm_xmmm128";
@@ -325,6 +386,12 @@ form VPERMILPD_XMM_XMM_XMMM128 for VPERMILPD {
     operand 0 write reg vector : bits<128>;
     operand 1 read reg vector : bits<128>;
     operand 2 read rm vector : bits<128>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMILPD_YMM_YMM_YMMM256 for VPERMILPD {
     decoder "VEX_Vpermilpd_ymm_ymm_ymmm256";
@@ -335,6 +402,12 @@ form VPERMILPD_YMM_YMM_YMMM256 for VPERMILPD {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMQ_YMM_YMMM256_IMM8 for VPERMQ {
     decoder "VEX_Vpermq_ymm_ymmm256_imm8";
@@ -345,6 +418,12 @@ form VPERMQ_YMM_YMMM256_IMM8 for VPERMQ {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMPD_YMM_YMMM256_IMM8 for VPERMPD {
     decoder "VEX_Vpermpd_ymm_ymmm256_imm8";
@@ -355,6 +434,12 @@ form VPERMPD_YMM_YMMM256_IMM8 for VPERMPD {
     operand 0 write reg vector : bits<256>;
     operand 1 read rm vector : bits<256>;
     operand 2 read imm any : bits<8>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMD_YMM_YMM_YMMM256 for VPERMD {
     decoder "VEX_Vpermd_ymm_ymm_ymmm256";
@@ -365,6 +450,12 @@ form VPERMD_YMM_YMM_YMMM256 for VPERMD {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPERMPS_YMM_YMM_YMMM256 for VPERMPS {
     decoder "VEX_Vpermps_ymm_ymm_ymmm256";
@@ -375,8 +466,14 @@ form VPERMPS_YMM_YMM_YMMM256 for VPERMPS {
     operand 0 write reg vector : bits<256>;
     operand 1 read reg vector : bits<256>;
     operand 2 read rm vector : bits<256>;
+    upper_lanes operand 0 parent bits<512> zero;
+    memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPS_XMM_K1Z_XMM_XMMM128B32 for VPERMILPS {
+form EVEX_VPERMILPS_XMM_K1Z_XMM_XMMM128B32 for VPERMILPS_EVEX {
     decoder "EVEX_Vpermilps_xmm_k1z_xmm_xmmm128b32";
     family evex;
     modes(32, 64);
@@ -389,8 +486,12 @@ form EVEX_VPERMILPS_XMM_K1Z_XMM_XMMM128B32 for VPERMILPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPS_YMM_K1Z_YMM_YMMM256B32 for VPERMILPS {
+form EVEX_VPERMILPS_YMM_K1Z_YMM_YMMM256B32 for VPERMILPS_EVEX {
     decoder "EVEX_Vpermilps_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
@@ -403,8 +504,12 @@ form EVEX_VPERMILPS_YMM_K1Z_YMM_YMMM256B32 for VPERMILPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPS_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMILPS {
+form EVEX_VPERMILPS_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMILPS_EVEX {
     decoder "EVEX_Vpermilps_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
@@ -417,8 +522,12 @@ form EVEX_VPERMILPS_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMILPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPD_XMM_K1Z_XMM_XMMM128B64 for VPERMILPD {
+form EVEX_VPERMILPD_XMM_K1Z_XMM_XMMM128B64 for VPERMILPD_EVEX {
     decoder "EVEX_Vpermilpd_xmm_k1z_xmm_xmmm128b64";
     family evex;
     modes(32, 64);
@@ -431,8 +540,12 @@ form EVEX_VPERMILPD_XMM_K1Z_XMM_XMMM128B64 for VPERMILPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPD_YMM_K1Z_YMM_YMMM256B64 for VPERMILPD {
+form EVEX_VPERMILPD_YMM_K1Z_YMM_YMMM256B64 for VPERMILPD_EVEX {
     decoder "EVEX_Vpermilpd_ymm_k1z_ymm_ymmm256b64";
     family evex;
     modes(32, 64);
@@ -445,8 +558,12 @@ form EVEX_VPERMILPD_YMM_K1Z_YMM_YMMM256B64 for VPERMILPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPD_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMILPD {
+form EVEX_VPERMILPD_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMILPD_EVEX {
     decoder "EVEX_Vpermilpd_zmm_k1z_zmm_zmmm512b64";
     family evex;
     modes(32, 64);
@@ -459,8 +576,12 @@ form EVEX_VPERMILPD_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMILPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMPS_YMM_K1Z_YMM_YMMM256B32 for VPERMPS {
+form EVEX_VPERMPS_YMM_K1Z_YMM_YMMM256B32 for VPERMPS_EVEX {
     decoder "EVEX_Vpermps_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
@@ -473,8 +594,12 @@ form EVEX_VPERMPS_YMM_K1Z_YMM_YMMM256B32 for VPERMPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMPS_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMPS {
+form EVEX_VPERMPS_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMPS_EVEX {
     decoder "EVEX_Vpermps_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
@@ -487,8 +612,12 @@ form EVEX_VPERMPS_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMPD_YMM_K1Z_YMM_YMMM256B64 for VPERMPD {
+form EVEX_VPERMPD_YMM_K1Z_YMM_YMMM256B64 for VPERMPD_EVEX {
     decoder "EVEX_Vpermpd_ymm_k1z_ymm_ymmm256b64";
     family evex;
     modes(32, 64);
@@ -501,8 +630,12 @@ form EVEX_VPERMPD_YMM_K1Z_YMM_YMMM256B64 for VPERMPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMPD_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMPD {
+form EVEX_VPERMPD_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMPD_EVEX {
     decoder "EVEX_Vpermpd_zmm_k1z_zmm_zmmm512b64";
     family evex;
     modes(32, 64);
@@ -515,8 +648,12 @@ form EVEX_VPERMPD_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMD_YMM_K1Z_YMM_YMMM256B32 for VPERMD {
+form EVEX_VPERMD_YMM_K1Z_YMM_YMMM256B32 for VPERMD_EVEX {
     decoder "EVEX_Vpermd_ymm_k1z_ymm_ymmm256b32";
     family evex;
     modes(32, 64);
@@ -529,8 +666,12 @@ form EVEX_VPERMD_YMM_K1Z_YMM_YMMM256B32 for VPERMD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMD_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMD {
+form EVEX_VPERMD_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMD_EVEX {
     decoder "EVEX_Vpermd_zmm_k1z_zmm_zmmm512b32";
     family evex;
     modes(32, 64);
@@ -543,8 +684,12 @@ form EVEX_VPERMD_ZMM_K1Z_ZMM_ZMMM512B32 for VPERMD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMQ_YMM_K1Z_YMM_YMMM256B64 for VPERMQ {
+form EVEX_VPERMQ_YMM_K1Z_YMM_YMMM256B64 for VPERMQ_EVEX {
     decoder "EVEX_Vpermq_ymm_k1z_ymm_ymmm256b64";
     family evex;
     modes(32, 64);
@@ -557,8 +702,12 @@ form EVEX_VPERMQ_YMM_K1Z_YMM_YMMM256B64 for VPERMQ {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMQ {
+form EVEX_VPERMQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMQ_EVEX {
     decoder "EVEX_Vpermq_zmm_k1z_zmm_zmmm512b64";
     family evex;
     modes(32, 64);
@@ -571,8 +720,12 @@ form EVEX_VPERMQ_ZMM_K1Z_ZMM_ZMMM512B64 for VPERMQ {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 2 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMQ_YMM_K1Z_YMMM256B64_IMM8 for VPERMQ {
+form EVEX_VPERMQ_YMM_K1Z_YMMM256B64_IMM8 for VPERMQ_EVEX {
     decoder "EVEX_Vpermq_ymm_k1z_ymmm256b64_imm8";
     family evex;
     modes(32, 64);
@@ -585,8 +738,12 @@ form EVEX_VPERMQ_YMM_K1Z_YMMM256B64_IMM8 for VPERMQ {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMQ {
+form EVEX_VPERMQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMQ_EVEX {
     decoder "EVEX_Vpermq_zmm_k1z_zmmm512b64_imm8";
     family evex;
     modes(32, 64);
@@ -599,8 +756,12 @@ form EVEX_VPERMQ_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMQ {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMPD_YMM_K1Z_YMMM256B64_IMM8 for VPERMPD {
+form EVEX_VPERMPD_YMM_K1Z_YMMM256B64_IMM8 for VPERMPD_EVEX {
     decoder "EVEX_Vpermpd_ymm_k1z_ymmm256b64_imm8";
     family evex;
     modes(32, 64);
@@ -613,8 +774,12 @@ form EVEX_VPERMPD_YMM_K1Z_YMMM256B64_IMM8 for VPERMPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMPD_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMPD {
+form EVEX_VPERMPD_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMPD_EVEX {
     decoder "EVEX_Vpermpd_zmm_k1z_zmmm512b64_imm8";
     family evex;
     modes(32, 64);
@@ -627,8 +792,12 @@ form EVEX_VPERMPD_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPS_XMM_K1Z_XMMM128B32_IMM8 for VPERMILPS {
+form EVEX_VPERMILPS_XMM_K1Z_XMMM128B32_IMM8 for VPERMILPS_EVEX {
     decoder "EVEX_Vpermilps_xmm_k1z_xmmm128b32_imm8";
     family evex;
     modes(32, 64);
@@ -641,8 +810,12 @@ form EVEX_VPERMILPS_XMM_K1Z_XMMM128B32_IMM8 for VPERMILPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPS_YMM_K1Z_YMMM256B32_IMM8 for VPERMILPS {
+form EVEX_VPERMILPS_YMM_K1Z_YMMM256B32_IMM8 for VPERMILPS_EVEX {
     decoder "EVEX_Vpermilps_ymm_k1z_ymmm256b32_imm8";
     family evex;
     modes(32, 64);
@@ -655,8 +828,12 @@ form EVEX_VPERMILPS_YMM_K1Z_YMMM256B32_IMM8 for VPERMILPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPS_ZMM_K1Z_ZMMM512B32_IMM8 for VPERMILPS {
+form EVEX_VPERMILPS_ZMM_K1Z_ZMMM512B32_IMM8 for VPERMILPS_EVEX {
     decoder "EVEX_Vpermilps_zmm_k1z_zmmm512b32_imm8";
     family evex;
     modes(32, 64);
@@ -669,8 +846,12 @@ form EVEX_VPERMILPS_ZMM_K1Z_ZMMM512B32_IMM8 for VPERMILPS {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPD_XMM_K1Z_XMMM128B64_IMM8 for VPERMILPD {
+form EVEX_VPERMILPD_XMM_K1Z_XMMM128B64_IMM8 for VPERMILPD_EVEX {
     decoder "EVEX_Vpermilpd_xmm_k1z_xmmm128b64_imm8";
     family evex;
     modes(32, 64);
@@ -683,8 +864,12 @@ form EVEX_VPERMILPD_XMM_K1Z_XMMM128B64_IMM8 for VPERMILPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPD_YMM_K1Z_YMMM256B64_IMM8 for VPERMILPD {
+form EVEX_VPERMILPD_YMM_K1Z_YMMM256B64_IMM8 for VPERMILPD_EVEX {
     decoder "EVEX_Vpermilpd_ymm_k1z_ymmm256b64_imm8";
     family evex;
     modes(32, 64);
@@ -697,8 +882,12 @@ form EVEX_VPERMILPD_YMM_K1Z_YMMM256B64_IMM8 for VPERMILPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPERMILPD_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMILPD {
+form EVEX_VPERMILPD_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMILPD_EVEX {
     decoder "EVEX_Vpermilpd_zmm_k1z_zmmm512b64_imm8";
     family evex;
     modes(32, 64);
@@ -711,4 +900,8 @@ form EVEX_VPERMILPD_ZMM_K1Z_ZMMM512B64_IMM8 for VPERMILPD {
     mask operand 0 : bits<64> zeroing optional;
     upper_lanes operand 0 parent bits<512> zero;
     memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

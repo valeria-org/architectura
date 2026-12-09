@@ -1,0 +1,42 @@
+language asem 1.0;
+module x86.string_rep;
+import "registers.asem";
+import "choices.asem";
+
+// SDM Vol. 2B REP stops before any data access if the initial count is
+// zero. KVM commit 428e3d08574b and Xen's zero-iteration measurements
+// describe extra 32-bit writes on some Intel implementations.
+fragment rep_string_start(lods: const, movs: const, stos: const) -> (nonzero) {
+    let count = read reg RCX : bits<addr_width>;
+    let zero = const 0 : bits<addr_width>;
+    let nonzero = cmp ne(count, zero);
+    static if long_mode {
+        let address_bits = const addr_width : bits<8>;
+        let addr32 = cmp eq(address_bits, (const 32 : bits<8>));
+        let zero_iterations = binop andnot(addr32, nonzero) : bits<1>;
+        let policy = choose REP_ZERO_COUNT_RCX;
+        static if lods {
+            let clear_count = cmp eq(policy, (const 1 : bits<2>));
+        } else {
+            let clear_count = cmp ne(policy, (const 0 : bits<2>));
+        }
+        let count_write = binop and(zero_iterations, clear_count) : bits<1>;
+        when count_write {
+            write reg RCX <- (const 0 : bits<32>) : bits<32>;
+        }
+        static if add(movs, stos) {
+            let clear_pointers = choose REP_ZERO_COUNT_MOVS_STOS_POINTERS;
+            let pointer_write = binop and(zero_iterations, clear_pointers) : bits<1>;
+            let edi = read reg RDI : bits<32>;
+            when pointer_write {
+                write reg RDI <- edi : bits<32>;
+            }
+            static if movs {
+                let esi = read reg RSI : bits<32>;
+                when pointer_write {
+                    write reg RSI <- esi : bits<32>;
+                }
+            }
+        }
+    }
+}

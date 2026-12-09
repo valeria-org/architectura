@@ -794,12 +794,12 @@ fn expected_permd() -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_legacy_permute.asem"))
-            .expect("read avx_legacy_permute.asem");
-    let generated = architectura_lang::compile_to_rust("avx_legacy_permute.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_legacy_permute.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_legacy_permute.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_legacy_permute.asem");
+    let loader = architectura_lang::FileLoader::new("avx_legacy_permute.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_legacy_permute.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_legacy_permute.asem must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -808,12 +808,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn all_legacy_routes_preserve_the_exact_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_legacy_permute.asem"))
-            .expect("read avx_legacy_permute.asem");
-    let unit = architectura_lang::compile("avx_legacy_permute.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_legacy_permute.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_legacy_permute.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_legacy_permute.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, slots, expected) in [
         ("VPERMILPS", 14, expected_vpermilps()),
@@ -824,6 +821,12 @@ fn all_legacy_routes_preserve_the_exact_stream() {
         ("VPERMPD", 12, expected_vpermq()),
         ("VPERMD", 12, expected_permd()),
         ("VPERMPS", 12, expected_permd()),
+        ("VPERMILPS.evex", 14, expected_vpermilps()),
+        ("VPERMILPD.evex", 16, expected_vpermilpd()),
+        ("VPERMQ.evex", 12, expected_vpermq()),
+        ("VPERMPD.evex", 12, expected_vpermq()),
+        ("VPERMD.evex", 12, expected_permd()),
+        ("VPERMPS.evex", 12, expected_permd()),
     ] {
         let program = unit
             .programs
@@ -834,5 +837,5 @@ fn all_legacy_routes_preserve_the_exact_stream() {
         let got = format!("{}", display_sem_program(&program.program.as_program()));
         assert_eq!(got, expected, "{route} stream mismatch");
     }
-    assert_eq!(unit.programs.len(), 8);
+    assert_eq!(unit.programs.len(), 14);
 }

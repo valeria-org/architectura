@@ -11,6 +11,8 @@ use architectura_core::display_sem_program;
 use architectura_core::vm::{EffectSpecRef, ImmExprRef, MicroOpRef, SemProgramRef};
 use architectura_core::{BinOp, CmpOp};
 
+mod common;
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -151,11 +153,12 @@ fn expected_psadbw() -> String {
 
 #[test]
 fn psadbw_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/psadbw.asem"))
-        .expect("read psadbw.asem");
-    let generated = architectura_lang::compile_to_rust("psadbw.asem", &source)
-        .unwrap_or_else(|d| panic!("psadbw.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/psadbw.asem");
+    let source = std::fs::read_to_string(&path).expect("read psadbw.asem");
+    let name = "psadbw.asem";
+    let loader = architectura_lang::FileLoader::new(name, &path);
+    let generated = architectura_lang::compile_to_rust_with_loader(name, &source, &loader)
+        .unwrap_or_else(|d| panic!("{name} must compile:\n{}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -164,11 +167,9 @@ fn psadbw_asem_reproduces_checked_in_module() {
 
 #[test]
 fn psadbw_is_the_exact_sixteen_slot_stream() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/psadbw.asem"))
-        .expect("read psadbw.asem");
-    let unit = architectura_lang::compile("psadbw.asem", &source)
-        .unwrap_or_else(|d| panic!("psadbw.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/psadbw.asem");
+    let source = std::fs::read_to_string(&path).expect("read psadbw.asem");
+    let unit = common::compile_with_avx_enabled(&path, &source);
     let program = unit
         .programs
         .iter()

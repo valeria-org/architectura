@@ -165,6 +165,16 @@ mod generated_system_state_programs {
 }
 
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_msr_list_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/msr_list_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_apx_msr_imm_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/apx_msr_imm_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod generated_cet_shadow_stack_programs {
     include!(concat!(
         env!("OUT_DIR"),
@@ -758,6 +768,51 @@ mod generated_scalar_alu_programs {
 }
 
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_apx_alu_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/apx_alu_programs.rs"));
+}
+
+pub(super) fn rex2_activation_program() -> &'static SemProgram {
+    &generated_apx_alu_programs::REX2_ACTIVATION
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_apx_shifts_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/apx_shifts_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_apx_mul_div_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/apx_mul_div_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_apx_imul_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/apx_imul_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_movrs_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/movrs_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_apx_conditional_compare_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/x86/apx_conditional_compare_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_apx_conditional_move_programs {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/x86/apx_conditional_move_programs.rs"
+    ));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod generated_scalar_gpr_moves_programs {
     include!(concat!(
         env!("OUT_DIR"),
@@ -802,9 +857,23 @@ mod generated_segmentation_arch_programs {
     ));
 }
 
-/// The architectural-segmentation program of `route` (`"JMPF.arch"`, ...).
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_fred_return_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/fred_return_programs.rs"));
+}
+
+/// The program selected by architectural x86 mode (`"JMPF.arch"`, ...).
 pub(crate) fn architectural_segmentation_program(route: &str) -> Option<&'static SemProgram> {
     generated_segmentation_arch_programs::program_for(route)
+        .or_else(|| generated_fred_return_programs::program_for(route))
+        .or_else(|| generated_system_state_programs::program_for(route))
+        .or_else(|| generated_monitor_wait_programs::program_for(route))
+        .or_else(|| generated_virtualization_programs::program_for(route))
+        .or_else(|| generated_privileged_misc_programs::program_for(route))
+        .or_else(|| generated_system_memory_programs::program_for(route))
+        .or_else(|| generated_system_misc_remaining_programs::program_for(route))
+        .or_else(|| generated_timestamp_programs::program_for(route))
+        .or_else(|| generated_x87_exact_programs::program_for(route))
 }
 
 // Near JMP and the Jcc condition family are generated from `semantics/x86/near_branch.asem`.
@@ -823,6 +892,11 @@ mod generated_bcd_programs {
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod generated_bound_programs {
     include!(concat!(env!("OUT_DIR"), "/x86/bound_programs.rs"));
+}
+
+#[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
+mod generated_mpx_programs {
+    include!(concat!(env!("OUT_DIR"), "/x86/mpx_programs.rs"));
 }
 
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
@@ -921,6 +995,107 @@ pub fn unmaterialized_return_program() -> &'static SemProgram {
 /// must not materialize its return-address push or stack-pointer update.
 pub fn unmaterialized_call_program() -> &'static SemProgram {
     &generated_control_flow_programs::CALL_UNMATERIALIZED
+}
+
+pub(crate) fn cet_near_program(
+    mnemonic: &str,
+    mpx: bool,
+    policy: super::ShadowStackPolicy,
+) -> Option<&'static SemProgram> {
+    use super::ShadowStackPolicy::{Amd, Intel};
+    use generated_control_flow_programs as control;
+
+    match (mnemonic, mpx, policy) {
+        ("CALL", false, Intel) => Some(&control::CALL_CET_INTEL),
+        ("CALL", true, Intel) => Some(&control::CALL_CET_INTEL_MPX),
+        ("RET", false, Intel) => Some(&control::RET_CET_INTEL),
+        ("RET", true, Intel) => Some(&control::RET_CET_INTEL_MPX),
+        ("CALL", false, Amd) => Some(&control::CALL_CET_AMD),
+        ("CALL", true, Amd) => Some(&control::CALL_CET_AMD_MPX),
+        ("RET", false, Amd) => Some(&control::RET_CET_AMD),
+        ("RET", true, Amd) => Some(&control::RET_CET_AMD_MPX),
+        _ => None,
+    }
+}
+
+pub(crate) fn cet_ibt_endbr_program(mnemonic: &str) -> Option<&'static SemProgram> {
+    match mnemonic {
+        "ENDBR32" => Some(&generated_cet_ibt_programs::ENDBR32_IBT),
+        "ENDBR64" => Some(&generated_cet_ibt_programs::ENDBR64_IBT),
+        _ => None,
+    }
+}
+
+pub(crate) fn cet_ibt_target_check_program() -> &'static SemProgram {
+    &generated_cet_ibt_programs::CET_IBT_TARGET_CHECK
+}
+
+pub(crate) fn cet_ibt_near_program(
+    mnemonic: &str,
+    mpx: bool,
+    shadow_stack: Option<super::ShadowStackPolicy>,
+    notrack: bool,
+) -> Option<&'static SemProgram> {
+    use super::ShadowStackPolicy::{Amd, Intel};
+    use generated_control_flow_programs as call;
+    use generated_near_branch_programs as jump;
+
+    let routes = match (mnemonic, mpx, shadow_stack) {
+        ("CALL", false, Some(Intel)) => {
+            [&call::CALL_CET_INTEL_IBT, &call::CALL_CET_INTEL_IBT_NOTRACK]
+        }
+        ("CALL", true, Some(Intel)) => [
+            &call::CALL_CET_INTEL_MPX_IBT,
+            &call::CALL_CET_INTEL_MPX_IBT_NOTRACK,
+        ],
+        ("CALL", false, Some(Amd)) => [&call::CALL_CET_AMD_IBT, &call::CALL_CET_AMD_IBT_NOTRACK],
+        ("CALL", true, Some(Amd)) => [
+            &call::CALL_CET_AMD_MPX_IBT,
+            &call::CALL_CET_AMD_MPX_IBT_NOTRACK,
+        ],
+        ("CALL", false, None) => [&call::CALL_IBT, &call::CALL_IBT_NOTRACK],
+        ("CALL", true, None) => [&call::CALL_MPX_IBT, &call::CALL_MPX_IBT_NOTRACK],
+        ("JMP", false, _) => [&jump::JMP_IBT, &jump::JMP_IBT_NOTRACK],
+        ("JMP", true, _) => [&jump::JMP_MPX_IBT, &jump::JMP_MPX_IBT_NOTRACK],
+        _ => return None,
+    };
+    Some(routes[usize::from(notrack)])
+}
+
+pub(crate) fn architectural_near_program(mnemonic: &str, mpx: bool) -> Option<&'static SemProgram> {
+    match (mnemonic, mpx) {
+        ("CALL", false) => Some(&generated_control_flow_programs::CALL_ARCH),
+        ("CALL", true) => Some(&generated_control_flow_programs::CALL_ARCH_MPX),
+        ("RET", false) => Some(&generated_control_flow_programs::RET_ARCH),
+        ("RET", true) => Some(&generated_control_flow_programs::RET_ARCH_MPX),
+        ("JMP", false) => Some(&generated_near_branch_programs::JMP_ARCH),
+        ("JMP", true) => Some(&generated_near_branch_programs::JMP_ARCH_MPX),
+        ("Jcc", false) => Some(&generated_near_branch_programs::JCC_ARCH),
+        ("Jcc", true) => Some(&generated_near_branch_programs::JCC_ARCH_MPX),
+        ("JECXZ", _) => Some(&generated_control_flow_traps_programs::JECXZ_ARCH),
+        ("JRCXZ", _) => Some(&generated_control_flow_traps_programs::JRCXZ_ARCH),
+        ("LOOP", _) => Some(&generated_control_flow_programs::LOOP_ARCH),
+        ("LOOPE", _) => Some(&generated_control_flow_programs::LOOPE_ARCH),
+        ("LOOPNE", _) => Some(&generated_control_flow_programs::LOOPNE_ARCH),
+        _ => None,
+    }
+}
+
+pub(crate) fn mpx_state_program(mnemonic: &str) -> Option<&'static SemProgram> {
+    match mnemonic {
+        "CALL" => Some(&generated_control_flow_programs::CALL_MPX),
+        "RET" => Some(&generated_control_flow_programs::RET_MPX),
+        "JMP" => Some(&generated_near_branch_programs::JMP_MPX),
+        "Jcc" => Some(&generated_near_branch_programs::JCC_MPX),
+        "RDMSR" => Some(&generated_system_state_programs::RDMSR_MPX),
+        "WRMSR" => Some(&generated_system_state_programs::WRMSR_MPX),
+        "WRMSRNS" => Some(&generated_privileged_misc_programs::WRMSRNS_MPX),
+        "RDMSRLIST" => Some(&generated_msr_list_programs::RDMSRLIST_MPX),
+        "WRMSRLIST" => Some(&generated_msr_list_programs::WRMSRLIST_MPX),
+        "XSETBV" => Some(&generated_system_state_programs::XSETBV_MPX),
+        "MOV_TO_CR" => Some(&generated_system_state_programs::MOV_TO_CR_MPX),
+        _ => None,
+    }
 }
 
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
@@ -1270,8 +1445,8 @@ use architectura_core::vm::MicroOpRef::*;
 #[cfg(test)]
 use architectura_core::{
     BinOp as Bin, ChoiceKinds, CmpOp, DeterminismClass, FaultClass, FaultKind, FaultTrigger,
-    MemoryOrdering, ObservableFacets, OpaqueReasonCode, OpaqueRegisterEffectKind,
-    OpaqueRegisterTarget, ProgressModel, RegisterId, TransactionModel,
+    MemoryOrdering, ObservableFacets, OpaqueReasonCode, ProgressModel, RegisterId,
+    TransactionModel,
 };
 
 #[cfg(test)]
@@ -1333,6 +1508,8 @@ const fn sys_id(cid: u32) -> RegisterId {
 /// SHA512/SM3/SM4/NE-CONVERT likewise stay compact unless that flag is set;
 /// `FSIN`/`FCOS` stay the x87 transcendental opaque unless
 /// [`OpaqueExpansion::math`](architectura_core::OpaqueExpansion::math) is set.
+/// That math option also selects the Bochs approximation for FP16 reciprocals
+/// and reciprocal square roots, whose native result bits are unspecified.
 ///
 /// A row whose lift selects among several routes by decoded form (the MMX
 /// profile, the architectural-segmentation routes, the x87/SSE state images)
@@ -1341,26 +1518,67 @@ pub fn program_for(mnemonic: &str) -> Option<&'static SemProgram> {
     program_for_with_expansion(mnemonic, architectura_core::OpaqueExpansion::NONE)
 }
 
+fn suffixed_program(
+    mnemonic: &str,
+    suffix: &[u8],
+    lookup: impl FnOnce(&str) -> Option<&'static SemProgram>,
+) -> Option<&'static SemProgram> {
+    let mut route = [0u8; 32];
+    let buffer = route.get_mut(..mnemonic.len().checked_add(suffix.len())?)?;
+    buffer[..mnemonic.len()].copy_from_slice(mnemonic.as_bytes());
+    buffer[mnemonic.len()..].copy_from_slice(suffix);
+    lookup(core::str::from_utf8(buffer).ok()?)
+}
+
+/// EVEX variants of mnemonics shared with VEX.
+pub(crate) fn evex_program_for(mnemonic: &str) -> Option<&'static SemProgram> {
+    suffixed_program(mnemonic, b".evex", |route| {
+        generated_avx_packed_fp_programs::program_for(route)
+            .or_else(|| generated_avx_packed_fp_unary_programs::program_for(route))
+            .or_else(|| generated_comis_programs::program_for(route))
+            .or_else(|| generated_avx_masked_moves_programs::program_for(route))
+            .or_else(|| generated_non_temporal_programs::program_for(route))
+            .or_else(|| generated_lane_extract_insert_programs::program_for(route))
+            .or_else(|| generated_extractps_programs::program_for(route))
+            .or_else(|| generated_lane_gpr_insert_programs::program_for(route))
+            .or_else(|| generated_scalar_half_moves_programs::program_for(route))
+            .or_else(|| generated_packed_conversions_programs::program_for(route))
+            .or_else(|| generated_wide_fp_conversions_programs::program_for(route))
+            .or_else(|| generated_vector_broadcast_programs::program_for(route))
+            .or_else(|| generated_vbroadcastss_programs::program_for(route))
+            .or_else(|| generated_avx_legacy_permute_programs::program_for(route))
+            .or_else(|| generated_shuf_fp_programs::program_for(route))
+            .or_else(|| generated_unpack_fp_programs::program_for(route))
+            .or_else(|| generated_punpck_programs::program_for(route))
+            .or_else(|| generated_fp_lane_special_programs::program_for(route))
+            .or_else(|| generated_avx_logic_programs::program_for(route))
+            .or_else(|| generated_avx_shuffles_programs::program_for(route))
+            .or_else(|| generated_palignr_programs::program_for(route))
+            .or_else(|| generated_avx_extend_programs::program_for(route))
+            .or_else(|| generated_pack_sse_programs::program_for(route))
+            .or_else(|| generated_avx_int_basic_programs::program_for(route))
+            .or_else(|| generated_avx_int_sat_programs::program_for(route))
+            .or_else(|| generated_avx_int_minmax_compare_programs::program_for(route))
+            .or_else(|| generated_avx_mul_programs::program_for(route))
+            .or_else(|| generated_avx_mul_extensions_programs::program_for(route))
+            .or_else(|| generated_avx_vnni_programs::program_for(route))
+            .or_else(|| generated_avx_ifma_programs::program_for(route))
+            .or_else(|| generated_ssse3_packed_arith_special_programs::program_for(route))
+            .or_else(|| generated_avx_fixed_shifts_programs::program_for(route))
+            .or_else(|| generated_avx_variable_shift_abs_programs::program_for(route))
+            .or_else(|| generated_vex_scalar_fp_programs::program_for(route))
+            .or_else(|| generated_avx_fma_programs::program_for(route))
+    })
+}
+
 /// The program of a decoded instruction with an MMX register operand (the
 /// decoded-form selection of the legacy MMX profile, `semantics/x86/mmx.asem`):
 /// the `<MNEMONIC>.mmx` route of a row shared with a 128-bit XMM program, else
 /// the row's own route when every encoding of the row is an MMX one. `None`
 /// refuses the form: an MMX operand never reaches an XMM program.
 pub fn mmx_program_for(mnemonic: &str) -> Option<&'static SemProgram> {
-    const SUFFIX: &[u8] = b".mmx";
-    let mut route = [0u8; 32];
-    let length = mnemonic.len() + SUFFIX.len();
-    if let Some(buffer) = route.get_mut(..length) {
-        buffer[..mnemonic.len()].copy_from_slice(mnemonic.as_bytes());
-        buffer[mnemonic.len()..].copy_from_slice(SUFFIX);
-        if let Some(program) = core::str::from_utf8(buffer)
-            .ok()
-            .and_then(generated_mmx_programs::program_for)
-        {
-            return Some(program);
-        }
-    }
-    generated_mmx_programs::program_for(mnemonic)
+    suffixed_program(mnemonic, b".mmx", generated_mmx_programs::program_for)
+        .or_else(|| generated_mmx_programs::program_for(mnemonic))
 }
 
 /// Resolve a mnemonic under an explicit opaque-expansion policy.
@@ -1389,10 +1607,19 @@ pub fn program_for_with_expansion(
     if let Some(program) = generated_xlat_programs::program_for(mnemonic) {
         return Some(program);
     }
-    if let Some(program) = generated_fp16_programs::program_for(mnemonic) {
-        return Some(program);
-    }
     if expansion.math {
+        let fp16_route = match mnemonic {
+            "VRCPPH" => Some("VRCPPH.bochs"),
+            "VRCPSH" => Some("VRCPSH.bochs"),
+            "VRSQRTPH" => Some("VRSQRTPH.bochs"),
+            "VRSQRTSH" => Some("VRSQRTSH.bochs"),
+            _ => None,
+        };
+        if let Some(route) = fp16_route
+            && let Some(program) = generated_fp16_programs::program_for(route)
+        {
+            return Some(program);
+        }
         let ir_route = match mnemonic {
             "FSIN" => Some("FSIN.ir"),
             "FCOS" => Some("FCOS.ir"),
@@ -1407,6 +1634,9 @@ pub fn program_for_with_expansion(
             return Some(program);
         }
     }
+    if let Some(program) = generated_fp16_programs::program_for(mnemonic) {
+        return Some(program);
+    }
     if expansion.crypto {
         let ir_route = match mnemonic {
             "VSHA512RNDS2" => Some("VSHA512RNDS2.ir"),
@@ -1415,6 +1645,7 @@ pub fn program_for_with_expansion(
             "VSM3MSG1" => Some("VSM3MSG1.ir"),
             "VSM3MSG2" => Some("VSM3MSG2.ir"),
             "VCVTNEPS2BF16" => Some("VCVTNEPS2BF16.ir"),
+            "VCVTNEPS2BF16.evex" => Some("VCVTNEPS2BF16.evex.ir"),
             "VCVTNEOPH2PS" => Some("VCVTNEOPH2PS.ir"),
             "VCVTNEEPH2PS" => Some("VCVTNEEPH2PS.ir"),
             "VCVTNEEBF162PS" => Some("VCVTNEEBF162PS.ir"),
@@ -1443,6 +1674,12 @@ pub fn program_for_with_expansion(
     if let Some(program) = generated_system_state_programs::program_for(mnemonic) {
         return Some(program);
     }
+    if let Some(program) = generated_msr_list_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_apx_msr_imm_programs::program_for(mnemonic) {
+        return Some(program);
+    }
     if let Some(program) = generated_cet_shadow_stack_programs::program_for(mnemonic) {
         return Some(program);
     }
@@ -1454,18 +1691,6 @@ pub fn program_for_with_expansion(
     }
     if let Some(program) = generated_system_memory_programs::program_for(mnemonic) {
         return Some(program);
-    }
-    let system_memory_alias = match mnemonic {
-        "XSAVE64" => Some("XSAVE"),
-        "XSAVEC64" => Some("XSAVEC"),
-        "XSAVEOPT64" => Some("XSAVEOPT"),
-        "XSAVES64" => Some("XSAVES"),
-        "XRSTOR64" => Some("XRSTOR"),
-        "XRSTORS64" => Some("XRSTORS"),
-        _ => None,
-    };
-    if let Some(canonical) = system_memory_alias {
-        return generated_system_memory_programs::program_for(canonical);
     }
     if let Some(program) = generated_scalar_shifts_bitops_programs::program_for(mnemonic) {
         return Some(program);
@@ -1483,6 +1708,27 @@ pub fn program_for_with_expansion(
         return Some(program);
     }
     if let Some(program) = generated_scalar_alu_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_apx_alu_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_apx_shifts_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_apx_mul_div_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_apx_imul_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_movrs_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_apx_conditional_compare_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_apx_conditional_move_programs::program_for(mnemonic) {
         return Some(program);
     }
     if let Some(program) = generated_scalar_gpr_moves_programs::program_for(mnemonic) {
@@ -1510,6 +1756,9 @@ pub fn program_for_with_expansion(
         return Some(program);
     }
     if let Some(program) = generated_bound_programs::program_for(mnemonic) {
+        return Some(program);
+    }
+    if let Some(program) = generated_mpx_programs::program_for(mnemonic) {
         return Some(program);
     }
     if let Some(program) = generated_keylocker_programs::program_for(mnemonic) {
@@ -2210,18 +2459,6 @@ mod vm_tests {
             .any(|action| x87_boundary_named(action, name))
     }
 
-    /// A write to the TOP-relative stack bank, in either the unconditional or
-    /// the predicated spelling.
-    ///
-    /// `x87.stack.write_cond` is the same effect with a commit predicate: the
-    /// trig family's out-of-range check leaves ST(0) alone when |ST(0)| >= 2^63,
-    /// so FSIN/FCOS/FSINCOS/FPTAN gate their stack writes. They still *have* a
-    /// stack write, which is what these structural checks are asking about.
-    fn x87_stack_write(action: &SemanticAction) -> bool {
-        x87_boundary_named(action, "x87.stack.write")
-            || x87_boundary_named(action, "x87.stack.write_cond")
-    }
-
     fn first_authored_opaque(program: &'static SemProgram) -> architectura_core::OpaqueIntrinsic {
         fn find(
             ops: &[architectura_core::vm::MicroOpRef<'_>],
@@ -2529,7 +2766,7 @@ mod vm_tests {
         // VSQRTPS: 2 operands (dst,src), 16 lanes. `{ru-sae}` → 16 `fp.sqrt.rtp`.
         let two = || vec![v(0), v(1)];
         let rec = run(
-            &generated_avx_packed_fp_unary_programs::VSQRTPS,
+            &generated_avx_packed_fp_unary_programs::VSQRTPS_EVEX,
             two(),
             Some(RoundMode::Up),
         );
@@ -2540,7 +2777,7 @@ mod vm_tests {
         );
         assert_eq!(named(&rec, "fp.sqrt"), 0);
         let rec = run(
-            &generated_avx_packed_fp_unary_programs::VSQRTPS,
+            &generated_avx_packed_fp_unary_programs::VSQRTPS_EVEX,
             two(),
             None,
         );
@@ -2724,23 +2961,35 @@ mod vm_tests {
             .register_effects
             .iter()
             .any(|effect| {
-                effect.target
-                    == architectura_core::ProgramRegisterTarget::Storage(sys_id(regmap::MXCSR))
-                    && effect.kind == architectura_core::ProgramRegisterEffectKind::Read
+                use architectura_core::{ProgramRegisterEffectKind, ProgramRegisterTarget};
+                effect.kind == ProgramRegisterEffectKind::Read
+                    && match effect.target {
+                        ProgramRegisterTarget::Storage(id) => id == sys_id(regmap::MXCSR),
+                        ProgramRegisterTarget::Slice(reg) => reg.id == sys_id(regmap::MXCSR),
+                        _ => false,
+                    }
             })
     }
 
-    /// The *packed* rounding micro-ops carry a `RoundSrc` exactly as their scalar
-    /// siblings do, and `RoundSrc::ControlReg` promises the program's recorded
-    /// effects carry a read of the register it names.
-    ///
-    /// `cvtps2pi.pdf`: "When a conversion is inexact, the value returned is
-    /// rounded according to the rounding control bits in the MXCSR register."
-    /// `cvttps2pi.pdf`: "a truncated (round toward zero) result is returned."
-    /// The two therefore have to be distinguishable in the effect summary — they
-    /// were not while `VecFpToIntEx` fell into the effect walker's catch-all.
+    /// Both conversions read MXCSR for DAZ and exception handling. Only
+    /// CVTPS2PI uses its rounding control field.
     #[test]
     fn packed_conversions_record_their_mxcsr_rounding_dependency() {
+        use super::generated_mmx_programs::{CVTPS2PI, CVTTPS2PI};
+        use architectura_core::vm::{MicroOpRef, RoundSrc};
+        use architectura_core::RoundMode;
+
+        fn rounding_source(ops: &[MicroOpRef<'_>]) -> Option<RoundSrc> {
+            ops.iter().find_map(|op| match op {
+                MicroOpRef::FpToIntEx { round, .. } => Some(*round),
+                MicroOpRef::StaticIf { then, els, .. } => {
+                    rounding_source(then).or_else(|| rounding_source(els))
+                }
+                MicroOpRef::Unroll { body, .. } => rounding_source(body),
+                _ => None,
+            })
+        }
+
         let insn = RoundMock {
             sae: false,
             ops: vec![
@@ -2750,21 +2999,15 @@ mod vm_tests {
             width: 128,
             er: None,
         };
-        assert!(
-            declares_mxcsr_read(
-                &crate::x86::programs::generated_mmx_programs::CVTPS2PI,
-                "CVTPS2PI",
-                &insn
-            ),
-            "CVTPS2PI rounds by MXCSR.RC and must record the read"
+        assert!(declares_mxcsr_read(&CVTPS2PI, "CVTPS2PI", &insn));
+        assert!(declares_mxcsr_read(&CVTTPS2PI, "CVTTPS2PI", &insn));
+        assert_eq!(
+            rounding_source(CVTPS2PI.ops),
+            Some(RoundSrc::ControlReg(sys_id(regmap::MXCSR)))
         );
-        assert!(
-            !declares_mxcsr_read(
-                &crate::x86::programs::generated_mmx_programs::CVTTPS2PI,
-                "CVTTPS2PI",
-                &insn
-            ),
-            "CVTTPS2PI truncates and must not claim a rounding-control dependency"
+        assert_eq!(
+            rounding_source(CVTTPS2PI.ops),
+            Some(RoundSrc::Static(RoundMode::Zero))
         );
     }
 
@@ -2821,7 +3064,9 @@ mod vm_tests {
     /// determined by MXCSR.RC". The immediate selects the *source* of the mode,
     /// so the dependency is immediate-dependent and both arms have to be modeled.
     #[test]
-    fn round_family_reads_mxcsr_only_when_imm8_bit2_selects_it() {
+    fn round_family_uses_mxcsr_rounding_only_when_imm8_bit2_selects_it() {
+        use architectura_core::{ProgramRegisterEffectKind, ProgramRegisterTarget};
+
         let ops = |imm: u64| RoundMock {
             sae: false,
             ops: vec![
@@ -2837,13 +3082,30 @@ mod vm_tests {
             er: None,
         };
         let prog = &crate::x86::programs::generated_fp_lane_special_programs::ROUNDPS;
+        let entry =
+            SemEntry::sem("ROUNDPS", Pattern::Nop, OpKind::None, Default::default()).program(prog);
+        let reads_rounding_control = |imm| {
+            let effects =
+                architectura_core::infer_program_effects_for_insn(prog, &ops(imm), &entry)
+                    .expect("ROUNDPS effects are inferable");
+            // RoundSrc records a storage read. Explicit reads for DAZ and
+            // exception handling use slices and are present in both arms.
+            effects.register_effects.iter().any(|effect| {
+                effect.kind == ProgramRegisterEffectKind::Read
+                    && effect.target == ProgramRegisterTarget::Storage(sys_id(regmap::MXCSR))
+            })
+        };
         assert!(
-            declares_mxcsr_read(prog, "ROUNDPS", &ops(0b0000_0100)),
+            reads_rounding_control(0b0000_0100),
             "imm8[2]=1 takes the mode from MXCSR.RC"
         );
         assert!(
-            !declares_mxcsr_read(prog, "ROUNDPS", &ops(0b0000_0011)),
-            "imm8[2]=0 takes the mode from imm8[1:0] and reads no control register"
+            !reads_rounding_control(0b0000_0011),
+            "imm8[2]=0 takes the mode from imm8[1:0]"
+        );
+        assert!(
+            declares_mxcsr_read(prog, "ROUNDPS", &ops(0b0000_0011)),
+            "the immediate arm still reads MXCSR for DAZ and exception handling"
         );
     }
 
@@ -3257,14 +3519,22 @@ mod vm_tests {
         );
         // VPTESTMD/NMD test (a & b).
         assert_eq!(
-            cmps(
-                &run(
-                    vec![k(1), v(2), v(3)],
-                    "VPTESTMD",
-                    &generated_avx_mask_compare_test_programs::VPTESTMD,
-                ),
-                CmpOp::Ne
-            ),
+            run(
+                vec![k(1), v(2), v(3)],
+                "VPTESTMD",
+                &generated_avx_mask_compare_test_programs::VPTESTMD,
+            )
+            .actions
+            .iter()
+            .filter(|action| matches!(
+                action,
+                SemanticAction::Compare {
+                    op: CmpOp::Ne,
+                    b: ValueRef::Imm { value: 0, bits: 32 },
+                    ..
+                }
+            ))
+            .count(),
             8,
             "VPTESTMD: (a&b)!=0"
         );
@@ -3367,16 +3637,15 @@ mod vm_tests {
         );
         // KNOTB NOTs at 8 bits and writes the K destination.
         let recn = run(vec![k(1), k(2)], "KNOTB", &KNOTB);
-        assert_eq!(
-            recn.actions.iter().find_map(|a| match a {
+        assert!(
+            recn.actions.iter().any(|action| matches!(
+                action,
                 SemanticAction::UnOp {
                     op: UnOp::Not,
-                    bits,
+                    bits: 8,
                     ..
-                } => Some(*bits),
-                _ => None,
-            }),
-            Some(8),
+                }
+            )),
             "KNOTB NOTs at 8 bits (bits [63:8] cleared on write)"
         );
         assert!(
@@ -4103,9 +4372,8 @@ mod vm_tests {
         }
     }
 
-    /// AMX: `TDP*` reads the accumulator + both source tiles and writes the
-    /// accumulator via an opaque named intrinsic; `TILELOADD`/`TILEZERO` capture
-    /// the tile write (and, for loads, the base-address memory dependency).
+    /// AMX integer dot products write the accumulator, and tile loads
+    /// read configured rows and write the destination tile.
     #[test]
     fn amx_tiles_dataflow() {
         let tmm = |i: u32| {
@@ -4115,13 +4383,11 @@ mod vm_tests {
                 8192,
             ))
         };
-        let has_intr =
-            |rec: &ActionRecorder, n: &str| rec.actions.iter().any(|a| intrinsic_named(a, n));
         let writes_tile = |rec: &ActionRecorder, i: u32| {
             rec.actions.iter().any(|a| matches!(a, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::TMM_BASE + i))
         };
 
-        // TDPBSSD tmm0, tmm1, tmm2 — opaque MAC, accumulate into tmm0.
+        // TDPBSSD tmm0, tmm1, tmm2 accumulates into tmm0.
         let insn = MockInsn {
             ops: vec![tmm(0), tmm(1), tmm(2)],
             width: 8192,
@@ -4132,8 +4398,15 @@ mod vm_tests {
                 .program(&TDPBSSD),
         );
         assert!(
-            has_intr(&rec, "amx.tdpbssd"),
-            "TDPBSSD is a named tile intrinsic"
+            rec.actions.iter().any(|action| matches!(
+                action,
+                SemanticAction::BinOp {
+                    op: BinOp::Mul,
+                    bits: 32,
+                    ..
+                }
+            )),
+            "TDPBSSD multiplies extended tile elements"
         );
         assert!(
             writes_tile(&rec, 0),
@@ -4154,7 +4427,12 @@ mod vm_tests {
             &SemEntry::sem("TILELOADD", Pattern::Nop, OpKind::None, Default::default())
                 .program(&TILELOADD),
         );
-        assert!(has_intr(&rec, "amx.tileload"), "TILELOADD loads a tile");
+        assert!(
+            rec.actions
+                .iter()
+                .any(|action| matches!(action, SemanticAction::LoadCond { .. })),
+            "TILELOADD reads configured rows"
+        );
         assert!(
             writes_tile(&rec, 3),
             "TILELOADD writes the destination tile"
@@ -4189,8 +4467,7 @@ mod vm_tests {
             )
             .program(&TILERELEASE),
         );
-        // The generated route states the clobber as an explicit opaque write
-        // of each of the eight 8192-bit tiles.
+        // The generated route writes each of the eight 8192-bit tiles.
         let tiles: std::collections::BTreeSet<u32> = rec
             .actions
             .iter()
@@ -4228,19 +4505,28 @@ mod vm_tests {
         );
         assert!(!approximation.volatile);
 
-        let amx = first_authored_opaque(&TDPBSSD);
-        assert_eq!(amx.reason, OpaqueReasonCode::MissingSemanticModel);
-        assert_eq!(amx.fidelity.determinism, DeterminismClass::Unknown);
+        let transcendental =
+            first_authored_opaque(program_for("FSINCOS").expect("FSINCOS has an authored route"));
         assert_eq!(
-            amx.outputs[0].state,
+            transcendental.reason,
+            OpaqueReasonCode::ImplementationDefined
+        );
+        assert_eq!(
+            transcendental.fidelity.determinism,
+            DeterminismClass::ImplementationDefined
+        );
+        assert_eq!(transcendental.identity.revision, 1);
+        assert_eq!(transcendental.outputs.len(), 3);
+        assert_eq!(
+            transcendental.outputs[0].state,
             architectura_core::OpaqueOutputState::Unknown
         );
-        assert!(amx.registers.iter().any(|effect| {
-            effect.target == OpaqueRegisterTarget::AllRegisters
-                && effect.effect == OpaqueRegisterEffectKind::Read
-        }));
-        assert!(!amx.fidelity.facets.contains(ObservableFacets::FLAGS));
-        assert!(!amx.volatile);
+        assert!(transcendental.registers.is_empty());
+        assert!(!transcendental
+            .fidelity
+            .facets
+            .contains(ObservableFacets::FLAGS));
+        assert!(!transcendental.volatile);
     }
 
     /// A tiny evaluator over a recorded action stream — enough to *execute* the
@@ -4377,10 +4663,9 @@ mod vm_tests {
 
     impl DivOutcome {
         fn written(&self, cid: u32) -> Option<u128> {
-            self.writes
-                .iter()
-                .rev()
-                .find_map(|(reg, value)| (reg.id.cid == cid).then_some(*value))
+            self.writes.iter().rev().find_map(|(reg, value)| {
+                (reg.id == RegisterId::physical(cid, regmap::ARCH)).then_some(*value)
+            })
         }
     }
 
@@ -4569,6 +4854,18 @@ mod vm_tests {
                         .writes
                         .push((*reg, value(src, &temps).raw & mask(reg.bits)));
                 }
+                SemanticAction::WriteRegCond {
+                    reg,
+                    value: src,
+                    cond,
+                    ..
+                } => {
+                    if value(cond, &temps).raw != 0 {
+                        outcome
+                            .writes
+                            .push((*reg, value(src, &temps).raw & mask(reg.bits)));
+                    }
+                }
                 SemanticAction::Choice { .. } | SemanticAction::TrapIf { .. } => {}
                 other => panic!("unexpected DIV action {other:?}"),
             }
@@ -4731,7 +5028,7 @@ mod vm_tests {
             let next_load = loads.get(lane + 1).copied().unwrap_or(rec.actions.len());
             let destination_write = rec.actions[load + 1..next_load]
                 .iter()
-                .position(|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::VEC_BASE))
+                .position(|action| matches!(action, SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == regmap::VEC_BASE))
                 .map(|offset| load + 1 + offset)
                 .expect("a completed gather lane publishes its destination element");
             let mask_write = rec.actions[destination_write + 1..next_load]
@@ -4825,7 +5122,7 @@ mod vm_tests {
                 let next_load = loads.get(lane + 1).copied().unwrap_or(rec.actions.len());
                 let destination_write = rec.actions[load + 1..next_load]
                     .iter()
-                    .position(|action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::VEC_BASE))
+                    .position(|action| matches!(action, SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == regmap::VEC_BASE))
                     .map(|offset| load + 1 + offset)
                     .expect("a completed EVEX gather lane publishes its destination");
                 let mask_write = rec.actions[destination_write + 1..next_load]
@@ -5352,14 +5649,15 @@ mod vm_tests {
         assert!(rec.actions.iter().any(
             |a| matches!(a, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::RDX)
         ));
-        // Undefined flags: six distinct stable architectural choices are written.
+        // The unspecified policy writes six distinct choices. The preserve
+        // policy skips those writes.
         let undef_flag_writes = rec
             .actions
             .iter()
             .filter(|a| {
                 matches!(
                     a,
-                    SemanticAction::WriteReg {
+                    SemanticAction::WriteRegCond {
                         value: ValueRef::Choice(_),
                         ..
                     }
@@ -5374,7 +5672,7 @@ mod vm_tests {
             .actions
             .iter()
             .filter_map(|action| match action {
-                SemanticAction::WriteReg {
+                SemanticAction::WriteRegCond {
                     value: ValueRef::Choice(spec),
                     ..
                 } => Some(spec.id),
@@ -5844,12 +6142,11 @@ mod vm_tests {
             );
         }
 
-        // A 16-bit POPF writes only FLAGS[15:0], so it must *not* touch RF;
-        // the 32- and 64-bit forms clear it.
-        for (name, bits, always_writable, clears_rf) in [
-            ("POPF", 16, 0x4100, false),
-            ("POPFD", 32, 0x24_4100, true),
-            ("POPFQ", 64, 0x24_4100, true),
+        // All forms clear RF on successful completion, including 16-bit POPF.
+        for (name, bits, always_writable) in [
+            ("POPF", 16, 0x4100),
+            ("POPFD", 32, 0x24_4100),
+            ("POPFQ", 64, 0x24_4100),
         ] {
             let program = program_for(name).expect("flags-stack program is generated");
             let (_, rec) = record(
@@ -5894,10 +6191,7 @@ mod vm_tests {
                     }
                 )
             });
-            assert_eq!(
-                rf_cleared, clears_rf,
-                "{name} RF handling must match its operand size"
-            );
+            assert!(rf_cleared, "{name} must clear RF on successful completion");
             assert!(
                 !rec.actions.iter().any(|action| matches!(
                     action,
@@ -6710,6 +7004,7 @@ mod vm_tests {
                     failure_ordering: CompareExchangeFailureOrderingSource::Explicit(
                         CompareExchangeFailureOrdering::SameAsEvent,
                     ),
+                    writeback_on_failure: true,
                 },
                 Return(EffectSpec::FallThrough),
             ],
@@ -7668,10 +7963,38 @@ mod vm_tests {
     /// exact `x87_exact.asem` program, tested in `archsem-ref`).
     #[test]
     fn x87_transcendentals_keep_named_opaque_boundaries() {
+        struct X87Insn(u8);
+        impl InsnView for X87Insn {
+            fn operand_count(&self) -> usize {
+                0
+            }
+            fn operand(&self, _: usize) -> OperandView {
+                unreachable!("x87 transcendental has no decoded operands")
+            }
+            fn operand_width(&self) -> u16 {
+                80
+            }
+            fn flow_control(&self) -> FlowClass {
+                FlowClass::Sequential
+            }
+            fn byte_len(&self) -> usize {
+                2
+            }
+            fn address(&self) -> u64 {
+                0x1000
+            }
+            fn next_address(&self) -> u64 {
+                0x1002
+            }
+            fn encoding(&self) -> Option<architectura_core::InsnEncoding> {
+                architectura_core::InsnEncoding::new(&[0xD9, self.0])
+            }
+        }
         let st_bank = regmap::ST_BASE..regmap::ST_BASE + 8;
-        let run = |insn: &MockInsn, m: &'static str| {
+        let run = |insn: &X87Insn, m: &'static str| {
             let e = SemEntry::sem(m, Pattern::Native, OpKind::None, Default::default());
             record_with(|ctx| {
+                ctx.next_va = insn.next_address();
                 crate::x86::lift(ctx, insn, &e).expect("valid test semantics");
             })
         };
@@ -7682,28 +8005,35 @@ mod vm_tests {
         let wrote_st = |r: &ActionRecorder| {
             r.actions.iter().any(|a| {
                 matches!(a, SemanticAction::WriteReg { reg, .. } if st_bank.contains(&reg.id.cid))
-                    || x87_stack_write(a)
             })
         };
-        let none = MockInsn {
-            ops: vec![],
-            width: 80,
-        };
-        for (m, nm, family, pops) in [
-            ("FSIN", "x87.fsin", "x87.transcendental.unary", 0),
-            ("FCOS", "x87.fcos", "x87.transcendental.unary", 0),
-            ("F2XM1", "x87.f2xm1", "x87.transcendental.unary", 0),
-            ("FPATAN", "x87.fpatan", "x87.transcendental.binary", 1),
-            ("FYL2X", "x87.fyl2x", "x87.transcendental.binary", 1),
-            ("FYL2XP1", "x87.fyl2xp1", "x87.transcendental.binary", 1),
-            ("FSINCOS", "x87.fsincos", "x87.transcendental.split", 1),
-            ("FPTAN", "x87.fptan", "x87.transcendental.unary", 1),
+        for (m, modrm, nm, family, top_writes) in [
+            ("FSIN", 0xFE, "x87.fsin", "x87.transcendental.unary", 0),
+            ("FCOS", 0xFF, "x87.fcos", "x87.transcendental.unary", 0),
+            ("F2XM1", 0xF0, "x87.f2xm1", "x87.transcendental.unary", 0),
+            ("FPATAN", 0xF3, "x87.fpatan", "x87.transcendental.binary", 1),
+            ("FYL2X", 0xF1, "x87.fyl2x", "x87.transcendental.binary", 1),
+            (
+                "FYL2XP1",
+                0xF9,
+                "x87.fyl2xp1",
+                "x87.transcendental.binary",
+                1,
+            ),
+            (
+                "FSINCOS",
+                0xFB,
+                "x87.fsincos",
+                "x87.transcendental.split",
+                1,
+            ),
+            ("FPTAN", 0xF2, "x87.fptan", "x87.transcendental.unary", 1),
         ] {
-            let r = run(&none, m);
+            let r = run(&X87Insn(modrm), m);
             assert!(
                 (named(&r, nm) || x87_boundary_named_in(&r, family))
                     && wrote_st(&r)
-                    && n_top(&r) == pops,
+                    && n_top(&r) == top_writes,
                 "{m}"
             );
         }
@@ -7779,13 +8109,6 @@ mod vm_tests {
             .filter(|a| intrinsic_named(a, "vec.insert"))
             .count()
     }
-    fn n_binops(r: &ActionRecorder) -> usize {
-        r.actions
-            .iter()
-            .filter(|a| matches!(a, SemanticAction::BinOp { .. }))
-            .count()
-    }
-
     /// Phase-1 opaque→faithful: VEX/EVEX custom integer ops (per-lane mul-hi,
     /// unsigned average, SAD) fold with the right op counts at 256-bit width.
     #[test]
@@ -7821,17 +8144,24 @@ mod vm_tests {
         let m = simd_rec(vec![y(0), y(1), y(2)], 256, "VPMULUDQ", &VPMULUDQ);
         assert_eq!(cnt(&m, BinOp::MulWideU), 4);
         assert_eq!(n_inserts(&m), 4);
+        let average_shifts =
+            |rec: &ActionRecorder, lane_bits| {
+                rec.actions.iter().filter(|action| matches!(
+                action,
+                SemanticAction::BinOp { op: BinOp::LShr, bits, .. } if *bits == lane_bits
+            )).count()
+            };
         assert_eq!(
-            cnt(
+            average_shifts(
                 &simd_rec(vec![y(0), y(1), y(2)], 256, "VPAVGB", &VPAVGB),
-                BinOp::LShr
+                16
             ),
             32
         );
         assert_eq!(
-            cnt(
+            average_shifts(
                 &simd_rec(vec![y(0), y(1), y(2)], 256, "VPAVGW", &VPAVGW),
-                BinOp::LShr
+                32
             ),
             16
         );
@@ -8208,7 +8538,7 @@ mod vm_tests {
 
     /// `CMPXCHG8B`/`CMPXCHG16B`: load the wide operand, compare both halves against
     /// the `rDX:rAX` pair, set `ZF`, store the exchange result, and update the
-    /// accumulator pair. (Only `ZF` is written among the flags.)
+    /// accumulator pair on failure. (Only `ZF` is written among the flags.)
     #[test]
     fn cmpxchg_double_width() {
         let cmp_eq = |r: &ActionRecorder| {
@@ -8245,10 +8575,15 @@ mod vm_tests {
             assert_eq!(cmp_eq(&rec), 2, "{mn} compares both halves");
             assert!(writes_cid(&rec, regmap::ZF), "{mn} writes ZF");
             assert!(stores(&rec), "{mn} stores the exchange result");
-            assert!(
-                writes_cid(&rec, regmap::RAX) && writes_cid(&rec, regmap::RDX),
-                "{mn} updates rDX:rAX"
-            );
+            for cid in [regmap::RAX, regmap::RDX] {
+                assert!(
+                    rec.actions.iter().any(|action| matches!(
+                        action,
+                        SemanticAction::WriteRegCond { reg, .. } if reg.id.cid == cid
+                    )),
+                    "{mn} updates accumulator register {cid} on failure"
+                );
+            }
         }
     }
 
@@ -8548,12 +8883,32 @@ mod vm_tests {
             &VPERMQ,
         );
         assert_eq!(n_inserts(&imm_form), 4, "imm form: 4 qword lanes");
-        assert_eq!(n_binops(&imm_form), 0, "imm form is pure extract/insert");
         let var_form = simd_rec(vec![vv(0), vv(1), vv(2)], 256, "VPERMQ", &VPERMQ);
         assert_eq!(n_inserts(&var_form), 4, "var form: 4 qword lanes");
-        assert!(
-            n_binops(&var_form) >= 8,
-            "var form does runtime index arithmetic (And/Shl/LShr per lane)"
+        let vector_shifts = |rec: &ActionRecorder| {
+            rec.actions
+                .iter()
+                .filter(|action| {
+                    matches!(
+                        action,
+                        SemanticAction::BinOp {
+                            op: BinOp::Shl | BinOp::LShr,
+                            bits: 256,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(
+            vector_shifts(&imm_form),
+            0,
+            "imm form is pure extract/insert"
+        );
+        assert_eq!(
+            vector_shifts(&var_form),
+            8,
+            "variable form computes the index shift and extracts the lane"
         );
     }
 
@@ -8756,10 +9111,11 @@ mod vm_tests {
             n_inserts(&simd_rec(vec![vv(0), vv(1)], 128, "MOVSHDUP", &MOVSHDUP)),
             4
         );
-        // DPPS: 4 products, sum broadcast to 4 dwords.
+        // DPPS: 4 products, 3 intermediate sums, and 4 output lanes.
         let rec = simd_rec(vec![vv(0), vv(1), ib(0xFF)], 128, "DPPS", &DPPS);
         assert_eq!(fpop(&rec, FpOp::Mul), 4);
-        assert_eq!(n_inserts(&rec), 4);
+        assert_eq!(fpop(&rec, FpOp::Add), 3);
+        assert_eq!(n_inserts(&rec), 11);
         // INSERTPS (reg source) records the dword shuffle+zeroing.
         assert!(
             simd_rec(vec![vv(0), vv(1), ib(0x00)], 128, "INSERTPS", &INSERTPS)
@@ -9004,21 +9360,23 @@ mod vm_tests {
             0,
             "no unconditional store"
         );
-        // Load: op0 = dst, op1 = mask, op2 = memory → 8 non-faulting conditional loads.
+        // Load: op0 = dst, op1 = mask, op2 = memory. The profile choice gates
+        // the full-width load or the eight element loads.
         let ld = simd_rec(
             vec![vv(0, 256), vv(1, 256), mem()],
             256,
             "VMASKMOVPS",
             &generated_masked_memory_programs::VMASKMOVPS,
         );
-        assert_eq!(
-            ld.actions
-                .iter()
-                .filter(|action| matches!(action, SemanticAction::LoadCond { .. }))
-                .count(),
-            8,
-            "load form: 8 predicated loads"
-        );
+        let load_widths: Vec<_> = ld
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                SemanticAction::LoadCond { request, .. } => Some(request.data_width_bits),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(load_widths, [256, 32, 32, 32, 32, 32, 32, 32, 32]);
         assert_eq!(
             ld.actions
                 .iter()
@@ -9141,6 +9499,7 @@ mod vm_tests {
                     a,
                     SemanticAction::UnOp {
                         op: architectura_core::UnOp::Not,
+                        bits: 512,
                         ..
                     }
                 ))
@@ -9301,12 +9660,14 @@ mod vm_tests {
             }
             ValueRef::Choice(spec) => {
                 let bits = spec.request.bits;
-                (if high_choices { concrete_mask(bits) } else { 0 }, bits)
+                let varies = high_choices && spec.request.kind == ChoiceKind::Unspecified;
+                (if varies { concrete_mask(bits) } else { 0 }, bits)
             }
         }
     }
 
-    /// Execute the eager recorder stream used by the integer flag tests.  Shift
+    /// Execute the eager recorder stream used by the integer flag tests with
+    /// the generic machine profile. Only unspecified choices vary. Shift
     /// counts are asserted before evaluation so an invalid candidate hidden
     /// behind a non-lazy `Select` still fails the test.
     fn evaluate_integer_flags(
@@ -9526,6 +9887,12 @@ mod vm_tests {
     /// a fresh `unspecified` choice each, so their values are not pinned.
     #[test]
     fn mul_imul_one_operand_write_carry_overflow() {
+        let writes_profiled_flag = |rec: &ActionRecorder, cid| {
+            rec.actions.iter().any(|action| matches!(
+                action,
+                SemanticAction::WriteRegCond { reg, .. } if reg.id == RegisterId::flag(cid, regmap::ARCH)
+            ))
+        };
         let insn = MockInsn {
             ops: vec![reg(regmap::RCX, 32)],
             width: 32,
@@ -9540,14 +9907,14 @@ mod vm_tests {
         );
         for cid in [regmap::SF, regmap::ZF, regmap::AF, regmap::PF] {
             assert!(
-                wrote_flag(&mul, cid),
+                writes_profiled_flag(&mul, cid),
                 "MUL materializes profiled flag cid {cid}"
             );
         }
         assert_eq!(
             mul.actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec } if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             4,
             "MUL leaves SF/ZF/AF/PF as one fresh unspecified choice each"
@@ -9577,14 +9944,14 @@ mod vm_tests {
         );
         for cid in [regmap::SF, regmap::ZF, regmap::AF, regmap::PF] {
             assert!(
-                wrote_flag(&imul, cid),
+                writes_profiled_flag(&imul, cid),
                 "IMUL materializes profiled flag cid {cid}"
             );
         }
         assert_eq!(
             imul.actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec } if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             4,
             "1-op IMUL leaves SF/ZF/AF/PF as one fresh unspecified choice each"
@@ -9986,10 +10353,11 @@ mod vm_tests {
             assert_eq!(
                 rec.actions
                     .iter()
-                    .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                    .filter(|action| matches!(action, SemanticAction::Choice { spec }
+                        if spec.request.kind == ChoiceKind::Unspecified))
                     .count(),
-                4,
-                "{mn}: one independent choice per undefined flag"
+                5,
+                "{mn}: one independent choice per potentially undefined flag"
             );
         }
     }
@@ -10053,7 +10421,8 @@ mod vm_tests {
         assert_eq!(
             tz.actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec }
+                    if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             4,
             "TZCNT has one independent choice per undefined flag"
@@ -10081,7 +10450,8 @@ mod vm_tests {
         assert_eq!(
             lz.actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec }
+                    if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             4,
             "LZCNT has one independent choice per undefined flag"
@@ -10178,7 +10548,7 @@ mod vm_tests {
             recorder
                 .actions
                 .iter()
-                .filter(|action| matches!(action, SemanticAction::Choice { .. }))
+                .filter(|action| matches!(action, SemanticAction::Choice { spec } if spec.request.kind == ChoiceKind::Unspecified))
                 .count(),
             1,
             "ordinary logic has exactly one undefined status flag"

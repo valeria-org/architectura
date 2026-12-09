@@ -1,9 +1,12 @@
 language asem 1.0;
 module x86.lane_extract_insert;
+import "avx_activation.asem";
 
 // Explicit lane extraction/insertion programs from the x86 `pextr!` and
 // `pinsr!`/VPINSR definitions in archsem-x86/src/programs.rs. The immediate
 // lane is masked by the element count exactly as in the hand-written streams.
+// The XMM forms check the state required by their encoding before reading
+// either operand. The MMX word transfers use the separate MMX programs.
 
 // The extension target is operand 0's own width, never `dst_width` — the same
 // trap `scalar_gpr_moves.asem` documents for `MOVSX`. For `PEXTRB r32, xmm,
@@ -14,7 +17,12 @@ module x86.lane_extract_insert;
 // pextrb.pdf zero-extends the byte to the full register when the destination is
 // one, and writes only the byte when it is memory — where `operand_width(0)` is
 // the element width and the extension is the identity.
-template pextr(elem_bits: width, lane_mask: width) {
+template pextr(elem_bits: width, lane_mask: width, vex: width, evex: width) {
+    static if vex {
+        expand avx_require_state(evex);
+    } else {
+        expand sse_require_state();
+    }
     let src  = read operand 1 : bits<128>;
     let elem = vec_extract(src, and(imm_of_operand(2), lane_mask)) : bits<elem_bits>;
     let out  = zext(elem) : bits<operand_width(0)>;
@@ -23,6 +31,7 @@ template pextr(elem_bits: width, lane_mask: width) {
 }
 
 template pinsr(elem_bits: width, lane_mask: width) {
+    expand sse_require_state();
     let dst  = read operand 0 : bits<128>;
     let elem = read operand 1 : bits<elem_bits>;
     let out  = vec_insert(dst, elem, and(imm_of_operand(2), lane_mask));
@@ -30,7 +39,8 @@ template pinsr(elem_bits: width, lane_mask: width) {
     finish fallthrough;
 }
 
-template vpinsr(elem_bits: width, lane_mask: width) {
+template vpinsr(elem_bits: width, lane_mask: width, evex: width) {
+    expand avx_require_state(evex);
     let dst  = read operand 1 : bits<128>;
     let elem = read operand 2 : bits<elem_bits>;
     let out  = vec_insert(dst, elem, and(imm_of_operand(3), lane_mask));
@@ -38,24 +48,32 @@ template vpinsr(elem_bits: width, lane_mask: width) {
     finish fallthrough;
 }
 
-program PEXTRB route "PEXTRB" = pextr(8, 15);
-program PEXTRW route "PEXTRW" = pextr(16, 7);
-program PEXTRD route "PEXTRD" = pextr(32, 3);
-program PEXTRQ route "PEXTRQ" = pextr(64, 1);
-program VPEXTRB route "VPEXTRB" = pextr(8, 15);
-program VPEXTRW route "VPEXTRW" = pextr(16, 7);
-program VPEXTRD route "VPEXTRD" = pextr(32, 3);
-program VPEXTRQ route "VPEXTRQ" = pextr(64, 1);
+program PEXTRB route "PEXTRB" = pextr(8, 15, 0, 0);
+program PEXTRW route "PEXTRW" = pextr(16, 7, 0, 0);
+program PEXTRD route "PEXTRD" = pextr(32, 3, 0, 0);
+program PEXTRQ route "PEXTRQ" = pextr(64, 1, 0, 0);
+program VPEXTRB route "VPEXTRB" = pextr(8, 15, 1, 0);
+program VPEXTRB_EVEX route "VPEXTRB.evex" = pextr(8, 15, 1, 1);
+program VPEXTRW route "VPEXTRW" = pextr(16, 7, 1, 0);
+program VPEXTRW_EVEX route "VPEXTRW.evex" = pextr(16, 7, 1, 1);
+program VPEXTRD route "VPEXTRD" = pextr(32, 3, 1, 0);
+program VPEXTRD_EVEX route "VPEXTRD.evex" = pextr(32, 3, 1, 1);
+program VPEXTRQ route "VPEXTRQ" = pextr(64, 1, 1, 0);
+program VPEXTRQ_EVEX route "VPEXTRQ.evex" = pextr(64, 1, 1, 1);
 
 program PINSRB route "PINSRB" = pinsr(8, 15);
 program PINSRW route "PINSRW" = pinsr(16, 7);
 program PINSRD route "PINSRD" = pinsr(32, 3);
 program PINSRQ route "PINSRQ" = pinsr(64, 1);
 
-program VPINSRB route "VPINSRB" = vpinsr(8, 15);
-program VPINSRW route "VPINSRW" = vpinsr(16, 7);
-program VPINSRD route "VPINSRD" = vpinsr(32, 3);
-program VPINSRQ route "VPINSRQ" = vpinsr(64, 1);
+program VPINSRB route "VPINSRB" = vpinsr(8, 15, 0);
+program VPINSRB_EVEX route "VPINSRB.evex" = vpinsr(8, 15, 1);
+program VPINSRW route "VPINSRW" = vpinsr(16, 7, 0);
+program VPINSRW_EVEX route "VPINSRW.evex" = vpinsr(16, 7, 1);
+program VPINSRD route "VPINSRD" = vpinsr(32, 3, 0);
+program VPINSRD_EVEX route "VPINSRD.evex" = vpinsr(32, 3, 1);
+program VPINSRQ route "VPINSRQ" = vpinsr(64, 1, 0);
+program VPINSRQ_EVEX route "VPINSRQ.evex" = vpinsr(64, 1, 1);
 
 form PEXTRD_RM32_XMM_IMM8 for PEXTRD {
     decoder "Pextrd_rm32_xmm_imm8";
@@ -66,6 +84,9 @@ form PEXTRD_RM32_XMM_IMM8 for PEXTRD {
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PEXTRQ_RM64_XMM_IMM8 for PEXTRQ {
     decoder "Pextrq_rm64_xmm_imm8";
@@ -76,6 +97,9 @@ form PEXTRQ_RM64_XMM_IMM8 for PEXTRQ {
     operand 0 write rm gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VPEXTRD_RM32_XMM_IMM8 for VPEXTRD {
     decoder "VEX_Vpextrd_rm32_xmm_imm8";
@@ -86,6 +110,11 @@ form VPEXTRD_RM32_XMM_IMM8 for VPEXTRD {
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPEXTRQ_RM64_XMM_IMM8 for VPEXTRQ {
     decoder "VEX_Vpextrq_rm64_xmm_imm8";
@@ -96,6 +125,11 @@ form VPEXTRQ_RM64_XMM_IMM8 for VPEXTRQ {
     operand 0 write rm gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form PINSRD_XMM_RM32_IMM8 for PINSRD {
     decoder "Pinsrd_xmm_rm32_imm8";
@@ -106,6 +140,9 @@ form PINSRD_XMM_RM32_IMM8 for PINSRD {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm gpr : bits<32>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PINSRQ_XMM_RM64_IMM8 for PINSRQ {
     decoder "Pinsrq_xmm_rm64_imm8";
@@ -116,6 +153,9 @@ form PINSRQ_XMM_RM64_IMM8 for PINSRQ {
     operand 0 read_write reg vector : bits<128>;
     operand 1 read rm gpr : bits<64>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VPINSRD_XMM_XMM_RM32_IMM8 for VPINSRD {
     decoder "VEX_Vpinsrd_xmm_xmm_rm32_imm8";
@@ -127,6 +167,12 @@ form VPINSRD_XMM_XMM_RM32_IMM8 for VPINSRD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm gpr : bits<32>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VPINSRQ_XMM_XMM_RM64_IMM8 for VPINSRQ {
     decoder "VEX_Vpinsrq_xmm_xmm_rm64_imm8";
@@ -138,6 +184,12 @@ form VPINSRQ_XMM_XMM_RM64_IMM8 for VPINSRQ {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm gpr : bits<64>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form PINSRW_XMM_R32M16_IMM8 for PINSRW {
     decoder "Pinsrw_xmm_r32m16_imm8";
@@ -149,6 +201,9 @@ form PINSRW_XMM_R32M16_IMM8 for PINSRW {
     operand 1 read rm gpr : bits<32>;
     alternative operand 1 mem any : bits<16>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PINSRW_XMM_R64M16_IMM8 for PINSRW {
     decoder "Pinsrw_xmm_r64m16_imm8";
@@ -160,6 +215,9 @@ form PINSRW_XMM_R64M16_IMM8 for PINSRW {
     operand 1 read rm gpr : bits<64>;
     alternative operand 1 mem any : bits<16>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VEX_VPINSRW_XMM_XMM_R32M16_IMM8 for VPINSRW {
     decoder "VEX_Vpinsrw_xmm_xmm_r32m16_imm8";
@@ -172,6 +230,12 @@ form VEX_VPINSRW_XMM_XMM_R32M16_IMM8 for VPINSRW {
     operand 2 read rm gpr : bits<32>;
     alternative operand 2 mem any : bits<16>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VEX_VPINSRW_XMM_XMM_R64M16_IMM8 for VPINSRW {
     decoder "VEX_Vpinsrw_xmm_xmm_r64m16_imm8";
@@ -184,8 +248,14 @@ form VEX_VPINSRW_XMM_XMM_R64M16_IMM8 for VPINSRW {
     operand 2 read rm gpr : bits<64>;
     alternative operand 2 mem any : bits<16>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPINSRW_XMM_XMM_R32M16_IMM8 for VPINSRW {
+form EVEX_VPINSRW_XMM_XMM_R32M16_IMM8 for VPINSRW_EVEX {
     decoder "EVEX_Vpinsrw_xmm_xmm_r32m16_imm8";
     family evex;
     modes(32, 64);
@@ -196,8 +266,14 @@ form EVEX_VPINSRW_XMM_XMM_R32M16_IMM8 for VPINSRW {
     operand 2 read rm gpr : bits<32>;
     alternative operand 2 mem any : bits<16>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPINSRW_XMM_XMM_R64M16_IMM8 for VPINSRW {
+form EVEX_VPINSRW_XMM_XMM_R64M16_IMM8 for VPINSRW_EVEX {
     decoder "EVEX_Vpinsrw_xmm_xmm_r64m16_imm8";
     family evex;
     modes(64);
@@ -208,6 +284,12 @@ form EVEX_VPINSRW_XMM_XMM_R64M16_IMM8 for VPINSRW {
     operand 2 read rm gpr : bits<64>;
     alternative operand 2 mem any : bits<16>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form PEXTRW_R32_XMM_IMM8 for PEXTRW {
     decoder "Pextrw_r32_xmm_imm8";
@@ -218,6 +300,8 @@ form PEXTRW_R32_XMM_IMM8 for PEXTRW {
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PEXTRW_R64_XMM_IMM8 for PEXTRW {
     decoder "Pextrw_r64_xmm_imm8";
@@ -228,6 +312,8 @@ form PEXTRW_R64_XMM_IMM8 for PEXTRW {
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VEX_VPEXTRW_R32_XMM_IMM8 for VPEXTRW {
     decoder "VEX_Vpextrw_r32_xmm_imm8";
@@ -238,6 +324,10 @@ form VEX_VPEXTRW_R32_XMM_IMM8 for VPEXTRW {
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VEX_VPEXTRW_R64_XMM_IMM8 for VPEXTRW {
     decoder "VEX_Vpextrw_r64_xmm_imm8";
@@ -248,8 +338,12 @@ form VEX_VPEXTRW_R64_XMM_IMM8 for VPEXTRW {
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRW_R32_XMM_IMM8 for VPEXTRW {
+form EVEX_VPEXTRW_R32_XMM_IMM8 for VPEXTRW_EVEX {
     decoder "EVEX_Vpextrw_r32_xmm_imm8";
     family evex;
     modes(32, 64);
@@ -258,8 +352,12 @@ form EVEX_VPEXTRW_R32_XMM_IMM8 for VPEXTRW {
     operand 0 write reg gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRW_R64_XMM_IMM8 for VPEXTRW {
+form EVEX_VPEXTRW_R64_XMM_IMM8 for VPEXTRW_EVEX {
     decoder "EVEX_Vpextrw_r64_xmm_imm8";
     family evex;
     modes(64);
@@ -268,6 +366,10 @@ form EVEX_VPEXTRW_R64_XMM_IMM8 for VPEXTRW {
     operand 0 write reg gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form PEXTRB_R32M8_XMM_IMM8 for PEXTRB {
     decoder "Pextrb_r32m8_xmm_imm8";
@@ -279,6 +381,9 @@ form PEXTRB_R32M8_XMM_IMM8 for PEXTRB {
     alternative operand 0 mem any : bits<8>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PEXTRB_R64M8_XMM_IMM8 for PEXTRB {
     decoder "Pextrb_r64m8_xmm_imm8";
@@ -290,6 +395,9 @@ form PEXTRB_R64M8_XMM_IMM8 for PEXTRB {
     alternative operand 0 mem any : bits<8>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VEX_VPEXTRB_R32M8_XMM_IMM8 for VPEXTRB {
     decoder "VEX_Vpextrb_r32m8_xmm_imm8";
@@ -301,6 +409,11 @@ form VEX_VPEXTRB_R32M8_XMM_IMM8 for VPEXTRB {
     alternative operand 0 mem any : bits<8>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VEX_VPEXTRB_R64M8_XMM_IMM8 for VPEXTRB {
     decoder "VEX_Vpextrb_r64m8_xmm_imm8";
@@ -312,8 +425,13 @@ form VEX_VPEXTRB_R64M8_XMM_IMM8 for VPEXTRB {
     alternative operand 0 mem any : bits<8>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRB_R32M8_XMM_IMM8 for VPEXTRB {
+form EVEX_VPEXTRB_R32M8_XMM_IMM8 for VPEXTRB_EVEX {
     decoder "EVEX_Vpextrb_r32m8_xmm_imm8";
     family evex;
     modes(32, 64);
@@ -323,8 +441,13 @@ form EVEX_VPEXTRB_R32M8_XMM_IMM8 for VPEXTRB {
     alternative operand 0 mem any : bits<8>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRB_R64M8_XMM_IMM8 for VPEXTRB {
+form EVEX_VPEXTRB_R64M8_XMM_IMM8 for VPEXTRB_EVEX {
     decoder "EVEX_Vpextrb_r64m8_xmm_imm8";
     family evex;
     modes(64);
@@ -334,6 +457,11 @@ form EVEX_VPEXTRB_R64M8_XMM_IMM8 for VPEXTRB {
     alternative operand 0 mem any : bits<8>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form PEXTRW_R32M16_XMM_IMM8 for PEXTRW {
     decoder "Pextrw_r32m16_xmm_imm8";
@@ -345,6 +473,9 @@ form PEXTRW_R32M16_XMM_IMM8 for PEXTRW {
     alternative operand 0 mem any : bits<16>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PEXTRW_R64M16_XMM_IMM8 for PEXTRW {
     decoder "Pextrw_r64m16_xmm_imm8";
@@ -356,6 +487,9 @@ form PEXTRW_R64M16_XMM_IMM8 for PEXTRW {
     alternative operand 0 mem any : bits<16>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VEX_VPEXTRW_R32M16_XMM_IMM8 for VPEXTRW {
     decoder "VEX_Vpextrw_r32m16_xmm_imm8";
@@ -367,6 +501,11 @@ form VEX_VPEXTRW_R32M16_XMM_IMM8 for VPEXTRW {
     alternative operand 0 mem any : bits<16>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VEX_VPEXTRW_R64M16_XMM_IMM8 for VPEXTRW {
     decoder "VEX_Vpextrw_r64m16_xmm_imm8";
@@ -378,8 +517,13 @@ form VEX_VPEXTRW_R64M16_XMM_IMM8 for VPEXTRW {
     alternative operand 0 mem any : bits<16>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRW_R32M16_XMM_IMM8 for VPEXTRW {
+form EVEX_VPEXTRW_R32M16_XMM_IMM8 for VPEXTRW_EVEX {
     decoder "EVEX_Vpextrw_r32m16_xmm_imm8";
     family evex;
     modes(32, 64);
@@ -389,8 +533,13 @@ form EVEX_VPEXTRW_R32M16_XMM_IMM8 for VPEXTRW {
     alternative operand 0 mem any : bits<16>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRW_R64M16_XMM_IMM8 for VPEXTRW {
+form EVEX_VPEXTRW_R64M16_XMM_IMM8 for VPEXTRW_EVEX {
     decoder "EVEX_Vpextrw_r64m16_xmm_imm8";
     family evex;
     modes(64);
@@ -400,8 +549,13 @@ form EVEX_VPEXTRW_R64M16_XMM_IMM8 for VPEXTRW {
     alternative operand 0 mem any : bits<16>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRD_RM32_XMM_IMM8 for VPEXTRD {
+form EVEX_VPEXTRD_RM32_XMM_IMM8 for VPEXTRD_EVEX {
     decoder "EVEX_Vpextrd_rm32_xmm_imm8";
     family evex;
     modes(32, 64);
@@ -410,8 +564,13 @@ form EVEX_VPEXTRD_RM32_XMM_IMM8 for VPEXTRD {
     operand 0 write rm gpr : bits<32> parent bits<64> zero_extend;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPEXTRQ_RM64_XMM_IMM8 for VPEXTRQ {
+form EVEX_VPEXTRQ_RM64_XMM_IMM8 for VPEXTRQ_EVEX {
     decoder "EVEX_Vpextrq_rm64_xmm_imm8";
     family evex;
     modes(64);
@@ -420,6 +579,11 @@ form EVEX_VPEXTRQ_RM64_XMM_IMM8 for VPEXTRQ {
     operand 0 write rm gpr : bits<64>;
     operand 1 read reg vector : bits<128>;
     operand 2 read imm any : bits<8>;
+    memory operand 0 write may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form PINSRB_XMM_R32M8_IMM8 for PINSRB {
     decoder "Pinsrb_xmm_r32m8_imm8";
@@ -431,6 +595,9 @@ form PINSRB_XMM_R32M8_IMM8 for PINSRB {
     operand 1 read rm gpr : bits<32>;
     alternative operand 1 mem any : bits<8>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form PINSRB_XMM_R64M8_IMM8 for PINSRB {
     decoder "Pinsrb_xmm_r64m8_imm8";
@@ -442,6 +609,9 @@ form PINSRB_XMM_R64M8_IMM8 for PINSRB {
     operand 1 read rm gpr : bits<64>;
     alternative operand 1 mem any : bits<8>;
     operand 2 read imm any : bits<8>;
+    memory operand 1 read may_fault may_alias nonatomic;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VEX_VPINSRB_XMM_XMM_R32M8_IMM8 for VPINSRB {
     decoder "VEX_Vpinsrb_xmm_xmm_r32m8_imm8";
@@ -454,6 +624,12 @@ form VEX_VPINSRB_XMM_XMM_R32M8_IMM8 for VPINSRB {
     operand 2 read rm gpr : bits<32>;
     alternative operand 2 mem any : bits<8>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VEX_VPINSRB_XMM_XMM_R64M8_IMM8 for VPINSRB {
     decoder "VEX_Vpinsrb_xmm_xmm_r64m8_imm8";
@@ -466,8 +642,14 @@ form VEX_VPINSRB_XMM_XMM_R64M8_IMM8 for VPINSRB {
     operand 2 read rm gpr : bits<64>;
     alternative operand 2 mem any : bits<8>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPINSRB_XMM_XMM_R32M8_IMM8 for VPINSRB {
+form EVEX_VPINSRB_XMM_XMM_R32M8_IMM8 for VPINSRB_EVEX {
     decoder "EVEX_Vpinsrb_xmm_xmm_r32m8_imm8";
     family evex;
     modes(32, 64);
@@ -478,8 +660,14 @@ form EVEX_VPINSRB_XMM_XMM_R32M8_IMM8 for VPINSRB {
     operand 2 read rm gpr : bits<32>;
     alternative operand 2 mem any : bits<8>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPINSRB_XMM_XMM_R64M8_IMM8 for VPINSRB {
+form EVEX_VPINSRB_XMM_XMM_R64M8_IMM8 for VPINSRB_EVEX {
     decoder "EVEX_Vpinsrb_xmm_xmm_r64m8_imm8";
     family evex;
     modes(64);
@@ -490,8 +678,14 @@ form EVEX_VPINSRB_XMM_XMM_R64M8_IMM8 for VPINSRB {
     operand 2 read rm gpr : bits<64>;
     alternative operand 2 mem any : bits<8>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPINSRD_XMM_XMM_RM32_IMM8 for VPINSRD {
+form EVEX_VPINSRD_XMM_XMM_RM32_IMM8 for VPINSRD_EVEX {
     decoder "EVEX_Vpinsrd_xmm_xmm_rm32_imm8";
     family evex;
     modes(32, 64);
@@ -501,8 +695,14 @@ form EVEX_VPINSRD_XMM_XMM_RM32_IMM8 for VPINSRD {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm gpr : bits<32>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
-form EVEX_VPINSRQ_XMM_XMM_RM64_IMM8 for VPINSRQ {
+form EVEX_VPINSRQ_XMM_XMM_RM64_IMM8 for VPINSRQ_EVEX {
     decoder "EVEX_Vpinsrq_xmm_xmm_rm64_imm8";
     family evex;
     modes(64);
@@ -512,4 +712,10 @@ form EVEX_VPINSRQ_XMM_XMM_RM64_IMM8 for VPINSRQ {
     operand 1 read reg vector : bits<128>;
     operand 2 read rm gpr : bits<64>;
     operand 3 read imm any : bits<8>;
+    memory operand 2 read may_fault may_alias nonatomic;
+    upper_lanes operand 0 parent bits<512> zero;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

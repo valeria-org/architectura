@@ -185,12 +185,12 @@ fn expected(elem_bits: i64, log2_lanes: i64) -> String {
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_ternary_logic.asem"))
-            .expect("read avx_ternary_logic.asem");
-    let generated = architectura_lang::compile_to_rust("avx_ternary_logic.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_ternary_logic.asem must compile: {}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_ternary_logic.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_ternary_logic.asem");
+    let loader = architectura_lang::FileLoader::new("avx_ternary_logic.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_ternary_logic.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_ternary_logic.asem must compile: {}", d.render()));
     assert!(
         !generated.trim().is_empty(),
         "emitted Rust must be non-empty"
@@ -199,16 +199,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn routes_preserve_the_exact_branchless_truth_table_stream() {
-    let root = repo_root();
-    let source =
-        std::fs::read_to_string(root.join("architectura/semantics/x86/avx_ternary_logic.asem"))
-            .expect("read avx_ternary_logic.asem");
-    let unit = architectura_lang::compile("avx_ternary_logic.asem", &source).unwrap_or_else(|d| {
-        panic!(
-            "avx_ternary_logic.asem must compile and verify: {}",
-            d.render()
-        )
-    });
+    let path = repo_root().join("architectura/semantics/x86/avx_ternary_logic.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_ternary_logic.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, elem_bits, log2_lanes) in [("VPTERNLOGD", 32, 5), ("VPTERNLOGQ", 64, 6)] {
         let program = unit

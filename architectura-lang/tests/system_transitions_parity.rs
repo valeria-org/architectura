@@ -195,8 +195,8 @@ fn assert_transition_descriptor(
     // SYSENTER and AMD's legacy SYSCALL clear IF/VM(/RF), IRET restores the
     // stacked image — so those declare a clobber of the RFLAGS_CONTROL system
     // cell. The FMASK mask and the R11 and stacked images also reach DF, a
-    // separate flag cell, and IRET reloads CS and SS from the stack. SYSEXIT
-    // changes no RFLAGS state at all, so it declares no register effect.
+    // separate flag cell. IRET reloads CS and SS from the stack, while
+    // SYSENTER and SYSEXIT derive their selectors from IA32_SYSENTER_CS.
     let targets: Vec<OpaqueRegisterTarget> = descriptor
         .registers
         .iter()
@@ -218,7 +218,8 @@ fn assert_transition_descriptor(
     });
     let rflags_control = system(513, 64);
     let expected = match identity {
-        "x86.sysexit" => vec![],
+        "x86.sysexit" => vec![system(561, 16), system(562, 16)],
+        "x86.sysenter" => vec![flags, rflags_control, system(561, 16), system(562, 16)],
         "x86.syscall" | "x86.sysret" => vec![flags, df, rflags_control],
         "x86.iret" => vec![flags, df, rflags_control, system(561, 16), system(562, 16)],
         _ => vec![flags, rflags_control],
@@ -505,7 +506,7 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
         &sysenter_ops[0],
         &[0, 1],
         &[],
-        ImmExprRef::AddrWidth,
+        ImmExprRef::Lit(64),
         &[],
         &[64, 64],
     );
@@ -523,39 +524,34 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
             mode: architectura_core::ModeSwitch::Dynamic,
         },
     );
-    assert_named_write(&sysenter_ops[1], 4, 1);
+    assert_named_write_width(&sysenter_ops[1], 4, 1, ImmExprRef::Lit(64));
     assert_dynamic_jump(&sysenter_ops[2], 0);
 
-    // SYSEXIT without REX.W: RSP := ECX, RIP := EDX, zero-extended in 64-bit
-    // mode; the address-size registers elsewhere. SYSEXITQ keeps RCX/RDX whole.
-    // Both arms leave the target in slot 1 and the stack pointer in slot 3.
+    // SYSEXIT uses ECX and EDX in every source mode. SYSEXITQ keeps RCX and
+    // RDX whole.
     let sysexit = route(&unit, "SYSEXIT");
     assert_eq!(sysexit.program.slot_count(), 4);
-    let sysexit_all = sysexit.program.ops();
-    let (sysexit_long, sysexit_legacy) = mode_arms(&sysexit_all[..1]);
-    assert_read_width(&sysexit_long[0], 0, 2, ImmExprRef::Lit(32));
+    let sysexit_ops = sysexit.program.ops();
+    assert_read_width(&sysexit_ops[0], 0, 2, ImmExprRef::Lit(32));
     assert!(matches!(
-        sysexit_long[1],
+        sysexit_ops[1],
         MicroOpRef::Zext {
             dst: 1,
             a: 0,
             w: ImmExprRef::Lit(64)
         }
     ));
-    assert_read_width(&sysexit_long[2], 2, 1, ImmExprRef::Lit(32));
+    assert_read_width(&sysexit_ops[2], 2, 1, ImmExprRef::Lit(32));
     assert!(matches!(
-        sysexit_long[3],
+        sysexit_ops[3],
         MicroOpRef::Zext {
             dst: 3,
             a: 2,
             w: ImmExprRef::Lit(64)
         }
     ));
-    assert_read(&sysexit_legacy[0], 1, 2);
-    assert_read(&sysexit_legacy[1], 3, 1);
-    let sysexit_ops = &sysexit_all[1..];
     let sysexit_descriptor = opaque(
-        &sysexit_ops[0],
+        &sysexit_ops[4],
         &[],
         &[1, 3],
         ImmExprRef::Lit(1),
@@ -576,8 +572,8 @@ fn system_transitions_reproduce_generated_module_and_exact_stream_shapes() {
             mode: architectura_core::ModeSwitch::Dynamic,
         },
     );
-    assert_named_write(&sysexit_ops[1], 4, 3);
-    assert_dynamic_jump(&sysexit_ops[2], 1);
+    assert_named_write_width(&sysexit_ops[5], 4, 2, ImmExprRef::Lit(32));
+    assert_dynamic_jump(&sysexit_ops[6], 1);
 
     let sysexitq = route(&unit, "SYSEXITQ");
     assert_eq!(sysexitq.program.slot_count(), 2);

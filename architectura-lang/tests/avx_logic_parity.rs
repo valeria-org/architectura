@@ -113,11 +113,12 @@ fn avx_fp_logic(op: BinOp, elem_bits: i64, log2_lanes: i64, a: u16, b: u16) -> S
 
 #[test]
 fn checked_in_module_is_reproducible_from_asem() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_logic.asem"))
-        .expect("read avx_logic.asem");
-    let generated = architectura_lang::compile_to_rust("avx_logic.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_logic.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_logic.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_logic.asem");
+    let loader = architectura_lang::FileLoader::new("avx_logic.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("avx_logic.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("avx_logic.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -127,11 +128,9 @@ fn checked_in_module_is_reproducible_from_asem() {
 
 #[test]
 fn each_program_is_the_exact_avx_whole_register_logic_structure() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/avx_logic.asem"))
-        .expect("read avx_logic.asem");
-    let unit = architectura_lang::compile("avx_logic.asem", &source)
-        .unwrap_or_else(|d| panic!("avx_logic.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/avx_logic.asem");
+    let source = std::fs::read_to_string(&path).expect("read avx_logic.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     for (route, op, a, b) in [
         ("VPAND", BinOp::And, 0, 1),
@@ -160,6 +159,14 @@ fn each_program_is_the_exact_avx_whole_register_logic_structure() {
         ("VXORPD", BinOp::Xor, 64, 6, 0, 2),
         ("VANDNPS", BinOp::AndNot, 32, 5, 2, 0),
         ("VANDNPD", BinOp::AndNot, 64, 6, 2, 0),
+        ("VANDPS.evex", BinOp::And, 32, 5, 0, 2),
+        ("VANDPD.evex", BinOp::And, 64, 6, 0, 2),
+        ("VORPS.evex", BinOp::Or, 32, 5, 0, 2),
+        ("VORPD.evex", BinOp::Or, 64, 6, 0, 2),
+        ("VXORPS.evex", BinOp::Xor, 32, 5, 0, 2),
+        ("VXORPD.evex", BinOp::Xor, 64, 6, 0, 2),
+        ("VANDNPS.evex", BinOp::AndNot, 32, 5, 2, 0),
+        ("VANDNPD.evex", BinOp::AndNot, 64, 6, 2, 0),
     ] {
         let program = unit
             .programs
@@ -173,5 +180,5 @@ fn each_program_is_the_exact_avx_whole_register_logic_structure() {
             "{route} is not the expected masked/broadcast FP logic structure"
         );
     }
-    assert_eq!(unit.programs.len(), 12);
+    assert_eq!(unit.programs.len(), 20);
 }

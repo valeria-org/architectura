@@ -25,6 +25,8 @@ import "fp_binary_special.asem";
 // false on NaN and therefore wrong for exactly the NaN inputs the predicates
 // exist to catch.
 template sse_fp_compare(elem_bits: width, log2_lanes: width, mant_bits: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<operand_width(0)>;
     let rhs = read operand 1 : bits<operand_width(0)>;
     let result = const 0 : bits<operand_width(0)>;
@@ -123,12 +125,13 @@ template sse_fp_compare(elem_bits: width, log2_lanes: width, mant_bits: width) {
         let mask = sext(predicate) : bits<elem_bits>;
         let result = vec_insert(result, mask, lane);
     }
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
 template sse_fp_compare_scalar(elem_bits: width, mant_bits: width) {
+    expand sse_require_state();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
     let lhs_lane = vec_extract(lhs, 0) : bits<elem_bits>;
@@ -224,8 +227,8 @@ template sse_fp_compare_scalar(elem_bits: width, mant_bits: width) {
     }
     let mask = sext(predicate) : bits<elem_bits>;
     let result = vec_insert(lhs, mask, 0);
+    expand complete_mxcsr_status(raised);
     write operand 0 <- result;
-    expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
@@ -244,6 +247,7 @@ template sse_fp_compare_scalar(elem_bits: width, mant_bits: width) {
 // `ugt = not(ole)`, `ult = not(oge)`, `ule = not(ogt)`.
 template vex_fp_compare_packed(elem_bits: width, log2_lanes: width, mant_bits: width) {
     static if operand_width(0) >= 128 {
+        expand avx_require_state(0);
         let lhs = read operand 1 : bits<operand_width(1)>;
         let rhs = read operand 2 : bits<operand_width(1)>;
         let result = const 0 : bits<operand_width(1)>;
@@ -476,14 +480,11 @@ template vex_fp_compare_packed(elem_bits: width, log2_lanes: width, mant_bits: w
             let mask = sext(predicate) : bits<elem_bits>;
             let result = vec_insert(result, mask, lane);
         }
+        expand complete_mxcsr_status(raised);
         write operand 0 <- result;
-        static if suppresses_all_exceptions {
-            // `{sae}` raises nothing and leaves the sticky flags alone.
-        } else {
-            expand accumulate_mxcsr_status(raised);
-        }
         finish fallthrough;
     } else {
+        expand avx_require_state(1);
         let lhs = read operand 1 : bits<operand_width(1)>;
         static if has_broadcast {
             let scalar = read operand 2 : bits<elem_bits>;
@@ -746,6 +747,7 @@ template vex_fp_compare_packed(elem_bits: width, log2_lanes: width, mant_bits: w
 // access and to select the defined false result when lane 0 is inactive.
 template vex_fp_compare_scalar(elem_bits: width, mant_bits: width) {
     static if operand_width(0) >= 128 {
+        expand avx_require_state(0);
         let upper = read operand 1 : bits<128>;
         let source = read operand 2 : bits<128>;
         let lhs_lane = vec_extract(upper, 0) : bits<elem_bits>;
@@ -975,14 +977,11 @@ template vex_fp_compare_scalar(elem_bits: width, mant_bits: width) {
         }
         let mask = sext(predicate) : bits<elem_bits>;
         let result = vec_insert(upper, mask, 0);
+        expand complete_mxcsr_status(raised);
         write operand 0 <- result;
-        static if suppresses_all_exceptions {
-            // `{sae}` raises nothing and leaves the sticky flags alone.
-        } else {
-            expand accumulate_mxcsr_status(raised);
-        }
         finish fallthrough;
     } else {
+        expand avx_require_state(1);
         let upper = read operand 1 : bits<128>;
         let write_mask = read write_mask : bits<64>;
         let one = const 1 : bits<64>;
@@ -1254,6 +1253,8 @@ form CMPPS_XMM_XMMM128_IMM8 for CMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CMPPD_XMM_XMMM128_IMM8 for CMPPD {
     decoder "Cmppd_xmm_xmmm128_imm8";
@@ -1268,6 +1269,8 @@ form CMPPD_XMM_XMMM128_IMM8 for CMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CMPSS_XMM_XMMM32_IMM8 for CMPSS {
     decoder "Cmpss_xmm_xmmm32_imm8";
@@ -1282,6 +1285,8 @@ form CMPSS_XMM_XMMM32_IMM8 for CMPSS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form CMPSD_XMM_XMMM64_IMM8 for CMPSD {
     decoder "Cmpsd_xmm_xmmm64_imm8";
@@ -1296,6 +1301,8 @@ form CMPSD_XMM_XMMM64_IMM8 for CMPSD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
 }
 form VCMPPS_XMM_XMM_XMMM128_IMM8 for VCMPPS {
     decoder "VEX_Vcmpps_xmm_xmm_xmmm128_imm8";
@@ -1311,6 +1318,10 @@ form VCMPPS_XMM_XMM_XMMM128_IMM8 for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPS_YMM_YMM_YMMM256_IMM8 for VCMPPS {
     decoder "VEX_Vcmpps_ymm_ymm_ymmm256_imm8";
@@ -1326,6 +1337,10 @@ form VCMPPS_YMM_YMM_YMMM256_IMM8 for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPD_XMM_XMM_XMMM128_IMM8 for VCMPPD {
     decoder "VEX_Vcmppd_xmm_xmm_xmmm128_imm8";
@@ -1341,6 +1356,10 @@ form VCMPPD_XMM_XMM_XMMM128_IMM8 for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPD_YMM_YMM_YMMM256_IMM8 for VCMPPD {
     decoder "VEX_Vcmppd_ymm_ymm_ymmm256_imm8";
@@ -1356,6 +1375,10 @@ form VCMPPD_YMM_YMM_YMMM256_IMM8 for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPSS_XMM_XMM_XMMM32_IMM8 for VCMPSS {
     decoder "VEX_Vcmpss_xmm_xmm_xmmm32_imm8";
@@ -1371,6 +1394,10 @@ form VCMPSS_XMM_XMM_XMMM32_IMM8 for VCMPSS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPSD_XMM_XMM_XMMM64_IMM8 for VCMPSD {
     decoder "VEX_Vcmpsd_xmm_xmm_xmmm64_imm8";
@@ -1386,6 +1413,10 @@ form VCMPSD_XMM_XMM_XMMM64_IMM8 for VCMPSD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 // EVEX VCMPP[SD].  These write an opmask register, so they take iced's
@@ -1413,7 +1444,10 @@ form VCMPPS_KR_K1_XMM_XMMM128_IMM8 for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPS_KR_K1_YMM_YMMM256_IMM8 for VCMPPS {
     decoder "EVEX_Vcmpps_kr_k1_ymm_ymmm256b32_imm8";
@@ -1432,7 +1466,10 @@ form VCMPPS_KR_K1_YMM_YMMM256_IMM8 for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPS_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPS {
     decoder "EVEX_Vcmpps_kr_k1_zmm_zmmm512b32_imm8_sae";
@@ -1452,7 +1489,10 @@ form VCMPPS_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPD_KR_K1_XMM_XMMM128_IMM8 for VCMPPD {
     decoder "EVEX_Vcmppd_kr_k1_xmm_xmmm128b64_imm8";
@@ -1471,7 +1511,10 @@ form VCMPPD_KR_K1_XMM_XMMM128_IMM8 for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPD_KR_K1_YMM_YMMM256_IMM8 for VCMPPD {
     decoder "EVEX_Vcmppd_kr_k1_ymm_ymmm256b64_imm8";
@@ -1490,7 +1533,10 @@ form VCMPPD_KR_K1_YMM_YMMM256_IMM8 for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPPD_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPD {
     decoder "EVEX_Vcmppd_kr_k1_zmm_zmmm512b64_imm8_sae";
@@ -1510,7 +1556,10 @@ form VCMPPD_KR_K1_ZMM_ZMMM512_IMM8_SAE for VCMPPD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 
 form VCMPSS_KR_K1_XMM_XMMM32_IMM8_SAE for VCMPSS {
@@ -1530,7 +1579,10 @@ form VCMPSS_KR_K1_XMM_XMMM32_IMM8_SAE for VCMPSS {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }
 form VCMPSD_KR_K1_XMM_XMMM64_IMM8_SAE for VCMPSD {
     decoder "EVEX_Vcmpsd_kr_k1_xmm_xmmm64_imm8_sae";
@@ -1549,5 +1601,8 @@ form VCMPSD_KR_K1_XMM_XMMM64_IMM8_SAE for VCMPSD {
     // and for a signalling predicate any NaN — accumulates IE into the sticky
     // flags, as does a denormal operand.
     implicit "MXCSR" reg read_write system : bits<32>;
+    implicit "CR0" reg read system : bits<64>;
     implicit "CR4" reg read system : bits<64>;
+    implicit "XCR0" reg read system : bits<64>;
+    implicit "RFLAGS_CONTROL" reg read system : bits<64>;
 }

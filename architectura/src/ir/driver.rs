@@ -1823,7 +1823,7 @@ fn decoded_instruction_origin<I: DecodedInsn, S: DecodeArchitectureState>(
         ),
         address: OriginOptional::Known(insn.address()),
         exact_bytes: OriginOptional::Known(exact_bytes.to_vec()),
-        mnemonic: OriginOptional::Known(format!("{:?}", insn.mnemonic())),
+        mnemonic: OriginOptional::Known(insn.mnemonic_label()),
         ..InstructionOrigin::default()
     }
 }

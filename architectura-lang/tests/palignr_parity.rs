@@ -161,11 +161,12 @@ fn expected(
 
 #[test]
 fn palignr_asem_reproduces_checked_in_module() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/palignr.asem"))
-        .expect("read palignr.asem");
-    let generated = architectura_lang::compile_to_rust("palignr.asem", &source)
-        .unwrap_or_else(|d| panic!("palignr.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/palignr.asem");
+    let source = std::fs::read_to_string(&path).expect("read palignr.asem");
+    let loader = architectura_lang::FileLoader::new("palignr.asem", &path);
+    let generated =
+        architectura_lang::compile_to_rust_with_loader("palignr.asem", &source, &loader)
+            .unwrap_or_else(|d| panic!("palignr.asem must compile:\n{}", d.render()));
 
     assert!(
         !generated.trim().is_empty(),
@@ -175,11 +176,9 @@ fn palignr_asem_reproduces_checked_in_module() {
 
 #[test]
 fn palignr_routes_have_exact_thirteen_slot_streams() {
-    let root = repo_root();
-    let source = std::fs::read_to_string(root.join("architectura/semantics/x86/palignr.asem"))
-        .expect("read palignr.asem");
-    let unit = architectura_lang::compile("palignr.asem", &source)
-        .unwrap_or_else(|d| panic!("palignr.asem must compile:\n{}", d.render()));
+    let path = repo_root().join("architectura/semantics/x86/palignr.asem");
+    let source = std::fs::read_to_string(&path).expect("read palignr.asem");
+    let unit = crate::common::compile_with_avx_enabled(&path, &source);
 
     let sse = unit
         .programs
@@ -193,16 +192,18 @@ fn palignr_routes_have_exact_thirteen_slot_streams() {
         "PALIGNR stream mismatch"
     );
 
-    let avx = unit
-        .programs
-        .iter()
-        .find(|program| program.route == "VPALIGNR")
-        .expect("VPALIGNR route present");
-    let width = ImmExprRef::OperandWidth(0);
-    assert_eq!(avx.program.slot_count(), 13);
-    assert_eq!(
-        format!("{}", display_sem_program(&avx.program.as_program())),
-        expected(1, 2, 3, width, true),
-        "VPALIGNR stream mismatch"
-    );
+    for route in ["VPALIGNR", "VPALIGNR.evex"] {
+        let avx = unit
+            .programs
+            .iter()
+            .find(|program| program.route == route)
+            .unwrap_or_else(|| panic!("{route} route present"));
+        let width = ImmExprRef::OperandWidth(0);
+        assert_eq!(avx.program.slot_count(), 13);
+        assert_eq!(
+            format!("{}", display_sem_program(&avx.program.as_program())),
+            expected(1, 2, 3, width, true),
+            "{route} stream mismatch"
+        );
+    }
 }

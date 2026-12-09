@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Audited x86 and x86-64 instruction semantics, added APX and other instruction forms, and exposed processor-specific behavior as selectable machine-profile choices. See the [x86 consumer upgrade guide](book/src/frontends/x86.md#updating-to-the-x86-semantics-audit) for source dependencies, native and WebAssembly builds, and artifact compatibility.
+- Semantic artifact envelopes now use version `1.1` and `.asemc` packages use version `6`. Update readers before distributing new artifacts. Older artifacts retain their original semantics when accepted by the new readers.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

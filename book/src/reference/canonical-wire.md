@@ -43,7 +43,7 @@ Runtime-loaded programs and decode tables cross an explicit trust boundary in `a
 
 - **Envelope:** `ArtifactEnvelope<T>` carries:
   - `schema`: `"archsem.semantic-artifact"` (`ARCHSEM_ARTIFACT_SCHEMA`)
-  - `version`: `SchemaVersion { major: 1, minor: 0 }` (`ARCHSEM_ARTIFACT_VERSION`)
+  - `version`: `SchemaVersion { major: 1, minor: 1 }` (`ARCHSEM_ARTIFACT_VERSION`)
   - `kind`: `ArtifactKind::SemanticProgram` (`"semantic_program"`) or `ArtifactKind::DecodeTable` (`"decode_table"`)
   - `payload`: `OwnedProgram` or `OwnedDecodeTable`
 - **Loaders:** `load_program_json`, `load_program_ron`, `load_decode_table_json`, `load_decode_table_ron`.
@@ -52,6 +52,8 @@ Runtime-loaded programs and decode tables cross an explicit trust boundary in `a
   2. Rejects wrong `schema`, incompatible `major` version, and **newer unsupported `minor` versions** (never assuming unknown fields are inert).
   3. Validates the decoded payload structurally (`ExecutableProgram` / `OwnedTableDecoder`) before returning or leaking any process-lifetime state.
 - **Legacy `Undef` Rejection:** Artifacts containing removed pre-v0.2 `Undef` encodings are rejected at admission rather than silently mapped to `Choice`.
+
+Version `1.1` records compare-exchange writeback on failure. A `1.1` reader can admit a valid `1.0` artifact, where the absent writeback field defaults to `false`. A `1.0` reader rejects `1.1` envelopes. The `.asemc` container follows a separate revision. A version `6` reader accepts version `5` packages whose programs pass current verification. A version `5` reader rejects version `6` packages. To pick up changed semantics, recompile from current `.asem` sources.
 
 Other versioned bounded artifacts in the workspace follow the same hostile-input admission pattern:
 - `architectura::symex` (`serde` feature): `ExecutionReportArtifact`, `ConcolicExecutionArtifact`, `ProofObligationArtifact`, `InstructionValidationArtifact`, `InstructionCounterexampleArtifact`

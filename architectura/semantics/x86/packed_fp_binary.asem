@@ -1,30 +1,7 @@
 language asem 1.0;
 module x86.packed_fp_binary;
 import "mxcsr.asem";
-
-// MXCSR.RC is named by every arithmetic op in this module, via
-// `round(control_reg MXCSR)`.
-//
-// addps.pdf (and divps/mulps/subps/sqrtps), EVEX Operation:
-//   IF (VL = 512) AND (EVEX.b = 1) THEN SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(EVEX.RC);
-//   ELSE SET_ROUNDING_MODE_FOR_THIS_INSTRUCTION(MXCSR.RC); FI;
-// The `{er}` arm models the first branch; the `else` arm now names MXCSR rather
-// than reaching a rounding-free `vec_fp_binop`/`fp_binop`, which carried no
-// `RoundSrc` at all and so recorded no MXCSR read — an omission in a summary
-// documented as a conservative *may*-effect set, i.e. the unsound direction.
-//
-// `VecFpBinOpEx` also carries the IEEE exception status, bound here by the
-// trailing `status(raised)` clause and accumulated into MXCSR's sticky flags.
-// It is one status for the whole vector — the union of what every lane raised —
-// because MXCSR has a single set of six bits and no per-lane storage, so a
-// per-lane status would have nowhere to go. Because `RoundMode::Dynamic`
-// resolves to the untagged intrinsic name, a program that only *names* its
-// rounding source still emits unchanged IR; binding the status is what asks for
-// the status-bearing form.
-
-// SSE packed floating-point binary operations. Each route is one packed
-// `VecFpBinOp` over the operand's lanes, where it used to be a per-lane
-// extract/fp_binop/insert unroll.
+import "fp_binary_special.asem";
 
 // In a lane containing a NaN, the non-NaN source cannot contribute DE.
 // Keep both NaNs when present so either SNaN still contributes IE.
@@ -43,70 +20,26 @@ fragment packed_nan_operands(lhs: value, rhs: value) -> (lhs_fp, rhs_fp, lhs_nan
     let rhs_fp = binop andnot(rhs, only_lhs_nan) : bits<128>;
 }
 
-// The first NaN source supplies the quieted payload in its lane (Intel SDM
-// Vol. 1 Table 4-7, AMD APM Vol. 1, NaN handling for SSE instructions).
-fragment packed_nan_result(lhs: value, rhs: value, lhs_nan: value, rhs_nan: value, computed: value) -> (result) {
-    let any_nan = binop or(lhs_nan, rhs_nan) : bits<128>;
-    let quiet_lane = const shl(1, sub(mant_bits, 1)) : bits<elem_bits>;
-    let quiet_mask = vec_broadcast(quiet_lane) lanes(elem_bits, lane_count);
-    let first_payload = binop and(lhs, lhs_nan) : bits<128>;
-    let second_payload = binop andnot(rhs, lhs_nan) : bits<128>;
-    let payload = binop or(first_payload, second_payload) : bits<128>;
-    let quieted = binop or(payload, quiet_mask) : bits<128>;
-    let nan_lanes = binop and(quieted, any_nan) : bits<128>;
-    let other_lanes = binop andnot(computed, any_nan) : bits<128>;
-    let result = binop or(nan_lanes, other_lanes) : bits<128>;
-}
-
-template packed_fp_add(elem_bits: width, lane_count: width, mant_bits: width) {
+// The full m128 operand is accessed after SSE activation and alignment checks.
+template packed_fp_arithmetic<Op: fp_binop>(elem_bits: width, lane_count: width, mant_bits: width,
+                                            multiply: width, divide: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs = read operand 0 : bits<128>;
     let rhs = read operand 1 : bits<128>;
-    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
-    let computed = vec_fp_binop_ex add(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
-    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
-    write operand 0 <- acc;
-
-    // One status for the whole vector: the union of what every lane raised.
-    expand accumulate_mxcsr_status(raised);
-    finish fallthrough;
-}
-
-template packed_fp_sub(elem_bits: width, lane_count: width, mant_bits: width) {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
-    let computed = vec_fp_binop_ex sub(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
-    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
-    write operand 0 <- acc;
-
-    // One status for the whole vector: the union of what every lane raised.
-    expand accumulate_mxcsr_status(raised);
-    finish fallthrough;
-}
-
-template packed_fp_mul(elem_bits: width, lane_count: width, mant_bits: width) {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
-    let computed = vec_fp_binop_ex mul(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
-    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
-    write operand 0 <- acc;
-
-    // One status for the whole vector: the union of what every lane raised.
-    expand accumulate_mxcsr_status(raised);
-    finish fallthrough;
-}
-
-template packed_fp_div(elem_bits: width, lane_count: width, mant_bits: width) {
-    let lhs = read operand 0 : bits<128>;
-    let rhs = read operand 1 : bits<128>;
-    let (lhs_fp, rhs_fp, lhs_nan, rhs_nan) = packed_nan_operands(lhs, rhs);
-    let computed = vec_fp_binop_ex div(lhs_fp, rhs_fp) lanes(elem_bits, lane_count) round(control_reg MXCSR) status(raised);
-    let acc = packed_nan_result(lhs, rhs, lhs_nan, rhs_nan, computed);
-    write operand 0 <- acc;
-
-    // One status for the whole vector: the union of what every lane raised.
-    expand accumulate_mxcsr_status(raised);
+    expand simd_underflow_control() -> (underflow_masked, flush_subnormals);
+    let result = const 0 : bits<128>;
+    let raised = const 0 : bits<32>;
+    static for lane in 0 .. lane_count {
+        let a = vec_extract(lhs, lane) : bits<elem_bits>;
+        let b = vec_extract(rhs, lane) : bits<elem_bits>;
+        expand simd_arithmetic_lane(Op, a, b, underflow_masked, flush_subnormals,
+            elem_bits, mant_bits, multiply, divide) -> (element, status);
+        let result = vec_insert(result, element, lane);
+        let raised = binop or(raised, status) : bits<32>;
+    }
+    expand complete_mxcsr_status(raised);
+    write operand 0 <- result;
     finish fallthrough;
 }
 
@@ -146,6 +79,8 @@ fragment daz_flush_packed(lhs_raw: value, rhs_raw: value) -> (lhs, rhs) {
 }
 
 template packed_fp_min(elem_bits: width, lane_count: width, mant_bits: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs_raw = read operand 0 : bits<128>;
     let rhs_raw = read operand 1 : bits<128>;
     let (lhs, rhs) = daz_flush_packed(lhs_raw, rhs_raw);
@@ -161,14 +96,14 @@ template packed_fp_min(elem_bits: width, lane_count: width, mant_bits: width) {
     let from_lhs = binop and(lhs, take_lhs) : bits<128>;
     let from_rhs = binop andnot(rhs, take_lhs) : bits<128>;
     let acc = binop or(from_lhs, from_rhs) : bits<128>;
+    expand complete_mxcsr_status(raised);
     write operand 0 <- acc;
-
-    // The ordered lanes can contribute DE. Either NaN signals IE in its lane.
-    expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
 template packed_fp_max(elem_bits: width, lane_count: width, mant_bits: width) {
+    expand sse_require_state();
+    expand sse_require_aligned_source();
     let lhs_raw = read operand 0 : bits<128>;
     let rhs_raw = read operand 1 : bits<128>;
     let (lhs, rhs) = daz_flush_packed(lhs_raw, rhs_raw);
@@ -184,21 +119,19 @@ template packed_fp_max(elem_bits: width, lane_count: width, mant_bits: width) {
     let from_lhs = binop and(lhs, take_lhs) : bits<128>;
     let from_rhs = binop andnot(rhs, take_lhs) : bits<128>;
     let acc = binop or(from_lhs, from_rhs) : bits<128>;
+    expand complete_mxcsr_status(raised);
     write operand 0 <- acc;
-
-    // The ordered lanes can contribute DE. Either NaN signals IE in its lane.
-    expand accumulate_mxcsr_status(raised);
     finish fallthrough;
 }
 
-program ADDPS route "ADDPS" = packed_fp_add(32, 4, 23);
-program ADDPD route "ADDPD" = packed_fp_add(64, 2, 52);
-program SUBPS route "SUBPS" = packed_fp_sub(32, 4, 23);
-program SUBPD route "SUBPD" = packed_fp_sub(64, 2, 52);
-program MULPS route "MULPS" = packed_fp_mul(32, 4, 23);
-program MULPD route "MULPD" = packed_fp_mul(64, 2, 52);
-program DIVPS route "DIVPS" = packed_fp_div(32, 4, 23);
-program DIVPD route "DIVPD" = packed_fp_div(64, 2, 52);
+program ADDPS route "ADDPS" = packed_fp_arithmetic<add>(32, 4, 23, 0, 0);
+program ADDPD route "ADDPD" = packed_fp_arithmetic<add>(64, 2, 52, 0, 0);
+program SUBPS route "SUBPS" = packed_fp_arithmetic<sub>(32, 4, 23, 0, 0);
+program SUBPD route "SUBPD" = packed_fp_arithmetic<sub>(64, 2, 52, 0, 0);
+program MULPS route "MULPS" = packed_fp_arithmetic<mul>(32, 4, 23, 1, 0);
+program MULPD route "MULPD" = packed_fp_arithmetic<mul>(64, 2, 52, 1, 0);
+program DIVPS route "DIVPS" = packed_fp_arithmetic<div>(32, 4, 23, 0, 1);
+program DIVPD route "DIVPD" = packed_fp_arithmetic<div>(64, 2, 52, 0, 1);
 program MINPS route "MINPS" = packed_fp_min(32, 4, 23);
 program MINPD route "MINPD" = packed_fp_min(64, 2, 52);
 program MAXPS route "MAXPS" = packed_fp_max(32, 4, 23);
@@ -216,6 +149,8 @@ form ADDPS_XMM_XMMM128 for ADDPS {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form ADDPD_XMM_XMMM128 for ADDPD {
@@ -230,6 +165,8 @@ form ADDPD_XMM_XMMM128 for ADDPD {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form SUBPS_XMM_XMMM128 for SUBPS {
@@ -244,6 +181,8 @@ form SUBPS_XMM_XMMM128 for SUBPS {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form SUBPD_XMM_XMMM128 for SUBPD {
@@ -258,6 +197,8 @@ form SUBPD_XMM_XMMM128 for SUBPD {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form MULPS_XMM_XMMM128 for MULPS {
@@ -272,6 +213,8 @@ form MULPS_XMM_XMMM128 for MULPS {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form MULPD_XMM_XMMM128 for MULPD {
@@ -286,6 +229,8 @@ form MULPD_XMM_XMMM128 for MULPD {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form DIVPS_XMM_XMMM128 for DIVPS {
@@ -300,6 +245,8 @@ form DIVPS_XMM_XMMM128 for DIVPS {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form DIVPD_XMM_XMMM128 for DIVPD {
@@ -314,6 +261,8 @@ form DIVPD_XMM_XMMM128 for DIVPD {
     // describes an instruction with no architectural-state dependency.
     // Read for RC, written for the sticky exception flags: this program
     // accumulates the IEEE status the packed operation raised.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form MINPS_XMM_XMMM128 for MINPS {
@@ -327,6 +276,8 @@ form MINPS_XMM_XMMM128 for MINPS {
     // Read *and* written, though MIN/MAX consult no rounding mode: the read is
     // the sticky accumulate, not MXCSR.RC. The architectural exception flags
     // are OR-ed into, so the program has to read what is already there.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form MINPD_XMM_XMMM128 for MINPD {
@@ -340,6 +291,8 @@ form MINPD_XMM_XMMM128 for MINPD {
     // Read *and* written, though MIN/MAX consult no rounding mode: the read is
     // the sticky accumulate, not MXCSR.RC. The architectural exception flags
     // are OR-ed into, so the program has to read what is already there.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form MAXPS_XMM_XMMM128 for MAXPS {
@@ -353,6 +306,8 @@ form MAXPS_XMM_XMMM128 for MAXPS {
     // Read *and* written, though MIN/MAX consult no rounding mode: the read is
     // the sticky accumulate, not MXCSR.RC. The architectural exception flags
     // are OR-ed into, so the program has to read what is already there.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
 form MAXPD_XMM_XMMM128 for MAXPD {
@@ -366,5 +321,7 @@ form MAXPD_XMM_XMMM128 for MAXPD {
     // Read *and* written, though MIN/MAX consult no rounding mode: the read is
     // the sticky accumulate, not MXCSR.RC. The architectural exception flags
     // are OR-ed into, so the program has to read what is already there.
+    implicit "CR0" reg read system : bits<64>;
+    implicit "CR4" reg read system : bits<64>;
     implicit "MXCSR" reg read_write system : bits<32>;
 }
