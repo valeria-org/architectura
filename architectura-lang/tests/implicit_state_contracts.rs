@@ -184,7 +184,7 @@ fn key(id: RegisterId) -> (RegisterRole, u32) {
 /// Collect every named register the program reads or writes, descending into
 /// `static if` and unrolled bodies.
 fn register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
-    form_register_uses(ops, &[], uses);
+    form_register_uses(ops, None, uses);
 }
 
 /// [`register_uses`] restricted to the arms live for a form with `operands`.
@@ -193,8 +193,12 @@ fn register_uses(ops: &[MicroOpRef<'_>], uses: &mut RegisterUse) {
 /// decided by the form: a GPR has the same width as a register or as memory.
 /// A vector `r/m` operand is not: the form records its memory width while its
 /// register realization is the whole vector register. The form also decides
-/// operand-kind predicates on register-only or memory-only operands.
-fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &mut RegisterUse) {
+/// operand count and operand kind on register-only or memory-only operands.
+fn form_register_uses(
+    ops: &[MicroOpRef<'_>],
+    operands: Option<&[FormOperand]>,
+    uses: &mut RegisterUse,
+) {
     for op in ops {
         match op {
             MicroOpRef::ReadReg {
@@ -218,17 +222,22 @@ fn form_register_uses(ops: &[MicroOpRef<'_>], operands: &[FormOperand], uses: &m
             } => {
                 let decided = match pred {
                     BuildPred::OperandWidthGe { op, n } => operands
-                        .get(usize::from(*op))
+                        .and_then(|operands| operands.get(usize::from(*op)))
                         .filter(|operand| {
                             operand.register_class == FormRegisterClass::GeneralPurpose
                         })
                         .map(|operand| operand.bits >= *n),
                     BuildPred::OperandIsMemory(op) => operands
-                        .get(usize::from(*op))
+                        .and_then(|operands| operands.get(usize::from(*op)))
                         .filter(|operand| {
                             !operand.kind.admits_memory() || !operand.kind.admits_register()
                         })
                         .map(|operand| operand.kind.admits_memory()),
+                    // VEX gathers carry the mask as a third explicit operand.
+                    // EVEX gathers select the other branch and use the decorator.
+                    BuildPred::OperandCountGe(n) => {
+                        operands.map(|operands| operands.len() >= usize::from(*n))
+                    }
                     _ => None,
                 };
                 if decided != Some(false) {
@@ -604,7 +613,7 @@ fn a_form_whose_program_touches_named_registers_declares_implicit_state() {
             let mut uses = RegisterUse::default();
             form_register_uses(
                 program.program.as_program().ops,
-                &form.descriptor.operands,
+                Some(&form.descriptor.operands),
                 &mut uses,
             );
             opaque_register_uses(program.program.as_program().ops, &mut uses);
