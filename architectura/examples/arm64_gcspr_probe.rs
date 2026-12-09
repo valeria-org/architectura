@@ -1,7 +1,7 @@
 //! Decoded GCSPR bank, alias, priority and legacy callback checks.
 use architectura::arm64::{
-    self, A64, ARM64_FEATURE_GCS, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
+    self,
+    decode::{sem_index, Farm64Decoder},
     gcs::{
         exception_registers::{EffectiveNv, WriteControls},
         pointer_registers::{Access, AccessControls, Destination, El3Permission, FineGrainedTraps},
@@ -9,12 +9,13 @@ use architectura::arm64::{
     },
     regmap,
     unprivileged::ExceptionLevel::{self, El0, El1, El2, El3},
+    A64, ARM64_FEATURE_GCS, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{ExtensionBinding, State},
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, OpaqueResult,
     ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
     RegisterEnvironment, StateDelta,
-    aarch64_guest::{ExtensionBinding, State},
 };
 use architectura_core::{
     BinaryMode, DecodeContext, Decoder, EnabledFeatures, InsnView, LiftCtx, NoDecodeState, NoState,

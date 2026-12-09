@@ -442,7 +442,11 @@ impl RangePrefetch {
         let [word, address, length, stride, count, reuse] = args else {
             return None;
         };
-        if !args.iter().map(BitVector::bits).eq([32, 64, 64, 64, 64, 64]) {
+        if !args
+            .iter()
+            .map(BitVector::bits)
+            .eq([32, 64, 64, 64, 64, 64])
+        {
             return None;
         }
         let word = word.low_u64() as u32;
@@ -461,7 +465,9 @@ impl RangePrefetch {
         }
         let reuse = match reuse.low_u64() {
             u64::MAX => None,
-            bytes if (1 << 15..=1 << 29).contains(&bytes) && bytes.is_power_of_two() => Some(bytes as u32),
+            bytes if (1 << 15..=1 << 29).contains(&bytes) && bytes.is_power_of_two() => {
+                Some(bytes as u32)
+            }
             _ => return None,
         };
         let operation = (((word >> 15) & 1) << 5)

@@ -834,7 +834,10 @@ impl<'a, E: ReferenceEnvironment> ExecutionSession<'a, E> {
         self.environment.supports_instruction_fence(request)
     }
 
-    pub(crate) fn instruction_fence(&mut self, request: FenceRequest) -> Result<(), ReferenceError> {
+    pub(crate) fn instruction_fence(
+        &mut self,
+        request: FenceRequest,
+    ) -> Result<(), ReferenceError> {
         self.preflight_action(false)?;
         self.environment.instruction_fence(&request)?;
         self.commit_event(ExecutionEvent::InstructionFence(request));
@@ -1915,15 +1918,20 @@ fn validate_opaque_memory_trace(
         if descriptor.identity.name != "aarch64.system.gcsss2.binding"
             || descriptor.identity.revision != 1
             || trace.accesses.len() > 2
-            || trace.accesses.first().is_some_and(|access| access.kind != MemoryAccessKind::Load)
+            || trace
+                .accesses
+                .first()
+                .is_some_and(|access| access.kind != MemoryAccessKind::Load)
             || trace.accesses.get(1).is_some_and(|access| {
                 access.kind != MemoryAccessKind::Store
                     || access.outcome.is_ok() != backing_write_address.is_some()
             })
             || (trace.accesses.len() == 2 && trace.accesses[0].outcome.is_err())
             || (backing_write_address.is_some() && trace.accesses.len() != 2)
-            || (synchronized && (faulted || backing_write_address.is_none()
-                || !effects.is_some_and(|delta| delta.registers.len() == 1)))
+            || (synchronized
+                && (faulted
+                    || backing_write_address.is_none()
+                    || !effects.is_some_and(|delta| delta.registers.len() == 1)))
         {
             return Err(invalid("invalid GCSSS2 attempt trace"));
         }
@@ -1958,8 +1966,11 @@ fn validate_opaque_memory_trace(
             (MemoryAccessKind::Load, Ok(_)) => reads += 1,
             (MemoryAccessKind::Store, Ok(value)) => {
                 if !writes.next().is_some_and(|write| {
-                    observed_write_address_matches(&write.address, &access.virtual_address, switch_backing)
-                        && write.request == access.request
+                    observed_write_address_matches(
+                        &write.address,
+                        &access.virtual_address,
+                        switch_backing,
+                    ) && write.request == access.request
                         && &write.value == value
                 }) {
                     return Err(invalid(
@@ -1993,9 +2004,10 @@ fn validate_gcs_compare_exchange(
 ) -> Result<usize, ReferenceError> {
     let invalid = ReferenceError::InvalidOpaqueEffects;
     let effects = effects.ok_or_else(|| invalid("missing GCSSS1 mutation report"))?;
-    let data_writes = effects.memory.iter().filter(|write| {
-        write.request.class != architectura_core::MemoryAccessClass::PageTable
-    });
+    let data_writes = effects
+        .memory
+        .iter()
+        .filter(|write| write.request.class != architectura_core::MemoryAccessClass::PageTable);
     let mut data_writes = data_writes.peekable();
     let Some(event) = event else {
         return if data_writes.peek().is_none() {
@@ -2017,15 +2029,22 @@ fn validate_gcs_compare_exchange(
     }
     match (event.written, data_writes.next(), data_writes.next()) {
         (None, None, None) => {}
-        (Some(value), Some(delta), None) if observed_write_address_matches(
-            &delta.address,
-            &BitVector::from_u64(event.location.virtual_address, 64).unwrap(),
-            Some(event.location.backing_address),
-        ) && delta.request == request && delta.value.bits() == 64 && delta.value.low_u64() == value
-            && delta.previous.as_ref().is_some_and(|previous| {
-                previous.bits() == 64 && Some(previous.low_u64()) == event.observed
-            }) => {}
-        _ => return Err(invalid("GCSSS1 atomic write differs from the mutation report")),
+        (Some(value), Some(delta), None)
+            if observed_write_address_matches(
+                &delta.address,
+                &BitVector::from_u64(event.location.virtual_address, 64).unwrap(),
+                Some(event.location.backing_address),
+            ) && delta.request == request
+                && delta.value.bits() == 64
+                && delta.value.low_u64() == value
+                && delta.previous.as_ref().is_some_and(|previous| {
+                    previous.bits() == 64 && Some(previous.low_u64()) == event.observed
+                }) => {}
+        _ => {
+            return Err(invalid(
+                "GCSSS1 atomic write differs from the mutation report",
+            ))
+        }
     }
     Ok(usize::from(event.observed.is_some()))
 }

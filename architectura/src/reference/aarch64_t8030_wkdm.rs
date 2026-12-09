@@ -5,8 +5,8 @@
 //! behavior from the QEMU fork where its scratch accesses and output bytes
 //! are defined. The sparse decoder consumes a single initialized entry.
 //!
-//! https://github.com/TrungNguyen1909/QEMU-T8030/blob/fd4b0f790903044d90b8a35fcf03758401252063/target/arm/helper-a64.c#L1180-L1240
-//! https://github.com/TrungNguyen1909/QEMU-T8030/tree/fd4b0f790903044d90b8a35fcf03758401252063/target/arm
+//! <https://github.com/TrungNguyen1909/QEMU-T8030/blob/fd4b0f790903044d90b8a35fcf03758401252063/target/arm/helper-a64.c#L1180-L1240>
+//! <https://github.com/TrungNguyen1909/QEMU-T8030/tree/fd4b0f790903044d90b8a35fcf03758401252063/target/arm>
 
 use super::Invocation;
 use crate::arm64::{
@@ -276,8 +276,8 @@ fn compress(source: &[u8], capacity: usize) -> Option<Prepared> {
     let mut positions = Vec::new();
     let mut low_fields = Vec::new();
 
-    for (index, bytes) in source.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(bytes.try_into().expect("four-byte page word"));
+    for (index, bytes) in source.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
         let slot = dictionary_slot(word);
         let entry = &mut dictionary[slot];
         let tag = if word == *entry {

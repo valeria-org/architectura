@@ -6,11 +6,12 @@
 use super::gcs::{StackPolicy, StorePolicy};
 use crate::arm64::{
     gcs::{
-        ExceptionControls, control_register,
+        control_register,
         control_registers::ControlFields,
         exception_registers::WriteControls,
         exception_transition::{Mode, PSTATE},
         pointer_registers::{self, El3Permission},
+        ExceptionControls,
     },
     unprivileged::ExceptionLevel::{self, El0, El1, El2, El3},
 };
@@ -101,7 +102,8 @@ impl Policy {
             return Ok(self.current_el);
         };
         let bits = env.read_register(PSTATE)?.low_u64();
-        profile.mode(bits)
+        profile
+            .mode(bits)
             .map(Mode::exception_level)
             .ok_or_else(|| {
                 EnvironmentError::unsupported(

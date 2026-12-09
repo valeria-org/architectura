@@ -1,17 +1,18 @@
 //! Check decoded PSB and TSB feature admission and fine-grained trap syndromes.
 use architectura::arm64::{
-    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
+    self,
+    decode::{sem_index, Farm64Decoder},
     unprivileged::ExceptionLevel,
+    A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{
+        profile_sync::{El3Controls, Policy, ProfilingControls, TraceControls},
+        ExtensionBinding, State,
+    },
     BitVector, ConcreteEnvironment, EnvironmentError, OpaqueResult, ReferenceCompletion,
     ReferenceCompletionError, ReferenceEmitter, ReferenceEmitterConfig, ReferenceEmitterError,
     ReferenceError, ReferenceExecution, ReferenceTraceEvent, StateDelta,
-    aarch64_guest::{
-        ExtensionBinding, State,
-        profile_sync::{El3Controls, Policy, ProfilingControls, TraceControls},
-    },
 };
 use architectura_core::{
     BinaryMode, DecodeContext, Decoder, EnabledFeatures, FaultClass, FaultTrigger, LiftCtx,

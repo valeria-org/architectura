@@ -41,6 +41,14 @@ pub struct Policy {
     pub landing_pad_failure: [Option<BranchType>; 2],
 }
 
+struct ContextInput {
+    word: u32,
+    pointer: u64,
+    pc: u64,
+    operand: u64,
+    overlap: u64,
+}
+
 pub(super) fn owns(i: OpaqueInvocation<'_>) -> bool {
     if i.descriptor.identity.revision != 0 {
         return false;
@@ -154,11 +162,13 @@ impl Policy {
                 self.context(
                     env,
                     form,
-                    word,
-                    i.arguments[1].low_u64(),
-                    i.arguments[3].low_u64(),
-                    i.arguments[4].low_u64(),
-                    i.arguments[5].low_u64(),
+                    ContextInput {
+                        word,
+                        pointer: i.arguments[1].low_u64(),
+                        pc: i.arguments[3].low_u64(),
+                        operand: i.arguments[4].low_u64(),
+                        overlap: i.arguments[5].low_u64(),
+                    },
                 )
             }
             FAILURE => {
@@ -188,12 +198,15 @@ impl Policy {
         self,
         env: &mut dyn RegisterEnvironment,
         form: Form,
-        word: u32,
-        pointer: u64,
-        pc: u64,
-        operand: u64,
-        overlap: u64,
+        input: ContextInput,
     ) -> Result<OpaqueResult, EnvironmentError> {
+        let ContextInput {
+            word,
+            pointer,
+            pc,
+            operand,
+            overlap,
+        } = input;
         if form.landing_pad
             && let Some(btype) = self.landing_pad_failure[usize::from(!form.hint)]
         {

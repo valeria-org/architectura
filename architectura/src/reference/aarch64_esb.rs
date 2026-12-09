@@ -6,8 +6,7 @@
 
 use super::{contract, write, GuestEnvironment};
 use crate::arm64::regmap::{
-    pstate_exception_level, HCR_EL2, PSTATE_A, REG_HCR_EL2, REG_PSTATE, REG_VSESR_EL2,
-    VDISR_EL2,
+    pstate_exception_level, HCR_EL2, PSTATE_A, REG_HCR_EL2, REG_PSTATE, REG_VSESR_EL2, VDISR_EL2,
 };
 use crate::arm64::unprivileged::ExceptionLevel;
 use crate::reference::{EnvironmentError, OpaqueInvocation, OpaqueResult, StateDelta};
@@ -88,7 +87,9 @@ impl Policy {
                     && !controls.effective_tge
                     && (controls.effective_amo || controls.effective_tmea);
                 Some(if routes_virtual {
-                    Action::CheckLivePstate { external_masked: controls.external_masked }
+                    Action::CheckLivePstate {
+                        external_masked: controls.external_masked,
+                    }
                 } else {
                     Action::NoMutation
                 })

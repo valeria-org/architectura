@@ -1,21 +1,22 @@
 //! Directed execution, trap routing and effect admission for LS64.
 
 use architectura::arm64::{
-    self, A64, ARM64_FEATURE_LSC64B, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
+    self,
+    decode::{sem_index, Farm64Decoder},
     guest::{Bindings, FEATURE_NAMES},
     regmap,
     unprivileged::ExceptionLevel::{El0, El1, El2, El3},
+    A64, ARM64_FEATURE_LSC64B, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
-    BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, ExecutionLimit,
-    OpaqueInvocation, OpaqueResult, ReferenceCompletion, ReferenceCompletionError,
-    ReferenceEmitter, ReferenceEmitterConfig, ReferenceEmitterError, ReferenceError,
-    ReferenceExecution, StateDelta,
     aarch64_guest::{
         ExtensionBinding, GuestEnvironment, Ls64AccessControls, Ls64El2Controls, Ls64El3Controls,
         Ls64El3Debug, Ls64Enables, Ls64Policy, MemoryPolicy, State,
     },
+    BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, ExecutionLimit,
+    OpaqueInvocation, OpaqueResult, ReferenceCompletion, ReferenceCompletionError,
+    ReferenceEmitter, ReferenceEmitterConfig, ReferenceEmitterError, ReferenceError,
+    ReferenceExecution, StateDelta,
 };
 use architectura_core::{
     AddrSpace, AtomicAccess, AtomicDomain, AtomicScope, AtomicUnit, Atomicity, BinaryMode,

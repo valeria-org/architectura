@@ -2075,7 +2075,8 @@ impl OpaqueEnvironment for Machine {
         }
         if legacy_invocation && self.opaque.is_some() {
             return invoke_legacy_extension(self, invocation, |machine, legacy| {
-                machine.invoke_opaque(legacy)
+                machine
+                    .invoke_opaque(legacy)
                     .map(|outputs| architectura::reference::OpaqueResult {
                         outputs,
                         effects: None,

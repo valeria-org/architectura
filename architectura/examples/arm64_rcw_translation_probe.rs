@@ -296,7 +296,10 @@ fn success(map: Map, compare: u64, writeback: bool) {
     let architectura_core::Atomicity::Atomic(atomic) = data.request.atomicity else {
         panic!("expected a single-copy atomic read");
     };
-    assert_eq!(atomic.domain, architectura_core::AtomicDomain::InnerShareable);
+    assert_eq!(
+        atomic.domain,
+        architectura_core::AtomicDomain::InnerShareable
+    );
     let accepted = compare == OLD;
     let expected = if accepted { NEW } else { OLD };
     let writes = trace(&run, FINISH);

@@ -1,21 +1,22 @@
 //! Decoded ELR/SPSR writes with real EXLOCK register state and effective NV policies.
 
 use architectura::arm64::{
-    self, A64, ARM64_FEATURE_GCS, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
+    self,
+    decode::{sem_index, Farm64Decoder},
     gcs::{
-        EXLOCK, exception_link_register,
+        exception_link_register,
         exception_registers::{EffectiveNv, Write, WriteControls, WriteDestination},
-        saved_program_status,
+        saved_program_status, EXLOCK,
     },
     regmap,
     unprivileged::ExceptionLevel::{self, El0, El1, El2, El3},
+    A64, ARM64_FEATURE_GCS, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{ExtensionBinding, State},
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, OpaqueResult,
     ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
     RegisterEnvironment, StateDelta,
-    aarch64_guest::{ExtensionBinding, State},
 };
 use architectura_core::{
     BinaryMode, DecodeContext, Decoder, EnabledFeatures, InsnView, LiftCtx, NoDecodeState, NoState,

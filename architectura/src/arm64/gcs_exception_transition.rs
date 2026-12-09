@@ -90,7 +90,11 @@ impl StatusFeatures {
 }
 
 const fn enabled(condition: bool, bits: u64) -> u64 {
-    if condition { bits } else { 0 }
+    if condition {
+        bits
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,7 +292,11 @@ impl StatusPolicy {
             | enabled(self.exception_ssbs, SSBS)
             | enabled(self.exception_allint, ALLINT);
         let group = if same_el {
-            if mode as u8 & 1 == 0 { 0 } else { 0x200 }
+            if mode as u8 & 1 == 0 {
+                0
+            } else {
+                0x200
+            }
         } else if route.lower_aarch32 {
             0x600
         } else {
@@ -330,7 +338,7 @@ impl StatusPolicy {
             target,
             ReturnRoute {
                 mode,
-                pacm_enabled: mode.map_or(false, |mode| {
+                pacm_enabled: mode.is_some_and(|mode| {
                     if mode == Mode::El0t {
                         self.pacm_enabled_el0
                     } else {

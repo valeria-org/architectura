@@ -1101,7 +1101,10 @@ pub trait IrEmitter {
 
     /// Admit a resolved fence. Backends with only the common fence
     /// capability retain their existing contract.
-    fn preflight_fence_request(&self, _request: &FenceRequest) -> Result<(), crate::BackendCapabilityError> {
+    fn preflight_fence_request(
+        &self,
+        _request: &FenceRequest,
+    ) -> Result<(), crate::BackendCapabilityError> {
         self.preflight_fence_contract()
     }
 

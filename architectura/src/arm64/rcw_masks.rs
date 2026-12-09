@@ -1,8 +1,9 @@
 //! AArch64 RCW and RCWS architectural mask register encodings.
 use crate::arm64::{programs, regmap};
+#[cfg(feature = "arm64-guest")]
+use architectura_core::RegisterDesc;
 use architectura_core::{
-    DecoderFailure, DecoderFailureKind, InsnView, LiftError, OperandView, RegisterDesc, SemProgram,
-    ValidatedInsn,
+    DecoderFailure, DecoderFailureKind, InsnView, LiftError, OperandView, SemProgram, ValidatedInsn,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,7 @@ impl Register {
         }
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn storage(self) -> RegisterDesc {
         match self {
             Self::Rcw => regmap::REG_RCWMASK_EL1,
@@ -27,6 +29,7 @@ impl Register {
         }
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn implemented_bits(self, s1poe: bool, mec: bool) -> u128 {
         const fn range(first: u32, length: u32) -> u128 {
             ((1u128 << length) - 1) << first
@@ -53,6 +56,7 @@ impl Register {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Access {
+    #[cfg_attr(not(feature = "arm64-guest"), allow(dead_code))]
     pub(crate) register: Register,
     pub(crate) read: bool,
     pub(crate) paired: bool,
@@ -81,6 +85,7 @@ impl Access {
         (self.word >> 5) as u16
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn esr(self) -> u32 {
         let word = self.word;
         let rt_mask = if self.paired { 30 } else { 31 };

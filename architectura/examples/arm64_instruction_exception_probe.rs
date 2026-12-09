@@ -4,8 +4,7 @@ use architectura::arm64::{
     decode::{sem_index, Farm64Decoder},
     gcs::{exception_link_register, exception_transition as status, saved_program_status, EXLOCK},
     instruction_exception::{
-        Cause, Controls, Halting, Hypervisor, Instruction, SecureMonitor, SvcTraps,
-        Unresolved,
+        Cause, Controls, Halting, Hypervisor, Instruction, SecureMonitor, SvcTraps, Unresolved,
     },
     ordering::fetch::ContextSynchronization,
     regmap,
@@ -120,7 +119,9 @@ fn exit(env: &mut ConcreteEnvironment, raw: u32) -> ReferenceCompletion {
     );
     let execution = emitter.finish_vm(result);
     assert!(execution.outcome.state_delta.registers.is_empty());
-    execution.completion.unwrap_or_else(|error| panic!("{raw:08x}: {error:?}"))
+    execution
+        .completion
+        .unwrap_or_else(|error| panic!("{raw:08x}: {error:?}"))
 }
 
 fn check(

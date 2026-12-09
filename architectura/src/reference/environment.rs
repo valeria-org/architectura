@@ -118,7 +118,10 @@ pub struct OpaqueMemoryTrace {
 impl OpaqueMemoryTrace {
     pub(crate) fn effect_count(&self) -> usize {
         #[cfg(feature = "arm64-semantics")]
-        if matches!(self.order, OpaqueMemoryOrder::Aarch64GcsCompareExchange(Some(_))) {
+        if matches!(
+            self.order,
+            OpaqueMemoryOrder::Aarch64GcsCompareExchange(Some(_))
+        ) {
             return self.accesses.len().saturating_add(1);
         }
         self.accesses.len()
@@ -131,7 +134,7 @@ impl OpaqueMemoryTrace {
             // Logical, virtual and backing addresses, expected and desired,
             // and whichever of the observed and written values are present.
             return ordinary.saturating_add(
-                5 + usize::from(event.observed.is_some()) + usize::from(event.written.is_some())
+                5 + usize::from(event.observed.is_some()) + usize::from(event.written.is_some()),
             );
         }
         ordinary
@@ -143,8 +146,12 @@ impl OpaqueMemoryTrace {
         matches!(
             self.order,
             OpaqueMemoryOrder::Aarch64GcsBarrier
-                | OpaqueMemoryOrder::Aarch64GcsStackSwitch { synchronized: true, .. }
-        ).then_some(self.accesses.len())
+                | OpaqueMemoryOrder::Aarch64GcsStackSwitch {
+                    synchronized: true,
+                    ..
+                }
+        )
+        .then_some(self.accesses.len())
     }
 
     /// The C25582 same-VA MOPS edge. Indices identify accesses in this
@@ -314,7 +321,10 @@ pub trait MemoryEnvironment {
     /// Commit an admitted instruction-stream barrier. An error leaves the
     /// environment unchanged. This hook conveys no data-memory ordering.
     fn instruction_fence(&mut self, _request: &FenceRequest) -> Result<(), EnvironmentError> {
-        Err(EnvironmentError::unsupported("instruction fence", "missing instruction-stream policy"))
+        Err(EnvironmentError::unsupported(
+            "instruction fence",
+            "missing instruction-stream policy",
+        ))
     }
     /// Resolve the byte order of the admitted guest access. The default uses
     /// the request's declared order.
@@ -1586,10 +1596,7 @@ impl ConcreteEnvironment {
     /// GENTER from EL1h to GL1h. The policy still supplies PSTATE and SPRR.
     /// GEXIT and other entry modes use the policy's existing stack effects.
     #[cfg(feature = "arm64-guest")]
-    pub fn with_arm64_gxf_el1h_stack_bank(
-        self,
-        policy: super::aarch64_guest::gxf::Policy,
-    ) -> Self {
+    pub fn with_arm64_gxf_el1h_stack_bank(self, policy: super::aarch64_guest::gxf::Policy) -> Self {
         let mut env = self.with_arm64_gxf(policy);
         env.arm64_gxf_stack_banks.el1h_genter = true;
         env
@@ -1841,11 +1848,24 @@ impl ConcreteEnvironment {
         target: crate::arm64::unprivileged::ExceptionLevel,
         request: crate::arm64::gcs::exception_transition::EntryRequest,
     ) -> Result<super::aarch64_guest::exception_transition::EntryOutcome, EnvironmentError> {
-        let profile = self.arm64_services.exception_execution_profile().ok_or_else(|| EnvironmentError::unsupported(
-            "AArch64 exception entry", "the reference PE transition policy is not installed",
-        ))?;
+        let profile = self
+            .arm64_services
+            .exception_execution_profile()
+            .ok_or_else(|| {
+                EnvironmentError::unsupported(
+                    "AArch64 exception entry",
+                    "the reference PE transition policy is not installed",
+                )
+            })?;
         let mut live = self.arm64_services.gcs_live_controls;
-        let result = super::aarch64_guest::exception_transition::enter(self, profile, live.as_mut(), target, request, None)?;
+        let result = super::aarch64_guest::exception_transition::enter(
+            self,
+            profile,
+            live.as_mut(),
+            target,
+            request,
+            None,
+        )?;
         self.arm64_services.gcs_live_controls = live;
         Ok(result)
     }
@@ -1858,21 +1878,29 @@ impl ConcreteEnvironment {
         address: u64,
         execution: &super::ReferenceExecution,
         controls: crate::arm64::fp_exception::TrapEntry,
-    ) -> Result<Option<super::aarch64_guest::exception_transition::EntryOutcome>, EnvironmentError> {
+    ) -> Result<Option<super::aarch64_guest::exception_transition::EntryOutcome>, EnvironmentError>
+    {
         let Some(trapped) = super::aarch64::trapped_fp_exceptions(execution) else {
             return Ok(None);
         };
-        let Some((mode, false)) = self.arm64_exception_pe_state().filter(|_| address & 3 == 0) else {
+        let Some((mode, false)) = self.arm64_exception_pe_state().filter(|_| address & 3 == 0)
+        else {
             return Err(EnvironmentError::unsupported(
                 "AArch64 floating-point exception",
                 "requires an admitted A64 fetch and live PE state",
             ));
         };
-        let profile = self.arm64_services.exception_execution_profile().expect("live PE profile");
+        let profile = self
+            .arm64_services
+            .exception_execution_profile()
+            .expect("live PE profile");
         let (target, request) = controls
             .resolve(profile.regime, mode.exception_level(), address, trapped)
             .map_err(|error| {
-                EnvironmentError::unsupported("AArch64 floating-point exception", format!("{error:?}"))
+                EnvironmentError::unsupported(
+                    "AArch64 floating-point exception",
+                    format!("{error:?}"),
+                )
             })?;
         self.enter_arm64_exception_at(target, request).map(Some)
     }
@@ -1887,13 +1915,16 @@ impl ConcreteEnvironment {
         address: u64,
         completion: &super::ReferenceCompletion,
         controls: crate::arm64::instruction_exception::Controls,
-    ) -> Result<Option<super::aarch64_guest::exception_transition::InstructionOutcome>, EnvironmentError> {
-        use crate::arm64::instruction_exception::{Instruction, Resolution};
-        use architectura_core::{ControlDestination, ControlEdgeKind, ControlTransferInner};
+    ) -> Result<
+        Option<super::aarch64_guest::exception_transition::InstructionOutcome>,
+        EnvironmentError,
+    > {
         use super::{
             aarch64_guest::exception_transition::{self, InstructionOutcome},
             ReferenceCompletion, ReferenceExitSource,
         };
+        use crate::arm64::instruction_exception::{Instruction, Resolution};
+        use architectura_core::{ControlDestination, ControlEdgeKind, ControlTransferInner};
 
         let Some(instruction) = Instruction::decode(word) else {
             return Ok(None);
@@ -1915,26 +1946,41 @@ impl ConcreteEnvironment {
                 trap.kind()
             }
             ReferenceCompletion::ArchitecturalExit(exit)
-                if exit.source == ReferenceExitSource::UnconditionalFault => exit.kind,
+                if exit.source == ReferenceExitSource::UnconditionalFault =>
+            {
+                exit.kind
+            }
             _ => return Ok(None),
         };
         if kind.name != instruction.exit_name() {
             return Ok(None);
         }
-        let Some((mode, false)) = self.arm64_exception_pe_state().filter(|_| address & 3 == 0) else {
+        let Some((mode, false)) = self.arm64_exception_pe_state().filter(|_| address & 3 == 0)
+        else {
             return Err(EnvironmentError::unsupported(
-                "AArch64 instruction exception", "requires an admitted A64 fetch and live PE state",
+                "AArch64 instruction exception",
+                "requires an admitted A64 fetch and live PE state",
             ));
         };
-        let profile = self.arm64_services.exception_execution_profile().expect("live PE profile");
-        match controls.resolve(profile.regime, mode.exception_level(), instruction, address)
-            .map_err(|error| EnvironmentError::unsupported("AArch64 instruction exception", format!("{error:?}")))?
-        {
+        let profile = self
+            .arm64_services
+            .exception_execution_profile()
+            .expect("live PE profile");
+        match controls
+            .resolve(profile.regime, mode.exception_level(), instruction, address)
+            .map_err(|error| {
+                EnvironmentError::unsupported("AArch64 instruction exception", format!("{error:?}"))
+            })? {
             Resolution::Halt(halt) => Ok(Some(InstructionOutcome::Halt(halt))),
             Resolution::Exception(exception) => {
                 let mut live = self.arm64_services.gcs_live_controls;
                 let entry = exception_transition::enter(
-                    self, profile, live.as_mut(), exception.target, exception.request, Some(exception),
+                    self,
+                    profile,
+                    live.as_mut(),
+                    exception.target,
+                    exception.request,
+                    Some(exception),
                 )?;
                 self.arm64_services.gcs_live_controls = live;
                 Ok(Some(InstructionOutcome::Exception { exception, entry }))
@@ -2116,9 +2162,16 @@ impl MemoryEnvironment for ConcreteEnvironment {
     #[cfg(feature = "arm64-guest")]
     fn instruction_fence(&mut self, request: &FenceRequest) -> Result<(), EnvironmentError> {
         if !self.supports_instruction_fence(request) {
-            return Err(EnvironmentError::unsupported("instruction fence", "missing instruction-stream policy"));
+            return Err(EnvironmentError::unsupported(
+                "instruction fence",
+                "missing instruction-stream policy",
+            ));
         }
-        self.arm64_services.gcs_live_controls.as_mut().expect("admitted local ISB").synchronize();
+        self.arm64_services
+            .gcs_live_controls
+            .as_mut()
+            .expect("admitted local ISB")
+            .synchronize();
         Ok(())
     }
     #[cfg(feature = "arm64-guest")]
@@ -3195,10 +3248,9 @@ impl OpaqueEnvironment for ConcreteEnvironment {
         if let Some(policy) = self.arm64_gxf
             && super::aarch64_guest::gxf::owns(invocation)
         {
-            return Ok(Some(policy.max_mutations(
-                invocation,
-                self.arm64_gxf_stack_banks,
-            )));
+            return Ok(Some(
+                policy.max_mutations(invocation, self.arm64_gxf_stack_banks),
+            ));
         }
         #[cfg(feature = "arm64-guest")]
         if let Some(policy) = self.arm64_wkdm_t8030
@@ -3482,7 +3534,8 @@ fn validate_concrete_memory_request(
         ));
     }
     let supported_atomicity = matches!(request.atomicity, Atomicity::NonAtomic)
-        || ((sequential_atomic_accesses || request.class == architectura_core::MemoryAccessClass::PageTable)
+        || ((sequential_atomic_accesses
+            || request.class == architectura_core::MemoryAccessClass::PageTable)
             && matches!(
                 request.atomicity,
                 Atomicity::Atomic(architectura_core::AtomicAccess {

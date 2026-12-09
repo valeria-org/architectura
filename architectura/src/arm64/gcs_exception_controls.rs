@@ -1,7 +1,7 @@
 //! Resolved controls for Arm's ELFromSPSR, IllegalExceptionReturn,
 //! AArch64_CheckForERetTrap and AArch64_TakeException.
 
-use super::{EXLOCK_MASK, Mode};
+use super::{Mode, EXLOCK_MASK};
 use crate::arm64::{gcs::exception_registers::EffectiveNv, unprivileged::ExceptionLevel};
 use ExceptionLevel::{El0, El1, El2, El3};
 
@@ -80,7 +80,7 @@ impl ReturnInstruction {
         }
     }
 
-    /// EC=0x1a, IL=1, and bits [1:0] from AArch64_CheckForERetTrap.
+    /// `EC=0x1a`, `IL=1`, and bits `1:0` from `AArch64_CheckForERetTrap`.
     pub const fn trap_esr(self) -> u32 {
         0x6a00_0000
             | match self {
@@ -142,6 +142,7 @@ impl Regime {
         }
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) fn save_virtual_el2(self, from: ExceptionLevel, to: ExceptionLevel) -> bool {
         from == El1
             && to == El1
@@ -149,6 +150,7 @@ impl Regime {
             && matches!(self.effective_nv.bits(), 1 | 5 | 7)
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) fn lower_vector_is_aarch32(self, from: ExceptionLevel, to: ExceptionLevel) -> bool {
         let lower = match to {
             El3 if self.el2_enabled => El2,

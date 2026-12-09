@@ -1,15 +1,15 @@
 //! Compare decoded cold A64 AT/PAR execution against the QEMU fixture.
 use architectura::arm64::{
-    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
-    regmap,
+    self,
+    decode::{sem_index, Farm64Decoder},
+    regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{at, State},
+    aarch64_walk::{stage2, Stage1Config, Stage1Context, Stage1Granule, Stage1Range, Stage1Walk},
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, FaultInjectingEnvironment,
     MemoryAccessKind, NthMemoryFault, OpaqueInvocation, ReferenceCompletion, ReferenceEmitter,
     ReferenceEmitterConfig, ReferenceExecution, StateDelta,
-    aarch64_guest::{State, at},
-    aarch64_walk::{Stage1Config, Stage1Context, Stage1Granule, Stage1Range, Stage1Walk, stage2},
 };
 use architectura_core::{
     AddrSpace, BinaryMode, DecodeContext, Decoder, EnabledFeatures, FaultClass, FaultKind,
@@ -201,11 +201,9 @@ fn check_descriptor_abort(env: &mut ConcreteEnvironment) {
         assert_eq!(report.result.effects, Some(StateDelta::default()));
         let trace = report.memory_trace.unwrap();
         assert_eq!(trace.accesses.len(), ordinal);
-        assert!(
-            trace.accesses[..ordinal - 1]
-                .iter()
-                .all(|read| read.outcome.is_ok())
-        );
+        assert!(trace.accesses[..ordinal - 1]
+            .iter()
+            .all(|read| read.outcome.is_ok()));
         assert_eq!(trace.accesses.last().unwrap().outcome, Err(fault));
     }
 }
@@ -324,7 +322,7 @@ fn geometry_environment(
 }
 
 fn probe_geometry() {
-    use Stage1Granule::{KiB4, KiB16, KiB64};
+    use Stage1Granule::{KiB16, KiB4, KiB64};
     use Stage1Range::{Lower, Upper};
     const S1E1R: u32 = 0xd508_7802;
     const S1E1RP: u32 = 0xd508_7902;

@@ -23,6 +23,7 @@ impl Operation {
         })
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn standard_effect(self) -> &'static str {
         match self {
             Self::Max => "aarch64.fmax.effects",

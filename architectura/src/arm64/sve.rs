@@ -350,7 +350,7 @@ mod tests {
         for raw in 0..=u8::MAX {
             assert_eq!(
                 AccessKind::try_from(raw).is_ok(),
-                raw <= AccessKind::BitPermute as u8
+                raw <= AccessKind::PrefetchGather as u8
             );
         }
         for sve in [false, true] {
@@ -383,12 +383,19 @@ mod tests {
                                     AccessKind::Current,
                                     AccessKind::NonStreaming,
                                     AccessKind::StreamingLength,
+                                    AccessKind::PrefetchGather,
                                 ] {
+                                    let requires_non_streaming = matches!(
+                                        kind,
+                                        AccessKind::NonStreaming | AccessKind::PrefetchGather
+                                    );
                                     let use_sme = kind == AccessKind::StreamingLength
                                         || (sme && (streaming || !sve));
                                     let feature = if use_sme { sme } else { sve };
                                     let permission = if use_sme { sme_access } else { sve_access };
-                                    let expected = if !feature {
+                                    let expected = if !feature
+                                        || (kind == AccessKind::PrefetchGather && !sve)
+                                    {
                                         Err(ScalableStateError::FeatureUnavailable)
                                     } else if permission.is_none() {
                                         Err(ScalableStateError::MissingAccessBinding)
@@ -400,15 +407,15 @@ mod tests {
                                         && !streaming
                                     {
                                         Err(ScalableStateError::NotStreaming)
-                                    } else if kind == AccessKind::NonStreaming && !sve {
+                                    } else if requires_non_streaming && !sve {
                                         Err(ScalableStateError::FeatureUnavailable)
-                                    } else if kind == AccessKind::NonStreaming
+                                    } else if requires_non_streaming
                                         && sme
                                         && streaming
                                         && full.is_none()
                                     {
                                         Err(ScalableStateError::MissingFullA64Binding)
-                                    } else if kind == AccessKind::NonStreaming
+                                    } else if requires_non_streaming
                                         && sme
                                         && streaming
                                         && full == Some(false)

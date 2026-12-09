@@ -1,16 +1,17 @@
 //! Explicit single-PE exception transition ownership for AArch64.
 
 pub use super::apple_aspsr::AppleApflg;
-use super::{GuestEnvironment, bv, contract, gcs_live, undef};
+use super::{bv, contract, gcs_live, undef, GuestEnvironment};
 use crate::arm64::{
     apple::apflg,
     gcs::{
-        EXLOCK, exception_link_register,
+        exception_link_register,
         exception_transition::{
-            self as arch, Mode,
+            self as arch,
             controls::{Regime, ReturnInstruction, ReturnSelection, ReturnTrap},
+            Mode,
         },
-        saved_program_status,
+        saved_program_status, EXLOCK,
     },
     instruction_exception,
     ordering::fetch::{ContextSynchronization, InstructionBoundary},
@@ -374,7 +375,8 @@ pub(in crate::reference) fn enter(
         if level
             .synchronization
             .synchronizes_context(instruction.map_or(
-                InstructionBoundary::OtherExceptionEntry, instruction_exception::Exception::boundary,
+                InstructionBoundary::OtherExceptionEntry,
+                instruction_exception::Exception::boundary,
             ))
         {
             live.synchronize();
@@ -385,10 +387,11 @@ pub(in crate::reference) fn enter(
     }
     let before = status(env, packed, profile)?;
     let clear_step = instruction.is_some_and(|entry| entry.advance_software_step);
-    let clear_pacm = profile.features.pauth_lr && instruction.is_some_and(|entry| {
-        entry.cause == instruction_exception::Cause::ServiceCall
-    });
-    let source = before & !(if clear_step { arch::SS } else { 0 })
+    let clear_pacm = profile.features.pauth_lr
+        && instruction
+            .is_some_and(|entry| entry.cause == instruction_exception::Cause::ServiceCall);
+    let source = before
+        & !(if clear_step { arch::SS } else { 0 })
         & !(if clear_pacm { arch::PACM } else { 0 });
     let vector = read(env, bank.vbar)?;
     let plan = policy.entry_to(

@@ -11,10 +11,11 @@ use architectura_core::{
 
 /// Effective ACTLR_EL1.EnAFP (XNU bit 5), resolved by the guest.
 pub const REG_APPLE_AFP_ENABLED: RegisterDesc = regmap::system(0x6d7, 1);
-/// The writable AFPCR_EL0 bits, DAZ[0] and FTZ[1].
+/// The writable AFPCR_EL0 bits, `DAZ[0]` and `FTZ[1]`.
 pub const REG_AFPCR_EL0: RegisterDesc = regmap::system(0x6d8, 2);
 pub const AFPCR_WRITABLE_MASK: u64 = 3;
 pub(crate) const SELECTOR: u16 = 0xf795;
+#[cfg(feature = "arm64-guest")]
 pub(crate) const REVISION: u32 = 5;
 
 #[derive(Clone, Copy)]
@@ -32,6 +33,7 @@ impl Access {
         Some(Self { read })
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn identity(self) -> &'static str {
         if self.read {
             "arm.mrs"

@@ -2266,7 +2266,10 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
         }
     }
 
-    fn preflight_fence_request(&self, request: &FenceRequest) -> Result<(), architectura_core::BackendCapabilityError> {
+    fn preflight_fence_request(
+        &self,
+        request: &FenceRequest,
+    ) -> Result<(), architectura_core::BackendCapabilityError> {
         if self.session.supports_instruction_fence(request) {
             Ok(())
         } else {
@@ -2859,7 +2862,10 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
 
     fn fence(&mut self, request: FenceRequest) {
         if !self.session.supports_instruction_fence(&request) {
-            self.unsupported(ReferenceBoundary::Fence, "ordering requires a memory-model adapter");
+            self.unsupported(
+                ReferenceBoundary::Fence,
+                "ordering requires a memory-model adapter",
+            );
             return;
         }
         if self.reserve_trace(1) {

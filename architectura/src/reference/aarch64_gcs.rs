@@ -2,19 +2,20 @@
 
 use super::{bv, contract, fault, request, store, undef, GuestEnvironment};
 use crate::arm64::gcs::{
-    exception_link_register, saved_program_status, stack_pointer, AtomicStackLocation, ExceptionControls, StackControls,
-    StackFault, StackInstruction, StackKind, Store, StoreAccess, StoreControls, StoreFault,
-    StoreKind, EXLOCK, MEMORY_CLASS,
+    exception_link_register, saved_program_status, stack_pointer, AtomicStackLocation,
+    ExceptionControls, StackControls, StackFault, StackInstruction, StackKind, Store, StoreAccess,
+    StoreControls, StoreFault, StoreKind, EXLOCK, MEMORY_CLASS,
 };
 use crate::arm64::unprivileged::ExceptionLevel;
 use crate::reference::{
-    BitVector, EnvironmentError, MemoryAccessKind, MemoryDelta, MemoryEnvironment, OpaqueInvocation,
-    OpaqueGcsCompareExchange, OpaqueMemoryAccess, OpaqueMemoryOrder, OpaqueMemoryTrace, OpaqueResult, RegisterDelta,
-    StateDelta,
+    BitVector, EnvironmentError, MemoryAccessKind, MemoryDelta, MemoryEnvironment,
+    OpaqueGcsCompareExchange, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder,
+    OpaqueMemoryTrace, OpaqueResult, RegisterDelta, StateDelta,
 };
 use architectura_core::{
-    AddrSpace, AlignmentUnit, FaultClass, FaultKind, FaultTrigger, MemoryAccessRequest,
-    MemoryAccessClass, MemoryAlignment, MemoryEndian, MemoryOrdering, RegisterDesc, RegisterWritePolicy, ReservationId,
+    AddrSpace, AlignmentUnit, FaultClass, FaultKind, FaultTrigger, MemoryAccessClass,
+    MemoryAccessRequest, MemoryAlignment, MemoryEndian, MemoryOrdering, RegisterDesc,
+    RegisterWritePolicy, ReservationId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,9 +28,12 @@ pub(super) enum BranchBinding {
 impl BranchBinding {
     pub(super) fn decode(i: OpaqueInvocation<'_>) -> Option<Self> {
         use crate::arm64::gcs::{
-            AUTHENTICATED_TRANSFER_BINDING, AuthenticatedBranch, CALL_BINDING, RETURN_BINDING,
+            AuthenticatedBranch, AUTHENTICATED_TRANSFER_BINDING, CALL_BINDING, RETURN_BINDING,
         };
-        match (i.descriptor.identity.name.as_str(), i.descriptor.identity.revision) {
+        match (
+            i.descriptor.identity.name.as_str(),
+            i.descriptor.identity.revision,
+        ) {
             (CALL_BINDING, 0) => Some(Self::Call),
             (RETURN_BINDING, 0) => Some(Self::Return),
             (AUTHENTICATED_TRANSFER_BINDING, 1) => {
@@ -45,7 +49,10 @@ impl BranchBinding {
     }
 
     const fn is_call(self) -> bool {
-        matches!(self, Self::Call | Self::Authenticated(crate::arm64::gcs::AuthenticatedBranch::Call))
+        matches!(
+            self,
+            Self::Call | Self::Authenticated(crate::arm64::gcs::AuthenticatedBranch::Call)
+        )
     }
 
     const fn returns_target(self) -> bool {
@@ -53,7 +60,11 @@ impl BranchBinding {
     }
 
     fn result_target(self, target: u64) -> Vec<BitVector> {
-        if self.returns_target() { vec![bv(target, 64)] } else { Vec::new() }
+        if self.returns_target() {
+            vec![bv(target, 64)]
+        } else {
+            Vec::new()
+        }
     }
 
     pub(super) fn trace_bound(self, policy: StackPolicy, live_controls: bool) -> Option<usize> {
@@ -82,21 +93,37 @@ pub(super) fn invoke_branch<E: GuestEnvironment>(
     observed: Option<&mut Option<OpaqueMemoryTrace>>,
 ) -> Result<OpaqueResult, EnvironmentError> {
     use crate::arm64::gcs::BranchInstruction;
-    let inputs: &[u16] = if binding.authenticated() { &[32, 64, 64] } else { &[32, 64] };
+    let inputs: &[u16] = if binding.authenticated() {
+        &[32, 64, 64]
+    } else {
+        &[32, 64]
+    };
     let outputs: &[u16] = if binding.returns_target() { &[64] } else { &[] };
     contract(i, inputs, outputs)?;
     let word = i.arguments[0].low_u64() as u32;
     let instruction = match binding {
-        BranchBinding::Call => BranchInstruction::from_word(word)
-            .filter(|instruction| matches!(instruction, BranchInstruction::Bl | BranchInstruction::Blr(_))),
+        BranchBinding::Call => BranchInstruction::from_word(word).filter(|instruction| {
+            matches!(
+                instruction,
+                BranchInstruction::Bl | BranchInstruction::Blr(_)
+            )
+        }),
         BranchBinding::Return => BranchInstruction::from_word(word)
             .filter(|instruction| matches!(instruction, BranchInstruction::Ret(_))),
-        BranchBinding::Authenticated(authenticated) => Some(BranchInstruction::Authenticated(authenticated)),
-    }.ok_or_else(|| EnvironmentError::failure("AArch64 GCS branch", "encoding disagrees with binding"))?;
+        BranchBinding::Authenticated(authenticated) => {
+            Some(BranchInstruction::Authenticated(authenticated))
+        }
+    }
+    .ok_or_else(|| {
+        EnvironmentError::failure("AArch64 GCS branch", "encoding disagrees with binding")
+    })?;
 
     let mut effects = StateDelta::default();
     let trace = observed.filter(|_| !binding.is_call()).map(|observed| {
-        observed.insert(OpaqueMemoryTrace { order: OpaqueMemoryOrder::None, accesses: Vec::new() })
+        observed.insert(OpaqueMemoryTrace {
+            order: OpaqueMemoryOrder::None,
+            accesses: Vec::new(),
+        })
     });
     let target = i.arguments[1].low_u64();
     let run = (|| {
@@ -106,24 +133,33 @@ pub(super) fn invoke_branch<E: GuestEnvironment>(
         let compare = if binding.is_call() {
             false
         } else {
-            return_value_check.ok_or_else(|| EnvironmentError::unsupported(
-                "AArch64 GCS return", "missing effective RVCHKEN",
-            ))?
+            return_value_check.ok_or_else(|| {
+                EnvironmentError::unsupported("AArch64 GCS return", "missing effective RVCHKEN")
+            })?
         };
         if !matches!(policy.endian, MemoryEndian::Little | MemoryEndian::Big) {
-            return Err(EnvironmentError::failure("AArch64 GCS branch", "unresolved execution endianness"));
+            return Err(EnvironmentError::failure(
+                "AArch64 GCS branch",
+                "unresolved execution endianness",
+            ));
         }
         let register = stack_pointer(policy.controls.current_el);
         let previous = read_stack_register(env, register)?;
         let pointer = previous.low_u64() & !7;
         let (next_pointer, target) = if binding.is_call() {
             let address = pointer.wrapping_sub(8);
-            let link = if binding.authenticated() { i.arguments[2].low_u64().wrapping_add(4) } else { target };
+            let link = if binding.authenticated() {
+                i.arguments[2].low_u64().wrapping_add(4)
+            } else {
+                target
+            };
             store_stack(env, &mut effects, policy, address, link, None)?;
             (address, target)
         } else {
             let entry = load_stack(env, policy, pointer, 0, trace)?;
-            instruction.check_return_target(policy.controls, entry, target, compare).map_err(stack_fault)?;
+            instruction
+                .check_return_target(policy.controls, entry, target, compare)
+                .map_err(stack_fault)?;
             (pointer.wrapping_add(8), entry)
         };
         write_stack_register(env, &mut effects, register, next_pointer, Some(previous))?;
@@ -378,7 +414,9 @@ fn is_gcs_mrs(i: OpaqueInvocation<'_>) -> bool {
 
 /// Identify an invocation that an installed revision-0 callback can own.
 pub fn has_legacy_gcs_invocation(i: OpaqueInvocation<'_>) -> bool {
-    is_gcs_msr(i) || is_gcs_mrs(i) || has_gcs_write_predicate(i)
+    is_gcs_msr(i)
+        || is_gcs_mrs(i)
+        || has_gcs_write_predicate(i)
         || super::exception_transition::has_legacy_auth_return(i)
 }
 
@@ -410,11 +448,14 @@ pub fn invoke_legacy_gcs<E: GuestEnvironment>(
     descriptor.memory = OpaqueMemoryBehavior::None;
     descriptor.faults = OpaqueFaultBehavior::None;
     descriptor.fidelity.facets = ObservableFacets::EXTERNAL.union(ObservableFacets::ORDERING);
-    execute(env, OpaqueInvocation {
-        descriptor: &descriptor,
-        arguments: &i.arguments[..legacy_arity],
-        ..i
-    })
+    execute(
+        env,
+        OpaqueInvocation {
+            descriptor: &descriptor,
+            arguments: &i.arguments[..legacy_arity],
+            ..i
+        },
+    )
 }
 
 pub(super) fn exception_register_write_bound(
@@ -426,7 +467,10 @@ pub(super) fn exception_register_write_bound(
         return None;
     }
     let write = Write::from_word(i.arguments.get(2)?.low_u64() as u32)?;
-    let direct = matches!(write.plan(controls).resolve(false), Ok(WriteDestination::Register(_)));
+    let direct = matches!(
+        write.plan(controls).resolve(false),
+        Ok(WriteDestination::Register(_))
+    );
     Some(usize::from(direct))
 }
 
@@ -440,36 +484,61 @@ pub(super) fn invoke_exception_register_write<E: GuestEnvironment>(
     contract(i, &[16, 64, 32, 64], &[])?;
     let access = Write::from_word(i.arguments[2].low_u64() as u32)
         .filter(|write| u64::from(write.selector()) == i.arguments[0].low_u64())
-        .ok_or_else(|| EnvironmentError::failure("AArch64 ELR/SPSR write", "encoding disagrees with selector"))?;
+        .ok_or_else(|| {
+            EnvironmentError::failure("AArch64 ELR/SPSR write", "encoding disagrees with selector")
+        })?;
     let plan = access.plan(controls);
     let locked = plan.reads_exlock() && read_stack_register(env, EXLOCK)?.low_u64() != 0;
     let mut effects = StateDelta::default();
     let run = (|| {
         let register = match plan.resolve(locked) {
             Ok(WriteDestination::Register(register)) => register,
-            Ok(WriteDestination::NestedMemory { offset }) => return Err(EnvironmentError::unsupported(
-                "AArch64 ELR/SPSR write",
-                format!("NVMem({offset:#x}) requires a complete guest MSR binding"),
-            )),
+            Ok(WriteDestination::NestedMemory { offset }) => {
+                return Err(EnvironmentError::unsupported(
+                    "AArch64 ELR/SPSR write",
+                    format!("NVMem({offset:#x}) requires a complete guest MSR binding"),
+                ))
+            }
             Err(WriteFault::Undefined) => return Err(undef()),
-            Err(WriteFault::ExceptionLock { target }) => return Err(stack_fault(StackFault::ExceptionLock { target })),
-            Err(WriteFault::SystemAccessTrap { esr }) => return Err(EnvironmentError::architectural_fault_with_value(
-                FaultKind::new("aarch64.system_access.trap_el2", FaultTrigger::Privileged, FaultClass::Fault),
-                bv(u64::from(esr), 32),
-            )),
+            Err(WriteFault::ExceptionLock { target }) => {
+                return Err(stack_fault(StackFault::ExceptionLock { target }))
+            }
+            Err(WriteFault::SystemAccessTrap { esr }) => {
+                return Err(EnvironmentError::architectural_fault_with_value(
+                    FaultKind::new(
+                        "aarch64.system_access.trap_el2",
+                        FaultTrigger::Privileged,
+                        FaultClass::Fault,
+                    ),
+                    bv(u64::from(esr), 32),
+                ))
+            }
         };
         let value = bv(access.source_value(i.arguments[1].low_u64()), 64);
         let policy = RegisterWritePolicy::Default;
         let previous = env.write_register(register, &value, policy)?;
-        effects.registers.push(RegisterDelta { register, previous, value, policy });
+        effects.registers.push(RegisterDelta {
+            register,
+            previous,
+            value,
+            policy,
+        });
         Ok(Vec::new())
     })();
     result(run, effects)
 }
 
-pub(super) fn register_access(i: OpaqueInvocation<'_>) -> Option<crate::arm64::gcs::pointer_registers::Access> {
+pub(super) fn register_access(
+    i: OpaqueInvocation<'_>,
+) -> Option<crate::arm64::gcs::pointer_registers::Access> {
     use crate::arm64::gcs::pointer_registers::Access;
-    let read = if is_gcs_mrs(i) { true } else if is_gcs_msr(i) { false } else { return None };
+    let read = if is_gcs_mrs(i) {
+        true
+    } else if is_gcs_msr(i) {
+        false
+    } else {
+        return None;
+    };
     let word = i.arguments.get(if read { 1 } else { 2 })?.low_u64() as u32;
     Access::from_register_word(word).filter(|access| access.is_read() == read)
 }
@@ -479,7 +548,13 @@ pub(super) fn register_access_bound(
     controls: crate::arm64::gcs::pointer_registers::AccessControls,
 ) -> usize {
     use crate::arm64::gcs::pointer_registers::RegisterDestination;
-    usize::from(!access.is_read() && matches!(access.resolve_register(controls), Ok(RegisterDestination::Bank(_))))
+    usize::from(
+        !access.is_read()
+            && matches!(
+                access.resolve_register(controls),
+                Ok(RegisterDestination::Bank(_))
+            ),
+    )
 }
 
 pub(super) fn invoke_register_access<E: GuestEnvironment>(
@@ -489,22 +564,32 @@ pub(super) fn invoke_register_access<E: GuestEnvironment>(
     controls: crate::arm64::gcs::pointer_registers::AccessControls,
 ) -> Result<OpaqueResult, EnvironmentError> {
     use crate::arm64::gcs::pointer_registers::{AccessFault, RegisterDestination};
-    let operation = if access.is_control() { "AArch64 GCS control access" } else { "AArch64 GCSPR access" };
+    let operation = if access.is_control() {
+        "AArch64 GCS control access"
+    } else {
+        "AArch64 GCSPR access"
+    };
     if access.is_read() {
         contract(i, &[16, 32, 64], &[64])?;
     } else {
         contract(i, &[16, 64, 32, 64], &[])?;
     }
     if u64::from(access.selector()) != i.arguments[0].low_u64() {
-        return Err(EnvironmentError::failure(operation, "encoding disagrees with selector"));
+        return Err(EnvironmentError::failure(
+            operation,
+            "encoding disagrees with selector",
+        ));
     }
     let mut effects = StateDelta::default();
     let run = (|| {
         let level = match access.resolve_register(controls) {
             Ok(RegisterDestination::Bank(level)) => level,
-            Ok(RegisterDestination::NestedMemory { offset }) => return Err(EnvironmentError::unsupported(
-                operation, format!("NVMem({offset:#x}) requires a complete guest system-register binding"),
-            )),
+            Ok(RegisterDestination::NestedMemory { offset }) => {
+                return Err(EnvironmentError::unsupported(
+                    operation,
+                    format!("NVMem({offset:#x}) requires a complete guest system-register binding"),
+                ))
+            }
             Err(AccessFault::Undefined) => return Err(undef()),
             Err(AccessFault::Trap { target, esr }) => {
                 let name = match target {
@@ -523,7 +608,8 @@ pub(super) fn invoke_register_access<E: GuestEnvironment>(
             let value = read_stack_register(env, register)?.low_u64();
             return Ok(vec![bv(access.normalize_register_value(level, value), 64)]);
         }
-        let value = access.normalize_register_value(level, access.source_value(i.arguments[1].low_u64()));
+        let value =
+            access.normalize_register_value(level, access.source_value(i.arguments[1].low_u64()));
         write_stack_register(env, &mut effects, register, value, None)?;
         Ok(Vec::new())
     })();
@@ -635,7 +721,11 @@ pub(super) struct StackContext {
     pub(super) atomic_switch: Option<StackCompareExchangePolicy>,
 }
 
-pub(super) fn stack_mutation_bound(i: OpaqueInvocation<'_>, context: StackContext, live_controls: bool) -> usize {
+pub(super) fn stack_mutation_bound(
+    i: OpaqueInvocation<'_>,
+    context: StackContext,
+    live_controls: bool,
+) -> usize {
     if !live_controls && !reaches_stack(i, context) {
         return 0;
     }
@@ -651,7 +741,11 @@ pub(super) fn stack_mutation_bound(i: OpaqueInvocation<'_>, context: StackContex
     }
 }
 
-pub(super) fn stack_trace_bound(i: OpaqueInvocation<'_>, context: StackContext, live_controls: bool) -> Option<usize> {
+pub(super) fn stack_trace_bound(
+    i: OpaqueInvocation<'_>,
+    context: StackContext,
+    live_controls: bool,
+) -> Option<usize> {
     (context.kind.read_count() != 0 || context.kind == StackKind::Switch1).then(|| {
         if !live_controls && !reaches_stack(i, context) {
             0
@@ -828,11 +922,16 @@ fn switch_stack<E: GuestEnvironment>(
     let outcome = (policy.compare_exchange)(env, access)?;
     if outcome.reservation_clears.len() > policy.max_reservation_clears
         || outcome.translation_writes.len() > policy.max_translation_writes
-        || outcome.translation_writes.iter().any(|write| write.request.class != MemoryAccessClass::PageTable)
+        || outcome
+            .translation_writes
+            .iter()
+            .any(|write| write.request.class != MemoryAccessClass::PageTable)
     {
         return Err(invalid());
     }
-    effects.reservation_clears.extend(outcome.reservation_clears);
+    effects
+        .reservation_clears
+        .extend(outcome.reservation_clears);
     effects.memory.extend(outcome.translation_writes);
     match outcome.completion {
         StackCompareExchangeCompletion::Fault(error) => Err(error),
@@ -842,7 +941,12 @@ fn switch_stack<E: GuestEnvironment>(
             }
             Ok(returned)
         }
-        StackCompareExchangeCompletion::Transaction { location, observed, written, fault } => {
+        StackCompareExchangeCompletion::Transaction {
+            location,
+            observed,
+            written,
+            fault,
+        } => {
             let event = OpaqueGcsCompareExchange {
                 logical_address: access.logical_address,
                 location,
@@ -892,19 +996,21 @@ pub(super) fn invoke_stack<E: GuestEnvironment>(
     } = context;
     let instruction = decode_stack(i, kind)?;
     let mut effects = StateDelta::default();
-    let mut trace = observed.filter(|_| kind.read_count() != 0 || kind == StackKind::Switch1).map(|observed| {
-        observed.insert(OpaqueMemoryTrace {
-            order: match kind {
-                StackKind::Switch1 => OpaqueMemoryOrder::Aarch64GcsCompareExchange(None),
-                StackKind::Switch2 => OpaqueMemoryOrder::Aarch64GcsStackSwitch {
-                    backing_write_address: None,
-                    synchronized: false,
+    let mut trace = observed
+        .filter(|_| kind.read_count() != 0 || kind == StackKind::Switch1)
+        .map(|observed| {
+            observed.insert(OpaqueMemoryTrace {
+                order: match kind {
+                    StackKind::Switch1 => OpaqueMemoryOrder::Aarch64GcsCompareExchange(None),
+                    StackKind::Switch2 => OpaqueMemoryOrder::Aarch64GcsStackSwitch {
+                        backing_write_address: None,
+                        synchronized: false,
+                    },
+                    _ => OpaqueMemoryOrder::None,
                 },
-                _ => OpaqueMemoryOrder::None,
-            },
-            accesses: Vec::new(),
-        })
-    });
+                accesses: Vec::new(),
+            })
+        });
     let run = (|| {
         let exlock = if kind.has_exception_lock() && exception.exlock_enabled {
             instruction
@@ -969,11 +1075,17 @@ pub(super) fn invoke_stack<E: GuestEnvironment>(
             StackKind::Switch1 => {
                 let incoming = instruction.source_value(i.arguments[1].low_u64());
                 if !incoming.is_multiple_of(8) {
-                    return Err(memory_fault("aarch64.gcs.alignment", FaultTrigger::Alignment));
+                    return Err(memory_fault(
+                        "aarch64.gcs.alignment",
+                        FaultTrigger::Alignment,
+                    ));
                 }
-                let atomic = atomic_switch.ok_or_else(|| EnvironmentError::unsupported(
-                    "AArch64 GCSSS1", "missing guarded compare-exchange backend",
-                ))?;
+                let atomic = atomic_switch.ok_or_else(|| {
+                    EnvironmentError::unsupported(
+                        "AArch64 GCSSS1",
+                        "missing guarded compare-exchange backend",
+                    )
+                })?;
                 let expected = (incoming & !0xfff) | 1;
                 let access = StackCompareExchangeAccess {
                     logical_address: incoming,
@@ -982,8 +1094,10 @@ pub(super) fn invoke_stack<E: GuestEnvironment>(
                     expected,
                     desired: pointer | 5,
                 };
-                let observed = switch_stack(env, &mut effects, atomic, access, trace.as_deref_mut())?;
-                instruction.check_switch_capability(policy.controls, observed, expected)
+                let observed =
+                    switch_stack(env, &mut effects, atomic, access, trace.as_deref_mut())?;
+                instruction
+                    .check_switch_capability(policy.controls, observed, expected)
                     .map_err(stack_fault)?;
                 incoming
             }

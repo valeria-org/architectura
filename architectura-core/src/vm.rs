@@ -926,7 +926,9 @@ impl FenceSpec {
     pub(crate) fn resolve(self, insn: Option<&dyn InsnView>) -> FenceRequest {
         match self {
             Self::Explicit(request) => request,
-            Self::Instruction { fallback } => insn.and_then(InsnView::fence_request).unwrap_or(fallback),
+            Self::Instruction { fallback } => {
+                insn.and_then(InsnView::fence_request).unwrap_or(fallback)
+            }
         }
     }
 }

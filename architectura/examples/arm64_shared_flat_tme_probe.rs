@@ -4,17 +4,17 @@
 //! steps and their fixed byte RF/CO witness within the shared owner.
 use architectura::arm64::{
     ordering::observation::{
-        ObservationKind, ObservationLocation,
         tme::{TransactionCause, Verdict},
+        ObservationKind, ObservationLocation,
     },
     release_scope::ProgramPoint,
 };
 use architectura::reference::{
-    ExecutionEvent,
     aarch64_flat_tme::{
-        Registers, Step,
         shared::{PeProgram, RejectedCandidate, SharedFlatTme, SharedStepError},
+        Registers, Step,
     },
+    ExecutionEvent,
 };
 use architectura_core::ResourceLimits;
 
@@ -185,18 +185,14 @@ fn grouped_sealing_and_forwarding() {
             instruction: 4
         })
     );
-    assert!(
-        witness
-            .events
-            .iter()
-            .any(|event| event.value == 0x31 && event.kind == ObservationKind::ExplicitWrite)
-    );
-    assert!(
-        witness
-            .reads_from
-            .iter()
-            .all(|edge| witness.events[edge.before.0].value != 0x31)
-    );
+    assert!(witness
+        .events
+        .iter()
+        .any(|event| event.value == 0x31 && event.kind == ObservationKind::ExplicitWrite));
+    assert!(witness
+        .reads_from
+        .iter()
+        .all(|edge| witness.events[edge.before.0].value != 0x31));
 }
 
 fn repeated_read_conflict_with_exact_ids() {
@@ -244,22 +240,18 @@ fn conflicting_overwrite_cannot_publish() {
     expect_spec(&mut world, 0, 1, None);
     assert_eq!(world.bytes()[0], 0x66);
     let rejected = expect_mem_abort(&mut world);
-    assert!(
-        rejected
-            .history
-            .candidate()
-            .events
-            .iter()
-            .any(|event| event.value == 0x31)
-    );
-    assert!(
-        world
-            .history()
-            .candidate()
-            .events
-            .iter()
-            .all(|event| event.value != 0x31)
-    );
+    assert!(rejected
+        .history
+        .candidate()
+        .events
+        .iter()
+        .any(|event| event.value == 0x31));
+    assert!(world
+        .history()
+        .candidate()
+        .events
+        .iter()
+        .all(|event| event.value != 0x31));
     expect_retired(&mut world, 1);
     assert_eq!(world.registers(1).unwrap().x[20], 0x66);
 }

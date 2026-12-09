@@ -1,9 +1,9 @@
 //! Encoding and operand roles for Apple page compression, translation and maintenance.
 //!
 //! The opcode ranges come from pinned Asahi hardware notes:
-//! https://github.com/AsahiLinux/docs/blob/91f1406b16b0cd0d2ff9c08d9f3cabc041b33e47/docs/hw/cpu/apple-instructions.md
+//! <https://github.com/AsahiLinux/docs/blob/91f1406b16b0cd0d2ff9c08d9f3cabc041b33e47/docs/hw/cpu/apple-instructions.md>
 //! Apple US11500638B1 describes a WKDM hardware implementation and examples:
-//! https://patents.google.com/patent/US11500638B1/en
+//! <https://patents.google.com/patent/US11500638B1/en>
 //! The guest owns privilege, register selector 31, and the instruction effects.
 
 use crate::arm64::regmap::gpr;
@@ -31,8 +31,8 @@ pub fn is_binding(name: &str) -> bool {
 ///
 /// Register 31 remains unresolved. The empirical A13 listing labels WKDMC
 /// selector 31 as SP, while Capstone uses its XZR-containing GPR64 class.
-/// https://gist.github.com/TrungNguyen1909/ffed9deed06e5a2cd9f3365e3739a908/93a83e1ea31de998a9ccf40cf9b76adb16e20c9d
-/// https://github.com/capstone-engine/capstone/blob/3fac3cfada378a610c23c39cc027df449c27f5be/arch/AArch64/AArch64GenDisassemblerTables.inc
+/// <https://gist.github.com/TrungNguyen1909/ffed9deed06e5a2cd9f3365e3739a908/93a83e1ea31de998a9ccf40cf9b76adb16e20c9d>
+/// <https://github.com/capstone-engine/capstone/blob/3fac3cfada378a610c23c39cc027df449c27f5be/arch/AArch64/AArch64GenDisassemblerTables.inc>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisterSelector(u8);
 

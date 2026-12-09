@@ -12,9 +12,9 @@ use architectura_core::{
 
 use crate::arm64::{
     ordering::observation::{
+        tme::{CommitInterval, Projection, ProjectionError, Verdict},
         ObservationCandidate, ObservationEdge, ObservationEvent, ObservationId, ObservationKind,
         ObservationLocation, VisibilityViolation,
-        tme::{CommitInterval, Projection, ProjectionError, Verdict},
     },
     release_scope::ProgramPoint,
     tme::Instruction,

@@ -34,6 +34,7 @@ impl Access {
         ((word >> 8) & 15) as u64
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn register(self) -> bool {
         matches!(self, Self::Read | Self::Write)
     }
@@ -48,20 +49,8 @@ impl Access {
     fn operands_match(self, insn: &ValidatedInsn, word: u32) -> bool {
         let ops = [insn.operand(0), insn.operand(1)];
         match (self, ops) {
-            (
-                Self::Read,
-                [
-                    OperandView::Register(rt),
-                    OperandView::SystemRegister(selector),
-                ],
-            )
-            | (
-                Self::Write,
-                [
-                    OperandView::SystemRegister(selector),
-                    OperandView::Register(rt),
-                ],
-            ) => {
+            (Self::Read, [OperandView::Register(rt), OperandView::SystemRegister(selector)])
+            | (Self::Write, [OperandView::SystemRegister(selector), OperandView::Register(rt)]) => {
                 selector.encoding_bits() == 16
                     && selector.encoding() == SELECTOR
                     && rt == regmap::gpr(Self::rt(word), 64)

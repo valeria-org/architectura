@@ -63,7 +63,10 @@ pub const REG_PSTATE: RegisterDesc = system(0x694, 64);
 pub const PSTATE_DAIF: u64 = 0x3c0;
 pub const PSTATE_A: u64 = 1 << 8;
 
-pub(crate) const fn pstate_exception_level(pstate: u64) -> Option<super::unprivileged::ExceptionLevel> {
+#[cfg(feature = "arm64-guest")]
+pub(crate) const fn pstate_exception_level(
+    pstate: u64,
+) -> Option<super::unprivileged::ExceptionLevel> {
     use super::unprivileged::ExceptionLevel::{El0, El1, El2, El3};
     match pstate & 0x1f {
         0 => Some(El0),

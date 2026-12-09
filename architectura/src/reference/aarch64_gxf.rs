@@ -7,9 +7,8 @@
 
 use super::contract;
 use crate::arm64::{
-    ARM64_MANIFEST,
-    apple::{Operation, gxf},
-    regmap,
+    apple::{gxf, Operation},
+    regmap, ARM64_MANIFEST,
 };
 use crate::reference::{
     BitVector, ConcreteEnvironment, EnvironmentError, OpaqueInvocation, OpaqueResult,

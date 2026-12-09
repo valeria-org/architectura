@@ -11,8 +11,8 @@ use crate::reference::aarch64_walk::{
     TranslationFault, MAX_DESCRIPTOR_READS,
 };
 use crate::reference::{
-    BitVector, EnvironmentError, MemoryAccessKind, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder,
-    OpaqueMemoryTrace, OpaqueResult, StateDelta,
+    BitVector, EnvironmentError, MemoryAccessKind, OpaqueInvocation, OpaqueMemoryAccess,
+    OpaqueMemoryOrder, OpaqueMemoryTrace, OpaqueResult, StateDelta,
 };
 use architectura_core::{
     AddrSpace, AlignmentUnit, AtomicAccess, AtomicDomain, AtomicScope, AtomicUnit, Atomicity,
@@ -340,7 +340,11 @@ impl Policy {
             self.walk
                 .translate_mapped(va, access, initial_space, |ipa, space| {
                     let pa = match stage1_descriptor_address(
-                        env, observed, va, ipa, stage2.zip(stage2_fetch.as_ref()),
+                        env,
+                        observed,
+                        va,
+                        ipa,
+                        stage2.zip(stage2_fetch.as_ref()),
                     ) {
                         Ok(pa) => pa,
                         Err(error) => {
@@ -560,6 +564,11 @@ fn fetch_descriptor_value<'trace, E: GuestEnvironment>(
         transfer_offset: 0,
         outcome,
     });
-    observed.accesses.last()?.outcome.as_ref().ok()
+    observed
+        .accesses
+        .last()?
+        .outcome
+        .as_ref()
+        .ok()
         .filter(|value| value.bits() == request.data_width_bits)
 }

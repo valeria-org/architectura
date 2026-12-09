@@ -1,26 +1,25 @@
 //! Directed A64 DAIF execution, system traps, and shared PSTATE.
 use architectura::arm64::{
-    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
+    self,
+    decode::{sem_index, Farm64Decoder},
     gcs::{
-        EXLOCK,
         exception_transition::{self as status, EntryRequest, Vector},
-        saved_program_status,
+        saved_program_status, EXLOCK,
     },
     ordering::fetch::ContextSynchronization,
     regmap::{self, PSTATE_A, PSTATE_DAIF, REG_HCR_EL2, REG_PSTATE, REG_VDISR_EL2, REG_VSESR_EL2},
     unprivileged::ExceptionLevel::El1,
+    A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{
+        daif::{El2Controls, Policy},
+        esb::{self, LiveVirtualControls},
+        exception_transition, ExtensionBinding, State,
+    },
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, OpaqueResult,
     ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
     ReferenceExitSource, StateDelta,
-    aarch64_guest::{
-        ExtensionBinding, State,
-        daif::{El2Controls, Policy},
-        esb::{self, LiveVirtualControls},
-        exception_transition,
-    },
 };
 use architectura_core::{
     BinaryMode, DecodeContext, Decoder, EnabledFeatures, LiftCtx, NoDecodeState, NoState,

@@ -51,7 +51,7 @@ impl Barrier {
                     && effects == &StateDelta::default()
                     && access_position == 0 => {}
             (
-                crate::arm64::gcs::StackKind::SWITCH_2_BINDING,
+                crate::arm64::gcs::SWITCH_2_BINDING,
                 1,
                 OpaqueMemoryOrder::Aarch64GcsStackSwitch {
                     synchronized: true, ..

@@ -153,9 +153,13 @@ mod tests {
 
     #[test]
     fn table_order_and_published_indices_are_stable() {
-        assert_eq!(ARM64_SEMANTICS.len(), 1512);
+        assert_eq!(ARM64_SEMANTICS.len(), 1513);
         assert_eq!(
             mnemonic_order_fingerprint(ARM64_SEMANTICS),
+            0xbb57_651a_3240_bc42
+        );
+        assert_eq!(
+            mnemonic_order_fingerprint(&ARM64_SEMANTICS[..1512]),
             0x70b1_6fa6_5115_80c8
         );
         assert_eq!(

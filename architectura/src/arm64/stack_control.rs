@@ -56,6 +56,7 @@ impl Access {
         ((word >> 8) & 15) as u64
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn mutation_bound(self) -> usize {
         match self {
             Self::Read(_) => 0,

@@ -1,19 +1,20 @@
 //! Verify the Apple system decode, lifted contract, and guest fault forwarding.
 
 use architectura::arm64::{
-    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
-    apple::system::{BarrierDomain, DC_INCPA4K_X8, Instruction, WkdmOperation},
-    decode::{Farm64Decoder, FarmInsn, sem_index},
+    self,
+    apple::system::{BarrierDomain, Instruction, WkdmOperation, DC_INCPA4K_X8},
+    decode::{sem_index, Farm64Decoder, FarmInsn},
     manifest::{
         ARM64_FEATURE_APPLE_AT_AS1ELX, ARM64_FEATURE_APPLE_DC_INCPA4K, ARM64_FEATURE_APPLE_SDSB,
         ARM64_FEATURE_APPLE_WKDM,
     },
+    A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{apple_system::Invocation, ExtensionBinding, GuestEnvironment, State},
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, OpaqueInvocation,
     OpaqueResult, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
     ReferenceExecution,
-    aarch64_guest::{ExtensionBinding, GuestEnvironment, State, apple_system::Invocation},
 };
 use architectura_core::{
     BinaryMode, DecodeContext, DecodeFeature, Decoder, EnabledFeatures, FaultClass, FaultKind,
@@ -286,15 +287,12 @@ fn check_bindings() {
 }
 
 fn check_incpa4k_facets(events: &[ExecutionEvent]) {
-    let [
-        ExecutionEvent::RegisterRead { register, value },
-        ExecutionEvent::Opaque {
-            descriptor,
-            arguments,
-            memory_trace,
-            ..
-        },
-    ] = events
+    let [ExecutionEvent::RegisterRead { register, value }, ExecutionEvent::Opaque {
+        descriptor,
+        arguments,
+        memory_trace,
+        ..
+    }] = events
     else {
         panic!("expected one X8 read followed by a cache maintenance service: {events:?}");
     };

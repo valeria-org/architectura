@@ -4,11 +4,11 @@
 //! The instruction reports a synchronous trap before any mutation. Exception
 //! entry and asynchronous interrupt arbitration belong to the embedding.
 
-use super::{GuestEnvironment, bv, contract};
+use super::{bv, contract, GuestEnvironment};
 use crate::arm64::{
     daif::Access,
     gcs::system_access_esr,
-    regmap::{PSTATE_DAIF, REG_HCR_EL2, REG_PSTATE, XZR, pstate_exception_level},
+    regmap::{pstate_exception_level, PSTATE_DAIF, REG_HCR_EL2, REG_PSTATE, XZR},
     unprivileged::ExceptionLevel::El0,
 };
 use crate::reference::{

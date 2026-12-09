@@ -1198,7 +1198,8 @@ impl Decoder for Farm64Decoder {
             apple_prsv: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_PRSV),
             apple_afp: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_AFP),
             apple_afp_fmul: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_AFP_FMUL),
-            apple_afp_minmax: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_AFP_MINMAX),
+            apple_afp_minmax: enabled
+                .contains(crate::arm64::manifest::ARM64_FEATURE_APPLE_AFP_MINMAX),
             range_prefetch: enabled.contains(crate::arm64::manifest::ARM64_FEATURE_RPRFM),
         };
         Ok(DecodeOutcome::unchanged(insn))
@@ -2739,11 +2740,9 @@ mod tests {
             (0x0020_03e1u32, "MUL53LO", "mul53lo.2d v1, v31"),
             (0x0020_07ff, "MUL53HI", "mul53hi.2d v31, v31"),
         ] {
-            assert!(
-                Farm64Decoder
-                    .decode(&word.to_le_bytes(), 0, &no_vendor)
-                    .is_err()
-            );
+            assert!(Farm64Decoder
+                .decode(&word.to_le_bytes(), 0, &no_vendor)
+                .is_err());
             let insn = decode(word);
             assert_eq!(insn.mnemonic_name(), mnemonic);
             assert_eq!(insn.vector_shape(), Some((64, 2)));
@@ -2766,7 +2765,10 @@ mod tests {
             assert_eq!(ARM64_SEMANTICS[usize::from(index.get())].mnemonic, mnemonic);
             assert!(!record_lift(&insn).actions.is_empty());
         }
-        assert!(ExtensionForm::decode(0x0020_0800).is_none());
+        assert!(matches!(
+            ExtensionForm::decode(0x0020_0800),
+            Some(ExtensionForm::AppleSystem(_))
+        ));
     }
 
     #[test]

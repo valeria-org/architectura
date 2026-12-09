@@ -57,9 +57,7 @@ impl ContextSynchronization {
             InstructionBoundary::Isb => true,
             InstructionBoundary::SupervisorCallEntry
             | InstructionBoundary::CallOrBreakpointEntry
-            | InstructionBoundary::OtherExceptionEntry => {
-                !self.exs || self.eis
-            }
+            | InstructionBoundary::OtherExceptionEntry => !self.exs || self.eis,
             InstructionBoundary::ExceptionReturn => !self.exs || self.eos,
         }
     }

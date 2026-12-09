@@ -1,15 +1,16 @@
 //! Validate decoded scalar PAuth and emit matching inputs for the QEMU oracle.
 use architectura::arm64::{
-    self, A64, ARM64_FEATURE_PAUTH_LR, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
+    self,
+    decode::{sem_index, Farm64Decoder},
     pauth::context::{Access, Algorithm, El3Permission, Key, Range, Regime, Variant},
     regmap,
     unprivileged::ExceptionLevel::{El0, El1},
+    A64, ARM64_FEATURE_PAUTH_LR, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{pauth::Policy, State},
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, ReferenceCompletion,
     ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
-    aarch64_guest::{State, pauth::Policy},
 };
 use architectura_core::{
     BinaryMode, DecodeContext, Decoder, EnabledFeatures, LiftCtx, NoDecodeState, NoState,

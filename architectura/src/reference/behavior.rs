@@ -672,7 +672,11 @@ fn event_value_count(events: &[ExecutionEvent]) -> usize {
                     fault,
                     Some(crate::reference::EnvironmentError::ArchitecturalValueFault { .. })
                 )))
-                .saturating_add(memory_trace.as_ref().map_or(0, |trace| trace.retained_value_count()))
+                .saturating_add(
+                    memory_trace
+                        .as_ref()
+                        .map_or(0, |trace| trace.retained_value_count()),
+                )
         } else {
             count
         }

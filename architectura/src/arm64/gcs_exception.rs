@@ -15,7 +15,7 @@ impl EffectiveNv {
         self.0
     }
 
-    /// Effective HCR_EL2.[NV2,NV1,NV], including the constrained 010 case.
+    /// Effective `HCR_EL2.[NV2,NV1,NV]`, including the constrained `010` case.
     pub const fn from_bits(bits: u8) -> Option<Self> {
         if matches!(bits, 0 | 1 | 2 | 3 | 5 | 7) {
             Some(Self(bits))
@@ -122,7 +122,11 @@ impl Write {
     }
 
     pub const fn source_value(self, input: u64) -> u64 {
-        if self.rt() == 31 { 0 } else { input }
+        if self.rt() == 31 {
+            0
+        } else {
+            input
+        }
     }
 
     pub const fn system_access_esr(self) -> u32 {
@@ -203,11 +207,9 @@ pub(crate) fn program(
         return Ok(None);
     }
     let decoded = match insn.operands() {
-        [
-            OperandView::SystemRegister(selector),
-            OperandView::Register(register),
-        ] if selector.encoding_bits() == 16
-            && Write::decode_selector(selector.encoding() as u16).is_some() =>
+        [OperandView::SystemRegister(selector), OperandView::Register(register)]
+            if selector.encoding_bits() == 16
+                && Write::decode_selector(selector.encoding() as u16).is_some() =>
         {
             Some((*selector, *register))
         }

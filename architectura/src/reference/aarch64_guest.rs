@@ -1,8 +1,8 @@
 //! Executable guest memory services shared by the reference and C ABI machines.
 //! The caller supplies resolved access policy; the underlying memory environment
 //! remains responsible for translation, permission checks and architectural faults.
-use crate::arm64::tindex::{PrepareError, TIndexState, Transition, TransitionKind};
 use crate::arm64::ordering::speculation::is_csdb;
+use crate::arm64::tindex::{PrepareError, TIndexState, Transition, TransitionKind};
 use crate::reference::{
     BitVector, EnvironmentError, MemoryAccessKind, MemoryDelta, MemoryEnvironment,
     ObservedOpaqueResult, OpaqueInvocation, OpaqueMemoryAccess, OpaqueMemoryOrder,
@@ -41,12 +41,12 @@ pub mod daif;
 #[path = "aarch64_esb.rs"]
 pub mod esb;
 
+#[path = "aarch64_exception_transition.rs"]
+pub mod exception_transition;
 #[path = "aarch64_gcs.rs"]
 pub mod gcs;
 #[path = "aarch64_gcs_live.rs"]
 pub mod gcs_live;
-#[path = "aarch64_exception_transition.rs"]
-pub mod exception_transition;
 
 #[path = "aarch64_profile_sync.rs"]
 pub mod profile_sync;
@@ -305,7 +305,8 @@ pub struct State {
     /// Enable the built-in GCSPUSHX and GCSPOPCX services alongside gcs_stack.
     pub gcs_exception_controls: Option<crate::arm64::gcs::ExceptionControls>,
     /// Effective controls for software writes to the exception-state banks.
-    pub gcs_exception_register_writes: Option<crate::arm64::gcs::exception_registers::WriteControls>,
+    pub gcs_exception_register_writes:
+        Option<crate::arm64::gcs::exception_registers::WriteControls>,
     /// Effective controls for explicit GCSPR reads and writes.
     pub gcs_pointer_registers: Option<crate::arm64::gcs::pointer_registers::AccessControls>,
     /// Enables the built-in GCSCR/GCSCRE0 owner and supplies its independent
@@ -705,18 +706,26 @@ pub fn invoke_legacy_extension<E: GuestEnvironment>(
 }
 
 impl State {
-    pub(in crate::reference) fn exception_execution_profile(&self) -> Option<exception_transition::Profile> {
-        self.exception_profile.or_else(|| self.exception_pe.map(Into::into))
+    pub(in crate::reference) fn exception_execution_profile(
+        &self,
+    ) -> Option<exception_transition::Profile> {
+        self.exception_profile
+            .or_else(|| self.exception_pe.map(Into::into))
     }
 
     fn live_gcs_context(
         &self,
         env: &mut dyn RegisterEnvironment,
-    ) -> Result<Option<(gcs_live::Policy, crate::arm64::unprivileged::ExceptionLevel)>, EnvironmentError> {
-        self.gcs_live_controls.map(|policy| {
+    ) -> Result<
+        Option<(gcs_live::Policy, crate::arm64::unprivileged::ExceptionLevel)>,
+        EnvironmentError,
+    > {
+        self.gcs_live_controls
+            .map(|policy| {
                 let el = policy.current_el(env, self.exception_execution_profile())?;
-            Ok((policy, el))
-        }).transpose()
+                Ok((policy, el))
+            })
+            .transpose()
     }
 
     fn live_gcs_chkfeat(&self, i: OpaqueInvocation<'_>) -> bool {
@@ -726,12 +735,19 @@ impl State {
     }
 
     fn gcs_branch_binding(&self, invocation: OpaqueInvocation<'_>) -> Option<gcs::BranchBinding> {
-        gcs::BranchBinding::decode(invocation)
-            .filter(|binding| !binding.authenticated() || self.gcs_authenticated_transfers_without_bti)
+        gcs::BranchBinding::decode(invocation).filter(|binding| {
+            !binding.authenticated() || self.gcs_authenticated_transfers_without_bti
+        })
     }
 
     fn at_binding(&self, invocation: OpaqueInvocation<'_>) -> Option<at::Binding> {
-        at::Binding::decode(invocation, self.at, self.at_upper, self.at_stage2, self.at_privileged)
+        at::Binding::decode(
+            invocation,
+            self.at,
+            self.at_upper,
+            self.at_stage2,
+            self.at_privileged,
+        )
     }
 
     /// Bounds the ordered attempt trace, separately from committed writes.
@@ -739,20 +755,26 @@ impl State {
         if self.extensions.contains_key(&(
             invocation.descriptor.identity.name.clone(),
             invocation.descriptor.identity.revision,
-        )) || self.legacy_extension_key(invocation).is_some() {
+        )) || self.legacy_extension_key(invocation).is_some()
+        {
             return None;
         }
         if let Some(binding) = self.at_binding(invocation) {
             return binding.read_bound();
         }
         if (self.rcw_translation.is_some() || self.rcw_translation_d128.is_some())
-            && self.atomic.is_some() && self.memory.is_some()
+            && self.atomic.is_some()
+            && self.memory.is_some()
             && invocation.descriptor.identity.revision == 0
         {
             match invocation.descriptor.identity.name.as_str() {
                 "aarch64.rcw.prepare" => {
-                    let scalar = self.rcw_translation.map_or(0, at::rcw::Policy::prepare_trace_bound);
-                    let paired = self.rcw_translation_d128.map_or(0, at::rcw::D128Policy::prepare_trace_bound);
+                    let scalar = self
+                        .rcw_translation
+                        .map_or(0, at::rcw::Policy::prepare_trace_bound);
+                    let paired = self
+                        .rcw_translation_d128
+                        .map_or(0, at::rcw::D128Policy::prepare_trace_bound);
                     return Some(scalar.max(paired));
                 }
                 "aarch64.rcw.finish" => return Some(1),
@@ -788,7 +810,8 @@ impl State {
     }
 
     fn gcs_barrier_feature(&self, i: OpaqueInvocation<'_>) -> Option<bool> {
-        self.gcs_live_controls.map(|policy| policy.implemented)
+        self.gcs_live_controls
+            .map(|policy| policy.implemented)
             .or(self.gcs_barrier_implemented)
             .filter(|_| gcs::is_barrier_binding(i))
     }
@@ -824,13 +847,20 @@ impl State {
         Some(controls)
     }
 
-    fn exception_pe_operation(&self, i: OpaqueInvocation<'_>) -> Option<exception_transition::Operation> {
+    fn exception_pe_operation(
+        &self,
+        i: OpaqueInvocation<'_>,
+    ) -> Option<exception_transition::Operation> {
         let profile = self.exception_execution_profile()?;
         let operation = exception_transition::Operation::decode(i)?;
         if operation.authenticated()
             && (profile.apple_apflg().is_some()
-                || ["aarch64.pauth.exception_return.inputs", "aarch64.pauth.exception_return.state"]
-                    .into_iter().any(|name| self.extensions.contains_key(&(name.to_owned(), 0))))
+                || [
+                    "aarch64.pauth.exception_return.inputs",
+                    "aarch64.pauth.exception_return.state",
+                ]
+                .into_iter()
+                .any(|name| self.extensions.contains_key(&(name.to_owned(), 0))))
         {
             // Do not fill the missing half of an installed legacy return
             // owner with a different status implementation.
@@ -955,21 +985,30 @@ impl State {
             return Some(1);
         }
         if let Some(operation) = apple_afp_minmax::decode(i) {
-            let legacy = self.extensions.get(&(operation.standard_effect().to_owned(), 1));
+            let legacy = self
+                .extensions
+                .get(&(operation.standard_effect().to_owned(), 1));
             return Some(legacy.map_or(1, |binding| binding.max_mutations.max(1)));
         }
-        if let Some(policy) = self.rcw_masks && let Some(access) = rcw_masks::decode(i) {
+        if let Some(policy) = self.rcw_masks
+            && let Some(access) = rcw_masks::decode(i)
+        {
             return Some(policy.mutation_bound(access));
         }
         if self.pauth.is_some() && pauth::owns(i) {
             return Some(0);
         }
-        if self.exception_execution_profile().and_then(|profile| profile.apple_apflg()).is_some()
+        if self
+            .exception_execution_profile()
+            .and_then(|profile| profile.apple_apflg())
+            .is_some()
             && let Some(operation) = apple_aspsr::Operation::decode(i)
         {
             return Some(operation.mutation_bound());
         }
-        if self.daif.is_some() && let Some(operation) = daif::Operation::decode(i) {
+        if self.daif.is_some()
+            && let Some(operation) = daif::Operation::decode(i)
+        {
             return Some(operation.mutation_bound());
         }
         if self.exception_execution_profile().is_some()
@@ -992,7 +1031,11 @@ impl State {
         if let Some(controls) = self.gcs_exception_register_writes
             && let Some(bound) = gcs::exception_register_write_bound(i, controls)
         {
-            return Some(if self.gcs_live_controls.is_some() { 1 } else { bound });
+            return Some(if self.gcs_live_controls.is_some() {
+                1
+            } else {
+                bound
+            });
         }
         if self.gcs_barrier_feature(i).is_some() || self.live_gcs_chkfeat(i) {
             return Some(0);
@@ -1003,10 +1046,18 @@ impl State {
                 i.descriptor.identity.revision,
             )
         {
-            return Some(if self.gcs_live_controls.is_some() { 1 } else { gcs::mutation_bound(i, kind, policy) });
+            return Some(if self.gcs_live_controls.is_some() {
+                1
+            } else {
+                gcs::mutation_bound(i, kind, policy)
+            });
         }
         if let Some(context) = self.gcs_stack_context(i) {
-            return Some(gcs::stack_mutation_bound(i, context, self.gcs_live_controls.is_some()));
+            return Some(gcs::stack_mutation_bound(
+                i,
+                context,
+                self.gcs_live_controls.is_some(),
+            ));
         }
         if let Some(policy) = self.gcs_stack
             && let Some(binding) = self.gcs_branch_binding(i)
@@ -1197,7 +1248,9 @@ impl State {
         }
         if self.live_gcs_chkfeat(i) {
             contract(i, &[], &[1])?;
-            let (live, el) = self.live_gcs_context(env)?.expect("selected live GCS controls");
+            let (live, el) = self
+                .live_gcs_context(env)?
+                .expect("selected live GCS controls");
             return Ok(Some(OpaqueResult {
                 outputs: vec![bv(u64::from(live.gcs_enabled(env, el)?), 1)],
                 effects: Some(StateDelta::default()),
@@ -1230,14 +1283,27 @@ impl State {
             return apple_afp_fmul::invoke(env, b, self.apple_afp_fmul_status, i).map(Some);
         }
         if let Some(operation) = apple_afp_minmax::decode(i) {
-            let legacy = self.extensions.get_mut(&(operation.standard_effect().to_owned(), 1));
-            return apple_afp_minmax::invoke(env, b, operation, self.apple_afp_minmax_status, legacy, i)
-                .map(Some);
+            let legacy = self
+                .extensions
+                .get_mut(&(operation.standard_effect().to_owned(), 1));
+            return apple_afp_minmax::invoke(
+                env,
+                b,
+                operation,
+                self.apple_afp_minmax_status,
+                legacy,
+                i,
+            )
+            .map(Some);
         }
-        if let Some(policy) = self.rcw_masks && let Some(access) = rcw_masks::decode(i) {
+        if let Some(policy) = self.rcw_masks
+            && let Some(access) = rcw_masks::decode(i)
+        {
             return rcw_masks::invoke(env, i, access, policy).map(Some);
         }
-        if let Some(policy) = self.pauth && pauth::owns(i) {
+        if let Some(policy) = self.pauth
+            && pauth::owns(i)
+        {
             return policy.invoke(env, i).map(Some);
         }
         if let Some(profile) = self.exception_execution_profile()
@@ -1246,7 +1312,9 @@ impl State {
         {
             return operation.invoke(env, profile, apple, i).map(Some);
         }
-        if let Some(policy) = self.daif && let Some(operation) = daif::Operation::decode(i) {
+        if let Some(policy) = self.daif
+            && let Some(operation) = daif::Operation::decode(i)
+        {
             return operation.invoke(env, policy, i).map(Some);
         }
         if let Some(profile) = self.exception_execution_profile()
@@ -1258,8 +1326,14 @@ impl State {
             && let Some(operation) = self.exception_pe_operation(i)
         {
             return exception_transition::invoke(
-                env, &mut self.hints, self.gcs_live_controls.as_mut(), profile, i, operation,
-            ).map(Some);
+                env,
+                &mut self.hints,
+                self.gcs_live_controls.as_mut(),
+                profile,
+                i,
+                operation,
+            )
+            .map(Some);
         }
         if let Some(access) = gcs::register_access(i)
             && let Some(mut controls) = self.gcs_register_access_controls(access)
@@ -1307,8 +1381,7 @@ impl State {
                 (policy, rvchken) = live.stack(env, el, policy, false)?;
                 check = Some(rvchken);
             }
-            return gcs::invoke_branch(env, i, binding, policy, check, observed)
-                .map(Some);
+            return gcs::invoke_branch(env, i, binding, policy, check, observed).map(Some);
         }
         if let Some(policy) = self.tme
             && let Some(kind) = tme::Kind::from_invocation(i)
@@ -2147,8 +2220,9 @@ impl State {
                         2 => Kind::StoreStatus,
                         _ => Kind::StoreAccdata,
                     };
-                    controls.check(access_kind, ordered).map_err(|error| {
-                        match error {
+                    controls
+                        .check(access_kind, ordered)
+                        .map_err(|error| match error {
                             AccessFault::Undefined => undef(),
                             AccessFault::Trap { target, esr } => {
                                 let name = match target {
@@ -2158,12 +2232,15 @@ impl State {
                                     ExceptionLevel::El0 => unreachable!("LS64 cannot trap to EL0"),
                                 };
                                 EnvironmentError::architectural_fault_with_value(
-                                    FaultKind::new(name, FaultTrigger::Privileged, FaultClass::Fault),
+                                    FaultKind::new(
+                                        name,
+                                        FaultTrigger::Privileged,
+                                        FaultClass::Fault,
+                                    ),
                                     bv(u64::from(esr), 32),
                                 )
                             }
-                        }
-                    })?;
+                        })?;
                 }
                 p.validate()?;
                 return Ok(vec![
@@ -2550,7 +2627,8 @@ impl State {
             let bits = match form {
                 crate::arm64::guest::AtomicForm::Rcw { bits, kind, .. } => {
                     let admitted = self.rcw_masks.map_or(
-                        policy.the && (bits != 128 || policy.d128)
+                        policy.the
+                            && (bits != 128 || policy.d128)
                             && (self.rcw_translation_d128.is_none() || bits == 128),
                         |live| live.permits_descriptor(bits),
                     );
@@ -2594,7 +2672,7 @@ impl State {
                         architectura_core::FaultTrigger::Alignment,
                     ));
                 }
-                if rcw && base % u64::from(bits / 8) != 0 {
+                if rcw && !base.is_multiple_of(u64::from(bits / 8)) {
                     return Err(fault(
                         "aarch64.rcw.alignment",
                         architectura_core::FaultTrigger::Alignment,
@@ -2607,15 +2685,21 @@ impl State {
                         self.rcw_translation_d128.map(at::rcw::Translation::D128)
                     } else {
                         self.rcw_translation.map(at::rcw::Translation::Scalar)
-                    }.ok_or_else(|| EnvironmentError::unsupported(
-                        "AArch64 translated RCW",
-                        "no translation policy for the selected descriptor width",
-                    ))?;
+                    }
+                    .ok_or_else(|| {
+                        EnvironmentError::unsupported(
+                            "AArch64 translated RCW",
+                            "no translation policy for the selected descriptor width",
+                        )
+                    })?;
                     let current_el = match translation.access() {
                         Stage1AccessLevel::El0 => El0,
                         Stage1AccessLevel::El1 { .. } => El1,
                     };
-                    if self.rcw_masks.is_some_and(|masks| masks.current_el != current_el) {
+                    if self
+                        .rcw_masks
+                        .is_some_and(|masks| masks.current_el != current_el)
+                    {
                         return Err(EnvironmentError::unsupported(
                             "AArch64 translated RCW",
                             "requires RCW in the configured EL1&0 regime",
@@ -2623,7 +2707,10 @@ impl State {
                     }
                     translation.translate(env, base, trace)?
                 } else {
-                    (base & p.address_mask, architectura_core::AtomicDomain::FullSystem)
+                    (
+                        base & p.address_mask,
+                        architectura_core::AtomicDomain::FullSystem,
+                    )
                 };
                 let excluded = form.load_barrier_read_excluded(word);
                 let ordering = if word & (1 << 23) != 0 && !excluded {

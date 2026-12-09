@@ -1,9 +1,9 @@
 //! Record ordinary A64 address preparation, access ordering, and writeback.
-use architectura::arm64::decode::{Farm64Decoder, sem_index};
+use architectura::arm64::decode::{sem_index, Farm64Decoder};
 use architectura::arm64::{
-    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS, CpaLevel, CpaPolicy,
+    self,
     guest::{Bindings, FEATURE_NAMES},
-    regmap,
+    regmap, CpaLevel, CpaPolicy, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::aarch64_guest::{MemoryPolicy, State};
 use architectura::reference::aarch64_memory::RangePrefetch;
@@ -412,12 +412,10 @@ fn observe_range_prefetch(enabled: &DecodeContext<NoDecodeState>) {
     for operation in 0..64 {
         let rn = if operation & 1 == 0 { 31 } else { 1 };
         let word = range_word(operation, 2, rn);
-        assert!(
-            range_prefetch(&disabled, &mut empty_env, word)
-                .outcome
-                .events
-                .is_empty()
-        );
+        assert!(range_prefetch(&disabled, &mut empty_env, word)
+            .outcome
+            .events
+            .is_empty());
         for (length, stride, count, reuse_code, reuse) in metadata_cases {
             let signed_22 = |v: i32| (v as u64) & 0x3f_ffff;
             let metadata = (u64::from(reuse_code) << 60)

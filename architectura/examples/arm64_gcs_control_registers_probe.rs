@@ -1,25 +1,26 @@
 //! Decoded GCSCR/GCSCRE0 access, callbacks and physical bank effects.
 use architectura::arm64::{
-    self, A64, ARM64_FEATURE_GCS, ARM64_MANIFEST, ARM64_SEMANTICS,
-    decode::{Farm64Decoder, sem_index},
+    self,
+    decode::{sem_index, Farm64Decoder},
     gcs::{
-        EXLOCK, control_register,
+        control_register,
         control_registers::{Access, AccessControls, ControlFields, Destination},
         exception_link_register,
         exception_registers::{EffectiveNv, WriteControls},
         exception_transition::{self as arch, EntryRequest, StatusPolicy, Vector},
         pointer_registers::{El3Permission, FineGrainedTraps},
-        saved_program_status, stack_pointer,
+        saved_program_status, stack_pointer, EXLOCK,
     },
     ordering::fetch::ContextSynchronization,
     regmap,
     unprivileged::ExceptionLevel::{self, El0, El1, El2, El3},
+    A64, ARM64_FEATURE_GCS, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{exception_transition, gcs, gcs_live, ExtensionBinding, State},
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, OpaqueResult,
     ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
     RegisterEnvironment, StateDelta,
-    aarch64_guest::{ExtensionBinding, State, exception_transition, gcs, gcs_live},
 };
 use architectura_core::{
     AddrSpace, BinaryMode, DecodeContext, Decoder, EnabledFeatures, InsnView, LiftCtx,

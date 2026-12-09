@@ -4,13 +4,18 @@
 //! CalculateBottomPACBit supply the field layout. The existing instruction
 //! programs perform QARMA and combine its result with these fields.
 
+use crate::arm64::unprivileged::ExceptionLevel;
+#[cfg(feature = "arm64-guest")]
 use crate::arm64::{
     bti::BranchTargetException,
-    unprivileged::ExceptionLevel::{self, El0, El1, El2, El3},
+    unprivileged::ExceptionLevel::{El0, El1, El2, El3},
 };
 
+#[cfg(feature = "arm64-guest")]
 const RANGE_BIT: u64 = 1 << 55;
+#[cfg(feature = "arm64-guest")]
 const TOP_BYTE: u64 = 0xff00_0000_0000_0000;
+#[cfg(feature = "arm64-guest")]
 const MTX_TAG: u64 = 0x0f00_0000_0000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +35,7 @@ pub enum Variant {
     FpacCombine,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl Variant {
     pub(crate) const fn xor(self) -> bool {
         !matches!(self, Self::PAuth | Self::Epac)
@@ -46,6 +52,7 @@ pub struct Key {
     pub low: u64,
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum KeySelector {
@@ -56,6 +63,7 @@ pub(crate) enum KeySelector {
     Ga,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl KeySelector {
     const fn address(data: bool, key_b: bool) -> Self {
         match (data, key_b) {
@@ -100,6 +108,7 @@ pub struct Access {
     pub key_enabled: [bool; 4],
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     Undefined,
@@ -108,6 +117,7 @@ pub(crate) enum Fault {
     BranchTarget(BranchTargetException),
 }
 
+#[cfg(feature = "arm64-guest")]
 impl Access {
     pub(crate) fn enabled(self, key: KeySelector) -> Result<bool, Fault> {
         if key != KeySelector::Ga && !self.key_enabled[key as usize] {
@@ -159,6 +169,7 @@ pub struct Range {
     pub mtx: bool,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl Range {
     fn tbi(self, data: bool) -> bool {
         self.tbi && (data || !self.tbid)
@@ -178,6 +189,7 @@ pub enum Regime {
     },
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
     Sign(KeySelector),
@@ -186,6 +198,7 @@ pub(crate) enum Operation {
     Generic,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl Operation {
     pub(crate) const fn key(self) -> Option<KeySelector> {
         match self {
@@ -204,6 +217,7 @@ impl Operation {
     }
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Fields {
     pub extension: u64,
@@ -218,6 +232,7 @@ pub(crate) struct Fields {
     pub faulting_auth: bool,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl Regime {
     fn range(self, upper: bool) -> Range {
         match (self, upper) {
@@ -299,7 +314,11 @@ impl Regime {
             fields.error_bits = (if key.is_b() { 2 } else { 1 }) << shift;
             fields.faulting_auth = variant.faults(combined)
                 && if tbi || mtx {
-                    if lva3 { !va56 } else { bottom < 55 }
+                    if lva3 {
+                        !va56
+                    } else {
+                        bottom < 55
+                    }
                 } else {
                     true
                 };
@@ -308,6 +327,7 @@ impl Regime {
     }
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SecondModifier {
     None,
@@ -319,6 +339,7 @@ pub(crate) enum SecondModifier {
     Operand,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl SecondModifier {
     pub(crate) const fn requires_lr(self) -> bool {
         matches!(self, Self::Pc | Self::PcBefore | Self::Operand)
@@ -329,6 +350,7 @@ impl SecondModifier {
     }
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Form {
     pub operation: Operation,
@@ -341,6 +363,7 @@ pub(crate) struct Form {
     pub load_overlap: bool,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl Form {
     fn new(operation: Operation) -> Self {
         Self {

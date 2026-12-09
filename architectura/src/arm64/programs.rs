@@ -381,8 +381,8 @@ pub use fp_range_round::{FRINT32X, FRINT32Z, FRINT64X, FRINT64Z};
 mod fp_mask_compare {
     include!(concat!(env!("OUT_DIR"), "/arm64/fp_mask_compare.rs"));
 }
-pub use fp_mask_compare::{FACGE, FACGT, FCMEQ, FCMGE, FCMGT, FCMLE, FCMLT};
 pub(crate) use fp_mask_compare::FCMEQ_APPLE_PRSV;
+pub use fp_mask_compare::{FACGE, FACGT, FCMEQ, FCMGE, FCMGT, FCMLE, FCMLT};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod sve_predicate {
     include!(concat!(env!("OUT_DIR"), "/arm64/sve_predicate.rs"));
@@ -423,8 +423,8 @@ pub(crate) mod sve_integer {
 mod fp_minmax {
     include!(concat!(env!("OUT_DIR"), "/arm64/fp_minmax.rs"));
 }
-pub use fp_minmax::{FMAX, FMAXNM, FMIN, FMINNM};
 pub(crate) use fp_minmax::FMAX_APPLE_PRSV;
+pub use fp_minmax::{FMAX, FMAXNM, FMIN, FMINNM};
 pub(crate) use fp_minmax::{FMAX_APPLE_AFP, FMAX_APPLE_AFP_PRSV, FMIN_APPLE_AFP};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod fp_minmax_reduce {
@@ -536,7 +536,7 @@ mod branch_misc {
     include!(concat!(env!("OUT_DIR"), "/arm64/branch_misc.rs"));
 }
 pub use branch_misc::{ADR, ADRP, BL, BLR, BR, RET};
-pub(crate) use branch_misc::{BL_GCS, BLR_GCS, RET_GCS};
+pub(crate) use branch_misc::{BLR_GCS, BL_GCS, RET_GCS};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod system_barriers {
     include!(concat!(env!("OUT_DIR"), "/arm64/system_barriers.rs"));
@@ -544,11 +544,15 @@ mod system_barriers {
 pub use system_barriers::{
     BRK, CLREX, DMB, DSB, HLT, HVC, ISB, MRS, MSR, PRFM, PRFUM, SMC, SVC, UDF,
 };
-pub(crate) use system_barriers::{MRS_GCS_CONTROL, MRS_GCS_POINTER, MSR_GCS_CONTROL, MSR_GCS_EXCEPTION, MSR_GCS_POINTER};
-pub(crate) use system_barriers::{MRS_DAIF, MSR_DAIF, MSR_DAIF_IMMEDIATE};
-pub(crate) use system_barriers::{MRS_STACK_CONTROL, MSR_STACK_CONTROL, MSR_STACK_CONTROL_IMMEDIATE};
-pub(crate) use system_barriers::{MRS_RCW_MASK, MSR_RCW_MASK};
 pub(crate) use system_barriers::{MRS_APPLE_ASPSR, MSR_APPLE_ASPSR};
+pub(crate) use system_barriers::{MRS_DAIF, MSR_DAIF, MSR_DAIF_IMMEDIATE};
+pub(crate) use system_barriers::{
+    MRS_GCS_CONTROL, MRS_GCS_POINTER, MSR_GCS_CONTROL, MSR_GCS_EXCEPTION, MSR_GCS_POINTER,
+};
+pub(crate) use system_barriers::{MRS_RCW_MASK, MSR_RCW_MASK};
+pub(crate) use system_barriers::{
+    MRS_STACK_CONTROL, MSR_STACK_CONTROL, MSR_STACK_CONTROL_IMMEDIATE,
+};
 #[allow(clippy::all, unused_imports, dead_code, non_upper_case_globals)]
 mod apple_afpcr {
     include!(concat!(env!("OUT_DIR"), "/arm64/apple_afpcr.rs"));

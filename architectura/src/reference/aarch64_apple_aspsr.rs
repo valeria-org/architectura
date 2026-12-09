@@ -1,6 +1,6 @@
 //! ASPSR P/A accesses for the measured unguarded Apple M2 profile.
 
-use super::{GuestEnvironment, bv, contract, exception_transition::Profile};
+use super::{bv, contract, exception_transition::Profile, GuestEnvironment};
 use crate::arm64::{
     apple::apflg::{self, Access, Selector},
     gcs::system_access_esr,

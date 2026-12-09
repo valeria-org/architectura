@@ -16,6 +16,8 @@ pub const STACK_SWITCH_MEMORY_CLASS: MemoryAccessClass = MemoryAccessClass::Vend
 pub const BARRIER_WORD: u32 = 0xd503_227f;
 #[cfg(feature = "reference")]
 pub(crate) const BARRIER_BINDING: &str = "aarch64.system.gcsb.binding";
+#[cfg(feature = "reference")]
+pub(crate) const SWITCH_2_BINDING: &str = "aarch64.system.gcsss2.binding";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreKind {
@@ -25,6 +27,7 @@ pub enum StoreKind {
 
 impl StoreKind {
     /// The original whole-instruction callback contract.
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn binding_name(self) -> &'static str {
         match self {
             Self::Current => "aarch64.system.gcsstr.binding",
@@ -32,6 +35,7 @@ impl StoreKind {
         }
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) fn from_binding(name: &str, revision: u32) -> Option<Self> {
         if revision != 0 {
             return None;
@@ -159,7 +163,10 @@ impl Store {
 /// Effective memory type at the translated GCSSS1 address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackMemoryType {
-    Normal { inner_write_back: bool, outer_write_back: bool },
+    Normal {
+        inner_write_back: bool,
+        outer_write_back: bool,
+    },
     Device,
 }
 
@@ -174,15 +181,25 @@ pub struct AtomicStackLocation {
 }
 
 impl AtomicStackLocation {
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn is_write_back_shareable(self) -> bool {
-        matches!(self.memory_type, StackMemoryType::Normal {
-            inner_write_back: true,
-            outer_write_back: true,
-        }) && matches!(self.shareability,
-            architectura_core::AtomicDomain::InnerShareable | architectura_core::AtomicDomain::OuterShareable)
+        matches!(
+            self.memory_type,
+            StackMemoryType::Normal {
+                inner_write_back: true,
+                outer_write_back: true,
+            }
+        ) && matches!(
+            self.shareability,
+            architectura_core::AtomicDomain::InnerShareable
+                | architectura_core::AtomicDomain::OuterShareable
+        )
     }
 
-    pub fn request(self, endian: architectura_core::MemoryEndian) -> architectura_core::MemoryAccessRequest {
+    pub fn request(
+        self,
+        endian: architectura_core::MemoryEndian,
+    ) -> architectura_core::MemoryAccessRequest {
         use architectura_core::{
             AddrSpace, AlignmentUnit, AtomicAccess, AtomicUnit, Atomicity, MayFaultPolicy,
             MemoryAccessRequest, MemoryAlignment, MemoryOrdering,
@@ -191,8 +208,15 @@ impl AtomicStackLocation {
         request.class = STACK_SWITCH_MEMORY_CLASS;
         request.ordering = MemoryOrdering::Relaxed;
         request.may_fault = MayFaultPolicy::MayFault;
-        request.atomicity = Atomicity::Atomic(AtomicAccess::single(AtomicUnit::Access, self.scope, self.shareability));
-        request.alignment = MemoryAlignment::Required { boundary: 8, unit: AlignmentUnit::AddressableUnit };
+        request.atomicity = Atomicity::Atomic(AtomicAccess::single(
+            AtomicUnit::Access,
+            self.scope,
+            self.shareability,
+        ));
+        request.alignment = MemoryAlignment::Required {
+            boundary: 8,
+            unit: AlignmentUnit::AddressableUnit,
+        };
         request
     }
 }
@@ -261,18 +285,20 @@ pub(crate) enum AuthenticatedBranch {
 #[cfg(feature = "arm64-guest")]
 impl AuthenticatedBranch {
     pub(crate) const fn from_word(word: u32) -> Option<Self> {
-        if word & 0xfeff_f800 == 0xd63f_0800
-            && (word & 0x0100_0000 != 0 || word & 31 == 31)
-        {
+        if word & 0xfeff_f800 == 0xd63f_0800 && (word & 0x0100_0000 != 0 || word & 31 == 31) {
             return Some(Self::Call);
         }
         // RETAA/B and RETAA/BSPPCR have the same decoding with Rm=31
         // reserved for the former. Their GCS syndrome is identical.
         if word & 0xffff_fbe0 == 0xd65f_0be0 {
-            return Some(Self::Return { key_b: word & 0x400 != 0 });
+            return Some(Self::Return {
+                key_b: word & 0x400 != 0,
+            });
         }
         if word & 0xffc0_001f == 0x5500_001f {
-            return Some(Self::Return { key_b: word & 0x0020_0000 != 0 });
+            return Some(Self::Return {
+                key_b: word & 0x0020_0000 != 0,
+            });
         }
         None
     }
@@ -322,10 +348,13 @@ pub(crate) fn branch_program(
     if byte_len != 4 || insn.next_address() != pc.wrapping_add(4) {
         return Err(invalid().into());
     }
-    let bytes = insn.encoding().and_then(|encoding| encoding.as_bytes().try_into().ok());
+    let bytes = insn
+        .encoding()
+        .and_then(|encoding| encoding.as_bytes().try_into().ok());
     let word = u32::from_le_bytes(bytes.ok_or_else(invalid)?);
     let branch = BranchInstruction::from_word(word).ok_or_else(invalid)?;
-    let encoding = OperandView::Immediate(DecodedImmediate::try_from_u64(u64::from(word), 32).unwrap());
+    let encoding =
+        OperandView::Immediate(DecodedImmediate::try_from_u64(u64::from(word), 32).unwrap());
     let program = match (mnemonic, branch, insn.operands()) {
         ("BL", BranchInstruction::Bl, [OperandView::Immediate(target)]) => {
             let offset = i64::from(((word << 6) as i32) >> 6) * 4;
@@ -342,12 +371,20 @@ pub(crate) fn branch_program(
         }
         ("BLR", BranchInstruction::Blr(rn), [OperandView::Register(reg)])
         | ("RET", BranchInstruction::Ret(rn), [OperandView::Register(reg)]) => {
-            let cid = if rn == 31 { super::regmap::XZR } else { u32::from(rn) };
+            let cid = if rn == 31 {
+                super::regmap::XZR
+            } else {
+                u32::from(rn)
+            };
             if *reg != super::regmap::gpr(cid, 64) {
                 return Err(invalid().into());
             }
             insn.append_program_operands(arch, profile, &[encoding], limits)?;
-            if mnemonic == "BLR" { &super::programs::BLR_GCS } else { &super::programs::RET_GCS }
+            if mnemonic == "BLR" {
+                &super::programs::BLR_GCS
+            } else {
+                &super::programs::RET_GCS
+            }
         }
         _ => return Err(invalid().into()),
     };
@@ -405,6 +442,7 @@ pub const fn stack_pointer(el: ExceptionLevel) -> architectura_core::RegisterDes
     super::regmap::system(0x684 + el as u32, 64)
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StackKind {
     PushM,
@@ -416,9 +454,10 @@ pub(crate) enum StackKind {
     Switch2,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl StackKind {
     pub(crate) const POP_M_BINDING: &'static str = "aarch64.system.gcspopm.binding";
-    pub(crate) const SWITCH_2_BINDING: &'static str = "aarch64.system.gcsss2.binding";
+    pub(crate) const SWITCH_2_BINDING: &'static str = SWITCH_2_BINDING;
 
     pub(crate) fn from_binding(name: &str, revision: u32) -> Option<Self> {
         match (name, revision) {
@@ -446,12 +485,14 @@ impl StackKind {
     }
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StackInstruction {
     pub(crate) kind: StackKind,
     rt: u8,
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StackFault {
     Undefined,
@@ -461,6 +502,7 @@ pub(crate) enum StackFault {
     DataCheck { target: ExceptionLevel, esr: u32 },
 }
 
+#[cfg(feature = "arm64-guest")]
 impl StackInstruction {
     pub(crate) const fn from_word(word: u32) -> Option<Self> {
         let kind = match word & !31 {
@@ -593,6 +635,7 @@ impl StackInstruction {
     }
 }
 
+#[cfg(feature = "arm64-guest")]
 fn exception_target(controls: StackControls) -> ExceptionLevel {
     use ExceptionLevel::{El0, El1, El2};
     match controls.current_el {

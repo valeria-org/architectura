@@ -123,10 +123,12 @@ impl Access {
     }
 
     /// Only the EL0 execution of this operation consults nTR.
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn uses_el0_ntr(self) -> bool {
         !self.control && matches!(self.bank, Bank::El0) && self.is_read()
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn physical_register(
         self,
         level: ExceptionLevel,
@@ -138,6 +140,7 @@ impl Access {
         }
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn normalize_register_value(self, level: ExceptionLevel, value: u64) -> u64 {
         if self.control {
             super::control_registers::ControlFields::from_raw(level, value).bits()
@@ -163,7 +166,11 @@ impl Access {
     }
 
     pub const fn source_value(self, input: u64) -> u64 {
-        if self.rt() == 31 { 0 } else { input }
+        if self.rt() == 31 {
+            0
+        } else {
+            input
+        }
     }
 
     pub const fn system_access_esr(self) -> u32 {
@@ -280,21 +287,10 @@ pub(crate) fn program(
     }
     let read = mnemonic == "MRS";
     let decoded = match (read, insn.operands()) {
-        (
-            true,
-            [
-                OperandView::Register(register),
-                OperandView::SystemRegister(selector),
-            ],
-        )
-        | (
-            false,
-            [
-                OperandView::SystemRegister(selector),
-                OperandView::Register(register),
-            ],
-        ) if selector.encoding_bits() == 16
-            && Access::decode_selector(selector.encoding() as u16).is_some() =>
+        (true, [OperandView::Register(register), OperandView::SystemRegister(selector)])
+        | (false, [OperandView::SystemRegister(selector), OperandView::Register(register)])
+            if selector.encoding_bits() == 16
+                && Access::decode_selector(selector.encoding() as u16).is_some() =>
         {
             Some((*selector, *register))
         }

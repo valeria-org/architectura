@@ -7,16 +7,16 @@
 //! aborts. This probe expects Arm's pre-TSTART NZCV checkpoint instead.
 use architectura::arm64::{
     ordering::observation::{
+        tme::{CommitInterval, TransactionCause, Verdict},
         ObservationCandidate, ObservationCause, ObservationEdge, ObservationEvent, ObservationId,
         ObservationKind, ObservationLocation, VisibilityViolation,
-        tme::{CommitInterval, TransactionCause, Verdict},
     },
     regmap::gpr,
     release_scope::ProgramPoint,
 };
 use architectura::reference::{
-    ExecutionEvent, ExecutionOutcome,
     aarch64_flat_tme::{CommittedByte, FlatTme, Registers, Step, StepError},
+    ExecutionEvent, ExecutionOutcome,
 };
 use architectura_core::{FaultTrigger, ResourceLimits};
 
@@ -217,13 +217,11 @@ fn nested_commit_and_group() {
 
 fn speculative_nzcv(pe: &mut FlatTme, depth: u8, value: u64) {
     let execution = speculative(pe, MRS_NZCV_X23, depth).expect("NZCV read observation");
-    assert!(
-        execution
-            .state_delta
-            .registers
-            .iter()
-            .any(|write| { write.register == gpr(23, 64) && write.value.low_u64() == value })
-    );
+    assert!(execution
+        .state_delta
+        .registers
+        .iter()
+        .any(|write| { write.register == gpr(23, 64) && write.value.low_u64() == value }));
 }
 
 fn stage_abort_changes(pe: &mut FlatTme, depth: u8) {

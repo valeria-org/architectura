@@ -1,7 +1,7 @@
 //! Apple M2 APFLG fields of the unguarded saved status registers.
 //!
 //! The measured EL1 and EL2 banks and the register encodings are documented in
-//! https://github.com/aurora-silicon/linux/pull/868 and its pinned register header.
+//! <https://github.com/aurora-silicon/linux/pull/868> and its pinned register header.
 
 use crate::arm64::{programs, regmap, unprivileged::ExceptionLevel};
 use architectura_core::{
@@ -32,6 +32,7 @@ pub(crate) enum Selector {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Access {
+    #[cfg_attr(not(feature = "arm64-guest"), allow(dead_code))]
     pub(crate) selector: Selector,
     pub(crate) read: bool,
 }

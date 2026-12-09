@@ -30,6 +30,7 @@ impl Instruction {
         })
     }
 
+    #[cfg(feature = "arm64-guest")]
     pub(crate) const fn exit_name(self) -> &'static str {
         match self {
             Self::Svc(_) => "SVC",
@@ -99,6 +100,7 @@ pub struct Exception {
     pub target: ExceptionLevel,
     pub cause: Cause,
     pub request: EntryRequest,
+    #[cfg_attr(not(feature = "arm64-guest"), allow(dead_code))]
     pub(crate) advance_software_step: bool,
 }
 

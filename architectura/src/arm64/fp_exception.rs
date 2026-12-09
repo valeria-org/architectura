@@ -98,7 +98,10 @@ impl TrapEntry {
         if self.vecitr > 7 || causes & !(CUMULATIVE_MASK as u8) != 0 {
             return Err(TrapEntryError::InvalidSyndromeFields);
         }
-        let esr = (0x2c << 26) | (1 << 25) | (tfv << 23) | (u64::from(self.vecitr) << 8)
+        let esr = (0x2c << 26)
+            | (1 << 25)
+            | (tfv << 23)
+            | (u64::from(self.vecitr) << 8)
             | u64::from(causes);
         Ok((
             target,

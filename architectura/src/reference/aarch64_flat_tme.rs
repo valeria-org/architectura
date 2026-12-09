@@ -12,19 +12,20 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod shared;
 
 use crate::arm64::{
-    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
+    self,
     decode::{
-        ConditionalBranchPredicate, Farm64Decoder, FarmInsn, conditional_branch_metadata, sem_index,
+        conditional_branch_metadata, sem_index, ConditionalBranchPredicate, Farm64Decoder, FarmInsn,
     },
     guest::Bindings,
     regmap,
     tme::{Instruction, Operation, TransactionState},
+    A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use crate::reference::{
-    BitVector, ChoiceEnvironment, EnvironmentError, ExecutionOutcome, FloatingPointEnvironment,
-    FloatingPointRequest, MemoryAccessKind, MemoryEnvironment, OpaqueEnvironment, OpaqueInvocation,
-    OpaqueResult, ReferenceCompletion, ReferenceCompletionError, ReferenceEmitter,
-    ReferenceEmitterConfig, RegisterEnvironment, aarch64_guest::State,
+    aarch64_guest::State, BitVector, ChoiceEnvironment, EnvironmentError, ExecutionOutcome,
+    FloatingPointEnvironment, FloatingPointRequest, MemoryAccessKind, MemoryEnvironment,
+    OpaqueEnvironment, OpaqueInvocation, OpaqueResult, ReferenceCompletion,
+    ReferenceCompletionError, ReferenceEmitter, ReferenceEmitterConfig, RegisterEnvironment,
 };
 use architectura_core::{
     AddrSpace, AddressableUnitWidth, Atomicity, BinaryMode, ChoiceContext, ChoiceSpec,
@@ -60,7 +61,7 @@ const ALIGNMENT: FaultKind = FaultKind::new(
 pub struct Registers {
     pub x: [u64; 31],
     pub sp: u64,
-    /// A64 NZCV system-register layout, bits [31:28].
+    /// A64 NZCV system-register layout, bits `31:28`.
     pub nzcv: u32,
 }
 

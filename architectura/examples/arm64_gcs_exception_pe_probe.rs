@@ -1,30 +1,32 @@
 //! Owned AArch64 PE entry, ERET and ERETAA/B transition checks.
 use architectura::arm64::{
-    self, A64, ARM64_FEATURE_GCS, ARM64_FEATURE_PAUTH_LR, ARM64_MANIFEST, ARM64_SEMANTICS,
+    self,
     apple::apflg::{REG_ASPSR_EL1, REG_ASPSR_EL2},
-    decode::{Farm64Decoder, sem_index},
+    decode::{sem_index, Farm64Decoder},
     gcs::{
-        EXLOCK, exception_link_register,
+        exception_link_register,
         exception_registers::EffectiveNv,
         exception_transition::{
-            self as arch, EntryRequest, Mode, StatusPolicy, Vector,
+            self as arch,
             controls::{ExecutionState, LowerSecurity, Regime},
+            EntryRequest, Mode, StatusPolicy, Vector,
         },
-        saved_program_status,
+        saved_program_status, EXLOCK,
     },
     manifest::ARM64_FEATURE_APPLE_APFLG,
     ordering::fetch::ContextSynchronization,
     regmap,
     unprivileged::ExceptionLevel::{El1, El2, El3},
+    A64, ARM64_FEATURE_GCS, ARM64_FEATURE_PAUTH_LR, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{
+        exception_transition::{AppleApflg, LevelPolicy, Policy, Profile},
+        ExtensionBinding, State,
+    },
     BitVector, ConcreteEnvironment, EnvironmentError, ExecutionEvent, OpaqueResult,
     ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
     ReferenceTraceEvent, RegisterEnvironment, StateDelta,
-    aarch64_guest::{
-        ExtensionBinding, State,
-        exception_transition::{AppleApflg, LevelPolicy, Policy, Profile},
-    },
 };
 use architectura_core::{
     BinaryMode, ControlDestination, ControlTarget, DecodeContext, DecodeFeature, Decoder,

@@ -58,7 +58,6 @@ mod pointer;
 pub mod programs;
 pub mod rcpc;
 pub mod rcw;
-pub mod stack_control;
 pub(crate) mod rcw_masks;
 pub mod regmap;
 pub mod release_acquire;
@@ -79,6 +78,7 @@ pub mod sme_multiply;
 pub mod sme_outer;
 pub mod sme_storage;
 pub mod sme_tile;
+pub mod stack_control;
 pub mod sve;
 pub mod sve_compare;
 pub mod sve_count;
@@ -114,14 +114,14 @@ pub mod vector_state;
 
 pub use manifest::{
     profile_of, A64, ARM64_ARCHITECTURE_PROFILES, ARM64_FEATURE_CFLT, ARM64_FEATURE_CPA,
-    ARM64_FEATURE_FLAGM, ARM64_FEATURE_FLAGM2, ARM64_FEATURE_GCS, ARM64_FEATURE_HINTE, ARM64_FEATURE_LRCPC,
-    ARM64_FEATURE_LRCPC2, ARM64_FEATURE_LRCPC3, ARM64_FEATURE_LSC64B, ARM64_FEATURE_LSCP,
-    ARM64_FEATURE_PAUTH_LR, ARM64_FEATURE_PCDPHINT, ARM64_FEATURE_RPRFM, ARM64_FEATURE_SVE_LRCPC,
-    ARM64_FEATURE_XS,
-    ARM64_MANIFEST, ARM64_PROFILE_BASE, ARM64_PROFILE_BF16, ARM64_PROFILE_COMPLEX,
-    ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT, ARM64_PROFILE_FIXED_WIDTH_SIMD,
-    ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE, ARM64_PROFILE_OTHER_EXTENSION,
-    ARM64_PROFILE_SME, ARM64_PROFILE_SVE, ARM64_PROFILE_UNKNOWN_EXTENSION,
+    ARM64_FEATURE_FLAGM, ARM64_FEATURE_FLAGM2, ARM64_FEATURE_GCS, ARM64_FEATURE_HINTE,
+    ARM64_FEATURE_LRCPC, ARM64_FEATURE_LRCPC2, ARM64_FEATURE_LRCPC3, ARM64_FEATURE_LSC64B,
+    ARM64_FEATURE_LSCP, ARM64_FEATURE_PAUTH_LR, ARM64_FEATURE_PCDPHINT, ARM64_FEATURE_RPRFM,
+    ARM64_FEATURE_SVE_LRCPC, ARM64_FEATURE_XS, ARM64_MANIFEST, ARM64_PROFILE_BASE,
+    ARM64_PROFILE_BF16, ARM64_PROFILE_COMPLEX, ARM64_PROFILE_CRYPTO, ARM64_PROFILE_DOT_PRODUCT,
+    ARM64_PROFILE_FIXED_WIDTH_SIMD, ARM64_PROFILE_FP16, ARM64_PROFILE_FP8, ARM64_PROFILE_LSE,
+    ARM64_PROFILE_OTHER_EXTENSION, ARM64_PROFILE_SME, ARM64_PROFILE_SVE,
+    ARM64_PROFILE_UNKNOWN_EXTENSION,
 };
 pub use pointer::{CpaLevel, CpaPolicy};
 pub use table::ARM64_SEMANTICS;
@@ -166,7 +166,9 @@ pub fn lift_with_limits<E: IrEmitter>(
         let program = programs::program_for("NOP").expect("A64 NOP program");
         return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
     }
-    if let Some(program) = gcs::branch_program(&mut insn, entry.mnemonic, ctx.arch, &ctx.profile, limits)? {
+    if let Some(program) =
+        gcs::branch_program(&mut insn, entry.mnemonic, ctx.arch, &ctx.profile, limits)?
+    {
         return architectura_core::run_program_with_limits(program, ctx, &insn, entry, limits);
     }
 
@@ -2071,8 +2073,12 @@ mod farm64_tests {
     }
 
     fn lift_word_effect(word: u32) -> (String, ActionRecorder, SemanticControl<ValueRef>) {
-        let bytes = word.to_le_bytes();
-        let insn = decode_bytes(&bytes, 0x1000);
+        lift_decoded_effect(decode_word(word))
+    }
+
+    fn lift_decoded_effect(
+        insn: crate::arm64::decode::FarmInsn,
+    ) -> (String, ActionRecorder, SemanticControl<ValueRef>) {
         let idx = sem_index(insn.instruction()).expect("mnemonic in table");
         let entry = lookup(ARM64_SEMANTICS, idx).expect("valid index");
         let name = entry.mnemonic.to_string();
@@ -2216,8 +2222,24 @@ mod farm64_tests {
 
     #[test]
     fn decode_and_lift_link_and_register_branches() {
+        let context = DecodeContext::for_manifest(
+            &ARM64_MANIFEST,
+            A64,
+            EnabledFeatures::empty(),
+            NoDecodeState,
+            &ResourceLimits::STANDARD,
+        )
+        .unwrap();
+        let lift = |word: u32| {
+            let insn = Farm64Decoder
+                .decode(&word.to_le_bytes(), 0x1000, &context)
+                .expect("decodes on the base architecture")
+                .instruction;
+            lift_decoded_effect(insn)
+        };
+
         // BL +8 at 0x1000: farm64 exposes the decoder-resolved absolute label.
-        let (name, rec, effect) = lift_word_effect(0x9400_0002);
+        let (name, rec, effect) = lift(0x9400_0002);
         assert_eq!(name, "BL");
         assert!(rec.actions.iter().any(|action| matches!(
             action,
@@ -2249,7 +2271,7 @@ mod farm64_tests {
         ));
 
         // BLR X3 captures X3 and writes the architectural link register.
-        let (name, rec, effect) = lift_word_effect(0xD63F_0060);
+        let (name, rec, effect) = lift(0xD63F_0060);
         assert_eq!(name, "BLR");
         assert!(rec.actions.iter().any(
             |action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::LR)
@@ -2273,7 +2295,7 @@ mod farm64_tests {
         ));
 
         // BR X3 carries no link write.
-        let (name, rec, effect) = lift_word_effect(0xD61F_0060);
+        let (name, rec, effect) = lift(0xD61F_0060);
         assert_eq!(name, "BR");
         assert!(!rec.actions.iter().any(
             |action| matches!(action, SemanticAction::WriteReg { reg, .. } if reg.id.cid == regmap::LR)
@@ -2285,7 +2307,7 @@ mod farm64_tests {
         ));
 
         // The default RET encoding elides X30; an explicit register remains exact.
-        let (name, _, effect) = lift_word_effect(0xD65F_03C0);
+        let (name, _, effect) = lift(0xD65F_03C0);
         assert_eq!(name, "RET");
         assert_eq!(effect.kind(), ControlTransferKind::Return);
         assert!(matches!(
@@ -2293,7 +2315,7 @@ mod farm64_tests {
             ControlDestination::Target(ControlTarget::Indirect(ValueRef::Reg(id)))
                 if id.id.cid == regmap::LR
         ));
-        let (name, _, effect) = lift_word_effect(0xD65F_0220);
+        let (name, _, effect) = lift(0xD65F_0220);
         assert_eq!(name, "RET");
         assert_eq!(effect.kind(), ControlTransferKind::Return);
         assert!(matches!(

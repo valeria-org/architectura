@@ -1,19 +1,19 @@
 //! Exercise the opt-in AArch64 GXF reference adapter through decoded instructions.
 
 use architectura::arm64::{
-    self, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
+    self,
     apple::gxf::{self, Bank, ControlUpdate, EntryResolution, ExecutionState, Level, SavedState},
-    decode::{Farm64Decoder, sem_index},
+    decode::{sem_index, Farm64Decoder},
     guest::Bindings,
-    regmap,
+    regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::reference::{
+    aarch64_guest::{
+        gxf::{Context, Policy, RegisterUpdate},
+        ExtensionBinding, GuestEnvironment, State,
+    },
     BitVector, ConcreteEnvironment, EnvironmentError, OpaqueInvocation, OpaqueResult,
     ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig, ReferenceExecution,
-    aarch64_guest::{
-        ExtensionBinding, GuestEnvironment, State,
-        gxf::{Context, Policy, RegisterUpdate},
-    },
 };
 use architectura_core::{
     BinaryMode, ControlDestination, ControlTarget, DecodeContext, Decoder, EnabledFeatures,

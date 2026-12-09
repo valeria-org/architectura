@@ -7,11 +7,11 @@
 
 use architectura_core::MemoryEndian;
 
-#[path = "aarch64_stage2.rs"]
-pub mod stage2;
 #[cfg(feature = "arm64-guest")]
 #[path = "aarch64_walk_d128.rs"]
 pub mod d128;
+#[path = "aarch64_stage2.rs"]
+pub mod stage2;
 
 const DESCRIPTOR_ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
 #[cfg(feature = "arm64-guest")]
@@ -226,9 +226,14 @@ pub struct Stage1WalkTrace {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage1PhysicalSpace {
+    #[cfg(feature = "arm64-guest")]
     Secure,
     NonSecure,
 }
+
+#[cfg(feature = "arm64-guest")]
+type Stage1RcwOutcome =
+    Result<(Stage1Translation, Stage1PhysicalSpace), RcwWalkError<Stage1WalkError>>;
 
 struct Stage1Leaf {
     translation: Stage1Translation,
@@ -386,10 +391,7 @@ impl Stage1Walk {
         level: Stage1AccessLevel,
         initial_space: Stage1PhysicalSpace,
         read_descriptor: impl FnMut(u64, Stage1PhysicalSpace) -> Option<(u64, [u8; 8])>,
-    ) -> (
-        Vec<Stage1DescriptorRead>,
-        Result<(Stage1Translation, Stage1PhysicalSpace), RcwWalkError<Stage1WalkError>>,
-    ) {
+    ) -> (Vec<Stage1DescriptorRead>, Stage1RcwOutcome) {
         let mut reads = Vec::new();
         let outcome = self
             .walk(virtual_address, initial_space, read_descriptor, &mut reads)

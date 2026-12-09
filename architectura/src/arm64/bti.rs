@@ -64,12 +64,14 @@ pub enum InstructionBody {
     Undefined,
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Retirement {
     Set(BranchType),
     Preserve,
 }
 
+#[cfg(feature = "arm64-guest")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Instruction {
     Bti(u8),
@@ -83,6 +85,7 @@ pub(crate) enum Instruction {
     Other,
 }
 
+#[cfg(feature = "arm64-guest")]
 impl Instruction {
     pub(crate) fn from_word(word: u32) -> Self {
         if word & !0xc0 == 0xd503_241f {
@@ -219,6 +222,7 @@ impl Instruction {
     }
 }
 
+#[cfg(feature = "arm64-guest")]
 fn pac_compatible(
     branch_type: BranchType,
     controls: LandingControls,
