@@ -5,6 +5,12 @@ All notable changes to Architectura will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **APX extended EVEX instructions (`architectura::x86`):** Existing EVEX (AVX-512, AVX10, FP16) instructions now decode with the Intel APX GPR extensions: EVEX.R4 for a GPR in ModRM.reg, EVEX.B4 for a GPR in ModRM.rm or the base, and EVEX.X4 (`~EVEX.U`) for the index. These encodings previously lifted as `#UD`. EVEX.U clear with a register ModRM.rm remains `#UD`; unused B4 and X4 bits are ignored, as the APX specification states.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
