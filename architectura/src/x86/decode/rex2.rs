@@ -29,6 +29,26 @@ pub(super) struct Rex2 {
 }
 
 impl Rex2 {
+    /// The same operand projection for an EVEX instruction extended by APX
+    /// (rev. 9 §3.1.2.3.3): `r4`, `x4` and `b4` are the decoded (logical)
+    /// EVEX.R4, EVEX.X4 = ~EVEX.U and EVEX.B4 bits of a GPR operand.
+    pub(super) const fn evex(
+        r4: bool,
+        x4: bool,
+        b4: bool,
+        address_bits: u16,
+        sib: Option<u8>,
+    ) -> Self {
+        let payload =
+            (if r4 { R4 } else { 0 }) | (if x4 { X4 } else { 0 }) | (if b4 { B4 } else { 0 });
+        Self {
+            payload,
+            address_bits,
+            sib,
+            xchg_accumulator: false,
+        }
+    }
+
     pub(super) const fn address_bits(self) -> u16 {
         self.address_bits
     }
@@ -72,7 +92,10 @@ impl Rex2 {
             {
                 memory.base = memory.base.map(|base| self.register(base, B4));
                 if let Some((index, _)) = memory.index.as_mut() {
-                    *index = self.register(*index, X4);
+                    // A VSIB index is a vector register; X4 extends only GPRs.
+                    if index.id.cid < 16 {
+                        *index = self.register(*index, X4);
+                    }
                 } else if let Some(sib) = self.sib.filter(|_| self.payload & X4 != 0) {
                     // Iced drops raw index 4 when its low extension is zero.
                     memory.index = Some((regmap::gpr(20, self.address_bits), 1 << (sib >> 6)));

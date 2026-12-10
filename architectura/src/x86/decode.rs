@@ -45,6 +45,7 @@ mod apx_cmpccxadd;
 mod apx_conditional;
 mod apx_kmov;
 mod apx_memory;
+mod evex_egpr;
 mod msr;
 mod rex2;
 use apx_alu::{AluForm, AluInsn};
@@ -1348,6 +1349,18 @@ fn decode_with_options(
     {
         return insn.map(DecodeOutcome::unchanged);
     }
+    decode_iced(bytes, address, context, options, bitness)
+}
+
+/// The iced-backed decoder without the supplemental (APX and MSR) encodings,
+/// which also decodes the canonical form an extended encoding overlays.
+fn decode_iced(
+    bytes: &[u8],
+    address: u64,
+    context: &DecodeContext<NoDecodeState>,
+    options: u32,
+    bitness: u32,
+) -> Result<DecodeOutcome<IcedInsn, NoDecodeState>, DecoderFailure> {
     // iced makes even ordinary MPX instructions reserved NOPs by default.
     // Select the MPX encoding map for the baseline, and preserve explicit
     // decoder personalities, including AMD and FORCE_RESERVED_NOP.
@@ -1505,7 +1518,8 @@ fn decode_supplemental(
             .or_else(|| apx_amx::decode(bytes, address, features, prefixes, rest))
             .or_else(|| apx_cmpccxadd::decode(bytes, address, features, prefixes, rest))
             .or_else(|| apx_kmov::decode(bytes, address, features, prefixes, rest))
-            .or_else(|| msr::decode(bytes, address, features, prefixes, rest)),
+            .or_else(|| msr::decode(bytes, address, features, prefixes, rest))
+            .or_else(|| evex_egpr::decode(bytes, address, context, options, prefixes, rest)),
         _ => None,
     }
 }
@@ -3709,6 +3723,165 @@ mod tests {
             &ResourceLimits::STANDARD,
         )
         .unwrap()
+    }
+
+    /// The GPR an operand names (register or memory base/index), for the
+    /// APX EVEX tests: `Reg(cid)`, `Base(cid)`, `Index(cid)`.
+    #[derive(Debug, PartialEq)]
+    enum Gpr {
+        Reg(u32),
+        Base(u32),
+        Index(u32),
+    }
+
+    fn gprs(instruction: &IcedInsn) -> Vec<Gpr> {
+        let mut out = Vec::new();
+        for index in 0..instruction.operand_count() {
+            match instruction.operand(index) {
+                OperandView::Register(register) if register.id.cid < 32 => {
+                    out.push(Gpr::Reg(register.id.cid));
+                }
+                OperandView::Memory(memory) => {
+                    out.extend(memory.base.map(|base| Gpr::Base(base.id.cid)));
+                    out.extend(
+                        memory
+                            .index
+                            .filter(|(index, _)| index.id.cid < 32)
+                            .map(|(index, _)| Gpr::Index(index.id.cid)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Intel APX rev. 7 §3.1.2.3.3, Table 3.3: existing EVEX instructions reach
+    /// r16-r31 through EVEX.R4 (ModRM.reg GPR), EVEX.B4 (ModRM.rm GPR and base)
+    /// and EVEX.X4 = ~EVEX.U (index). Encodings from GNU as 2.46; the operands
+    /// match Intel SDE 10.13 executing them.
+    #[test]
+    fn apx_extended_evex_instructions_address_upper_gprs() {
+        use Gpr::{Base, Index, Reg};
+        let decoder = IcedX86Decoder;
+        let cases: [(&[u8], Mnemonic, Vec<Gpr>); 10] = [
+            // vmovdqu64 zmm1, [r17 + r18*2]
+            (
+                &[0x62, 0xf9, 0xfa, 0x48, 0x6f, 0x0c, 0x51],
+                Mnemonic::Vmovdqu64,
+                vec![Base(17), Index(18)],
+            ),
+            // vmovdqu64 zmm1, [rax + r20*1]: SIB index 100 extended by X4 alone
+            (
+                &[0x62, 0xf1, 0xfa, 0x48, 0x6f, 0x0c, 0x20],
+                Mnemonic::Vmovdqu64,
+                vec![Base(0), Index(20)],
+            ),
+            // vpbroadcastq zmm3, r30
+            (
+                &[0x62, 0xda, 0xfd, 0x48, 0x7c, 0xde],
+                Mnemonic::Vpbroadcastq,
+                vec![Reg(30)],
+            ),
+            // vcvttsd2si r20, xmm1
+            (
+                &[0x62, 0xe1, 0xff, 0x08, 0x2c, 0xe1],
+                Mnemonic::Vcvttsd2si,
+                vec![Reg(20)],
+            ),
+            // vpextrq r21, xmm2, 1
+            (
+                &[0x62, 0xfb, 0xfd, 0x08, 0x16, 0xd5, 0x01],
+                Mnemonic::Vpextrq,
+                vec![Reg(21)],
+            ),
+            // vpgatherdd zmm1{k1}, [r20 + zmm2*4]: X4 never extends a VSIB index
+            (
+                &[0x62, 0xfa, 0x79, 0x49, 0x90, 0x0c, 0x94],
+                Mnemonic::Vpgatherdd,
+                vec![Base(20)],
+            ),
+            // vpaddd zmm17, zmm2, [r19]: R' still selects zmm17
+            (
+                &[0x62, 0xe9, 0x6d, 0x48, 0xfe, 0x0b],
+                Mnemonic::Vpaddd,
+                vec![Base(19)],
+            ),
+            // vmovd [r28 + 8], xmm5
+            (
+                &[0x62, 0xd9, 0x7d, 0x08, 0x7e, 0x6c, 0x24, 0x02],
+                Mnemonic::Vmovd,
+                vec![Base(28)],
+            ),
+            // vpsubd zmm19, zmm0, [r11 + 0x24]: X4 without an index is ignored
+            (
+                &[0x62, 0x81, 0x79, 0x48, 0xfa, 0x9b, 0x24, 0, 0, 0],
+                Mnemonic::Vpsubd,
+                vec![Base(11)],
+            ),
+            // vpaddd zmm1, zmm2, zmm3: B4 with a vector ModRM.rm is ignored
+            (
+                &[0x62, 0xf9, 0x6d, 0x48, 0xfe, 0xcb],
+                Mnemonic::Vpaddd,
+                vec![],
+            ),
+        ];
+        for (bytes, mnemonic, expected) in cases {
+            let instruction = decoder
+                .decode(bytes, 0x1000, &context())
+                .unwrap()
+                .instruction;
+            assert_eq!(instruction.mnemonic(), mnemonic, "{bytes:02x?}");
+            assert_eq!(instruction.byte_len(), bytes.len(), "{bytes:02x?}");
+            assert_eq!(gprs(&instruction), expected, "{bytes:02x?}");
+        }
+        // R' on a vector ModRM.reg keeps its pre-APX meaning.
+        let vpaddd = decoder
+            .decode(&[0x62, 0xe9, 0x6d, 0x48, 0xfe, 0x0b], 0x1000, &context())
+            .unwrap()
+            .instruction;
+        let OperandView::Register(destination) = vpaddd.operand(0) else {
+            panic!("VPADDD must expose its vector destination")
+        };
+        assert_eq!(destination.id.cid, crate::x86::regmap::VEC_BASE + 17);
+    }
+
+    /// Extended EVEX encodings that stay `#UD`: APX disabled, or U clear with a
+    /// register ModRM.rm, where X4 is undefined.
+    #[test]
+    fn apx_extended_evex_rejects_undefined_or_disabled_extensions() {
+        let decoder = IcedX86Decoder;
+        for bytes in [
+            // vpaddd zmm1, zmm2, zmm3 with EVEX.U = 0
+            &[0x62, 0xf1, 0x69, 0x48, 0xfe, 0xcb][..],
+            // vpbroadcastq zmm3, r30 with EVEX.U = 0
+            &[0x62, 0xda, 0xf9, 0x48, 0x7c, 0xde][..],
+        ] {
+            let instruction = decoder
+                .decode(bytes, 0x1000, &context())
+                .unwrap()
+                .instruction;
+            assert!(instruction.is_undefined_opcode(), "{bytes:02x?}");
+        }
+        let without_apx = DecodeContext::for_manifest(
+            &crate::x86::X86_MANIFEST,
+            crate::x86::LONG64,
+            EnabledFeatures::try_from_iter(
+                (0..crate::x86::X86_MANIFEST.extensions.len())
+                    .map(|id| architectura_core::DecodeFeature(u16::try_from(id).unwrap()))
+                    .filter(|&feature| feature != crate::x86::manifest::X86_FEATURE_APX_F),
+                &ResourceLimits::STANDARD,
+            )
+            .unwrap(),
+            NoDecodeState,
+            &ResourceLimits::STANDARD,
+        )
+        .unwrap();
+        let instruction = decoder
+            .decode(&[0x62, 0xda, 0xfd, 0x48, 0x7c, 0xde], 0x1000, &without_apx)
+            .unwrap()
+            .instruction;
+        assert!(instruction.is_undefined_opcode());
     }
 
     #[test]
