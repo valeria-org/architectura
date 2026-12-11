@@ -939,7 +939,7 @@ pub unsafe extern "C" fn archsem_machine_bind_arm64_chkfeat(
     })
 }
 
-/// Select the researched M1..M4 AMX value model and the machine's byte memory.
+/// Select the M1..M5 AMX value model and the machine's byte memory.
 /// AMX remains disabled until SET executes. GXF uses a separate guest handler.
 /// # Safety
 /// `handle` must be live; `error` must be null or writable.
@@ -959,7 +959,8 @@ pub unsafe extern "C" fn archsem_machine_bind_apple_amx(
             2 => architectura::arm64::apple::Generation::M2,
             3 => architectura::arm64::apple::Generation::M3,
             4 => architectura::arm64::apple::Generation::M4,
-            _ => return Err(invalid("AMX generation must be 1..4")),
+            5 => architectura::arm64::apple::Generation::M5,
+            _ => return Err(invalid("AMX generation must be 1..5")),
         };
         handle.machine.apple_amx = Some((
             generation,

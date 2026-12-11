@@ -6,6 +6,51 @@ use std::ptr;
 use archsem::abi;
 use archsem::*;
 
+#[test]
+fn apple_amx_generation_five_genlut_and_lookup_use_bound_state() {
+    let bind = |m: &Machine, generation| unsafe {
+        archsem_machine_bind_apple_amx(m.raw, generation, ptr::null_mut())
+    };
+    let validation = Machine::new(abi::ARCH_AARCH64, 0);
+    for generation in 1..=5 {
+        assert_eq!(bind(&validation, generation), abi::STATUS_OK);
+    }
+    for generation in [0, 6] {
+        assert_eq!(bind(&validation, generation), abi::STATUS_INVALID_ARGUMENT);
+    }
+    for generation in [4, 5] {
+        let m = Machine::new(abi::ARCH_AARCH64, 0);
+        unsafe { archsem_machine_set_opaque_handler(m.raw, None, ptr::null_mut()) };
+        assert_eq!(bind(&m, generation), abi::STATUS_OK);
+        let mut pc = 0x1000;
+        let mut execute = |word: u32, x0| {
+            m.set("x0", x0);
+            m.load(pc, &word.to_le_bytes());
+            let outcome = m.step();
+            assert_eq!(outcome.exit, abi::EXIT_NEXT, "{word:#x}: {outcome:?}");
+            pc += 4;
+            assert_eq!(m.pc(), pc);
+        };
+        m.write(0x4000, &[0x5a; 64]);
+        let table: Vec<_> = (42_u32..58).flat_map(u32::to_le_bytes).collect();
+        m.write(0x4100, &table);
+        execute(0x0020_1220, 0); // SET zeroes the AMX state.
+        execute(0x0020_1000, (2 << 56) | 0x4000); // LDX X2
+        execute(0x0020_1020, (3 << 56) | 0x4100); // LDY Y3
+        execute(0x0020_12c0, 0x3860_0000_0020_0000); // generate I32, X0/Y3 -> X2
+        execute(0x0020_1040, (2 << 56) | 0x4200); // STX X2
+        let mut generated = [0x5a; 64];
+        if generation == 4 {
+            generated.fill(0);
+            generated[..8].fill(0xff);
+        }
+        assert_eq!(m.read(0x4200, 64), generated, "generation {generation}");
+        execute(0x0020_12c0, 0x3960_0000_0020_0000); // lookup U4 -> U32, X0/Y3 -> X2
+        execute(0x0020_1040, (2 << 56) | 0x4200);
+        assert_eq!(m.read(0x4200, 64), 42_u32.to_le_bytes().repeat(16));
+    }
+}
+
 struct Lifter(*mut LifterHandle);
 
 impl Lifter {
