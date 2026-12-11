@@ -3,147 +3,173 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Architectura Bytecode Explorer</title>
+  <title>Architectura — Valeria</title>
+  <meta name="theme-color" content="#0f1011" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap"
+    rel="stylesheet"
+  />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand-mark" aria-hidden="true">λ</div>
-      <div>
-        <h1 class="brand-title">Architectura Bytecode Explorer</h1>
-        <p class="brand-subtitle">Interactive WebAssembly lifter, simplifier, and bit-level semantic analyzer</p>
+  <div class="surface-grain" aria-hidden="true"></div>
+
+  <!-- Bar 1: Minimal Valeria Top Bar (44px) -->
+  <header class="site-header">
+    <div class="nav-inner">
+      <div class="nav-left">
+        <a href="https://valeria.re" target="_blank" rel="noopener noreferrer" class="brand" aria-label="Valeria">
+          <svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M2.5 4H7.2L12 15.6L16.8 4H21.5L13.9 21H10.1L2.5 4Z" fill="#ededee" />
+            <path d="M9.1 4H14.9L12 11.1L9.1 4Z" fill="#ededee" fill-opacity="0.34" />
+          </svg>
+          <span class="brand-name">Valeria</span>
+        </a>
+        <span class="brand-sep" aria-hidden="true">/</span>
+        <span class="brand-product">Architectura</span>
       </div>
-    </div>
-    <div class="topbar-actions">
-      <span id="wasm-status" class="status-badge status-loading">Loading Wasm…</span>
-      <button id="share-btn" class="btn btn-secondary" type="button" title="Copy permalink with current architecture, base address, and bytecode">
-        Share Link
-      </button>
-      <a class="btn btn-ghost" href="./book/index.html" target="_blank" rel="noopener">Documentation Book</a>
-      <a class="btn btn-ghost" href="https://github.com/valeria-org/architectura" target="_blank" rel="noopener">GitHub</a>
+
+      <!-- Flat inline ISA & Preset pickers (no boxes, no eyebrows) -->
+      <div class="nav-pickers">
+        <select id="arch-select" class="nav-select nav-select-isa" aria-label="Target architecture">
+          <option value="x86_64">x86-64</option>
+          <option value="x86_32">x86-32</option>
+          <option value="x86_16">x86-16</option>
+          <option value="aarch64">AArch64</option>
+          <option value="evm">EVM</option>
+          <option value="wasm">WebAssembly</option>
+        </select>
+        <span class="hairline-v" aria-hidden="true"></span>
+        <select id="preset-select" class="nav-select nav-select-preset" aria-label="Example sequence"></select>
+      </div>
+
+      <div class="nav-right">
+        <span id="wasm-status" class="wasm-indicator status-loading" title="Browser Rust/WebAssembly lifter">
+          <i class="status-dot" aria-hidden="true"></i>
+          <span class="wasm-status-text">Loading</span>
+        </span>
+        <nav class="nav-links" aria-label="Links">
+          <button id="share-btn" class="nav-action" type="button" title="Copy permalink">Share</button>
+          <a href="./book/index.html" target="_blank" rel="noopener noreferrer">Docs &#8599;</a>
+          <a href="https://github.com/valeria-org/architectura" target="_blank" rel="noopener noreferrer">GitHub &#8599;</a>
+        </nav>
+      </div>
     </div>
   </header>
 
-  <main class="workspace">
-    <aside class="input-panel card">
-      <div class="panel-header">
-        <h2>Bytecode Input</h2>
-        <span class="hint">Live-lifts on edit</span>
-      </div>
-
-      <div class="field-grid">
-        <label class="field">
-          <span>Architecture</span>
-          <select id="arch-select">
-            <option value="x86_64">x86-64 (LONG64)</option>
-            <option value="x86_32">x86-32 (PROT32)</option>
-            <option value="x86_16">x86-16 (REAL16)</option>
-            <option value="aarch64">AArch64 (A64)</option>
-            <option value="evm">EVM (Osaka CFG)</option>
-            <option value="wasm">WebAssembly (Module / Body)</option>
-          </select>
-        </label>
-
-        <label class="field">
-          <span>Base Address</span>
-          <input id="base-input" type="text" value="0x401000" spellcheck="false" autocomplete="off" />
-        </label>
-      </div>
-
-      <label class="field">
-        <span>Curated Presets</span>
-        <select id="preset-select"></select>
-      </label>
-
-      <label class="field field-grow">
-        <div class="field-label-row">
-          <span>Hex Bytecode</span>
-          <span id="byte-counter" class="mono muted">0 bytes</span>
+  <!-- Full-bleed Edge-to-Edge Workbench -->
+  <main class="workbench">
+    <!-- Left Rail: Disassembly + Compact Bytecode / Initial State -->
+    <aside class="rail">
+      <section class="rail-section rail-sequence">
+        <div class="rail-header">
+          <span class="rail-title">Disassembly <span id="insn-count-badge" class="mono muted">0</span></span>
+          <span id="target-mode-badge" class="mono rail-meta">—</span>
         </div>
-        <textarea
-          id="hex-input"
-          spellcheck="false"
-          autocomplete="off"
-          placeholder="Enter hex bytes (supports spaces, newlines, 0x prefixes, # or // comments)…"
-        ></textarea>
-      </label>
 
-      <div class="input-actions">
-        <button id="analyze-btn" class="btn btn-primary" type="button">Lift &amp; Analyze</button>
-        <button id="clear-btn" class="btn btn-ghost" type="button">Clear</button>
-      </div>
+        <div id="preset-desc" class="preset-caption hidden"></div>
+        <div id="error-banner" class="notice notice-error hidden" role="alert"></div>
+        <div id="note-banner" class="notice notice-info hidden"></div>
 
-      <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
-      <div id="note-banner" class="banner banner-info hidden"></div>
+        <div id="instruction-list" class="disasm-list" role="listbox" aria-label="Decoded instructions"></div>
+      </section>
 
-      <div class="stream-list-section">
-        <div class="panel-header">
-          <h3>Decoded Instructions</h3>
-          <span id="insn-count-badge" class="pill">0</span>
+      <section class="rail-section rail-inputs">
+        <div class="rail-tabs" role="tablist" aria-label="Program and initial state">
+          <button type="button" class="rail-tab active" data-rail-tab="bytecode" role="tab" aria-selected="true">
+            Bytecode <span id="byte-counter" class="mono muted">0 B</span>
+          </button>
+          <button type="button" class="rail-tab" data-rail-tab="state" role="tab" aria-selected="false">
+            Initial state <span id="state-count-badge" class="mono muted">0</span>
+          </button>
         </div>
-        <div id="instruction-list" class="instruction-list"></div>
-      </div>
+
+        <div id="rail-pane-bytecode" class="rail-pane active">
+          <div class="input-row-inline">
+            <label class="field-inline">
+              <span>Base</span>
+              <input id="base-input" type="text" value="0x401000" spellcheck="false" autocomplete="off" />
+            </label>
+            <div class="input-btn-pair">
+              <button id="analyze-btn" class="btn-solid btn-xs" type="button" title="Lift, simplify & execute (Ctrl+Enter)">Run</button>
+              <button id="clear-btn" class="btn-ghost btn-xs" type="button">Clear</button>
+            </div>
+          </div>
+
+          <textarea
+            id="hex-input"
+            spellcheck="false"
+            autocomplete="off"
+            aria-label="Hex bytecode"
+            placeholder="Hex bytes (spaces, 0x, # or // comments)…"
+          ></textarea>
+        </div>
+
+        <div id="rail-pane-state" class="rail-pane">
+          <div id="init-editor" class="init-editor-body"></div>
+        </div>
+      </section>
     </aside>
 
-    <section class="inspector-column">
-      <div class="summary-strip" id="summary-strip">
-        <div class="kpi card">
-          <span class="kpi-label">Mode / Target</span>
-          <strong class="kpi-value" id="kpi-mode">—</strong>
-        </div>
-        <div class="kpi card">
-          <span class="kpi-label">Lifted Instructions</span>
-          <strong class="kpi-value" id="kpi-lifted">—</strong>
-        </div>
-        <div class="kpi card">
-          <span class="kpi-label">RTL Nodes (Raw → Simp)</span>
-          <strong class="kpi-value" id="kpi-nodes">—</strong>
-        </div>
-        <div class="kpi card">
-          <span class="kpi-label">Simplifier Rules Fired</span>
-          <strong class="kpi-value" id="kpi-rules">—</strong>
-        </div>
-      </div>
-
-      <div id="cfg-strip" class="card cfg-strip hidden">
-        <div class="panel-header">
-          <h3>Recovered CFG Blocks</h3>
-          <span id="cfg-block-count" class="pill">0</span>
-        </div>
-        <div id="cfg-blocks" class="cfg-blocks"></div>
-      </div>
-
-      <div id="inspector-empty" class="card empty-state">
-        <p>Select or enter bytecode on the left to inspect lifted RTL, simplification rewrites, known bits, demanded bits, register bit effects, semantic fidelity, and underlying <code>SemProgram</code> micro-ops.</p>
-      </div>
-
-      <div id="inspector-panel" class="card inspector-panel hidden">
-        <div class="insn-banner" id="insn-banner"></div>
-
-        <nav class="tabs" role="tablist" aria-label="Inspection views">
-          <button class="tab active" data-tab="ir" role="tab" aria-selected="true" type="button">
-            Lifted IR (Simplified vs Raw)
-          </button>
-          <button class="tab" data-tab="known" role="tab" aria-selected="false" type="button">
-            Known Bits &amp; Ranges
-          </button>
-          <button class="tab" data-tab="demand" role="tab" aria-selected="false" type="button">
-            Demanded Bits &amp; Register Effects
-          </button>
-          <button class="tab" data-tab="fidelity" role="tab" aria-selected="false" type="button">
-            Fidelity, Effects &amp; SemProgram
-          </button>
+    <!-- Main Stage Column: Single Unified Sub-bar + Edge-to-Edge Canvas + Flat Debugger Dock -->
+    <section class="stage-column">
+      <!-- Bar 2: Single Unified View + Pipeline + Scope Sub-bar (38px) -->
+      <div class="stage-bar">
+        <nav class="view-tabs" role="tablist" aria-label="Semantic views">
+          <button class="view-tab active" data-tab="storyboard" role="tab" aria-selected="true" type="button">Storyboard</button>
+          <button class="view-tab" data-tab="flow" role="tab" aria-selected="false" type="button">Flow Graph</button>
+          <button class="view-tab" data-tab="matrix" role="tab" aria-selected="false" type="button">Spec &amp; Matrix</button>
+          <button class="view-tab" data-tab="microarch" role="tab" aria-selected="false" type="button">Bit-Level RTL</button>
         </nav>
 
-        <div id="tab-ir" class="tab-content active" role="tabpanel"></div>
-        <div id="tab-known" class="tab-content" role="tabpanel"></div>
-        <div id="tab-demand" class="tab-content" role="tabpanel"></div>
-        <div id="tab-fidelity" class="tab-content" role="tabpanel"></div>
+        <span class="hairline-v" aria-hidden="true"></span>
+
+        <!-- Inline 4-stage simplification pipeline (flat typographic steps) -->
+        <div id="pipeline-bar" class="pipeline-inline hidden">
+          <div class="pipeline-rail" id="stage-buttons" role="tablist" aria-label="Simplification stages"></div>
+          <div id="stage-desc-bar" class="pipeline-delta mono"></div>
+        </div>
+
+        <div class="stage-controls">
+          <span class="hairline-v" aria-hidden="true"></span>
+          <div class="scope-switch" role="group" aria-label="Scope">
+            <button type="button" id="scope-seq-btn" class="text-toggle active" data-scope="sequence">Sequence</button>
+            <span class="slash">/</span>
+            <button type="button" id="scope-single-btn" class="text-toggle" data-scope="single">I0</button>
+          </div>
+          <span class="hairline-v" aria-hidden="true"></span>
+          <select id="exit-liveness-select" class="flat-select" title="Exit liveness & fault-boundary register observation for DCE" aria-label="Dead-code elimination policy">
+            <option value="ignore_flags">Flags dead (strict)</option>
+            <option value="ignore_flags_no_fault">Flags dead (unobs. faults)</option>
+            <option value="all_written">Keep all written</option>
+          </select>
+          <label class="inline-check" title="Show eliminated dead flags and writes struck through">
+            <input type="checkbox" id="show-removed-toggle" checked />
+            <span>Removed</span>
+          </label>
+        </div>
       </div>
+
+      <!-- Edge-to-Edge Scrollable View Area -->
+      <div class="canvas-scroll" id="canvas-scroll">
+        <div id="inspector-empty" class="empty-state">
+          <p class="empty-title">No bytecode loaded</p>
+          <p class="empty-sub">Select an example in the top bar or enter hex bytes in the left rail.</p>
+        </div>
+
+        <div id="inspector-panel" class="inspector-surface hidden">
+          <div id="view-stage" class="view-stage"></div>
+        </div>
+      </div>
+
+      <!-- Bottom Concrete Execution Debugger Dock (Flat Tabular) -->
+      <section id="stepper-panel" class="sandbox-dock hidden" aria-label="Execution sandbox"></section>
     </section>
   </main>
 
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script type="module" src="app.js"></script>
 </body>
 </html>

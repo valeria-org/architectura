@@ -1,4 +1,4 @@
-use architectura_core::{RegisterDesc, RegisterRole};
+use architectura_core::{RegisterDesc, RegisterId, RegisterRole};
 
 /// Architecture family for human-readable register naming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,4 +244,244 @@ fn wasm_name(reg: RegisterDesc) -> Option<String> {
             .or_else(|| slot(w::LOCAL_REGISTER_BASE, "local"))
             .or_else(|| slot(w::GLOBAL_REGISTER_BASE, "global"))
     }
+}
+
+/// Whether `reg` is an architectural condition/status flag.
+pub fn is_flag_register(reg: RegisterDesc) -> bool {
+    reg.id.role == RegisterRole::Flag
+}
+
+/// Parse a human-readable architectural register or flag name back into a
+/// [`RegisterDesc`] for the given architecture family.
+pub fn parse_register_name(family: ArchFamily, raw: &str) -> Option<RegisterDesc> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match family {
+        ArchFamily::X86 => parse_x86_name(trimmed),
+        ArchFamily::Aarch64 => parse_aarch64_name(trimmed),
+        ArchFamily::Evm => parse_evm_name(trimmed),
+        ArchFamily::Wasm => parse_wasm_name(trimmed),
+    }
+}
+
+fn parse_x86_name(raw: &str) -> Option<RegisterDesc> {
+    use architectura::x86::regmap as r;
+    let upper = raw.to_ascii_uppercase();
+    match upper.as_str() {
+        "CF" => return Some(RegisterDesc::flag(r::CF, r::ARCH)),
+        "PF" => return Some(RegisterDesc::flag(r::PF, r::ARCH)),
+        "AF" => return Some(RegisterDesc::flag(r::AF, r::ARCH)),
+        "ZF" => return Some(RegisterDesc::flag(r::ZF, r::ARCH)),
+        "SF" => return Some(RegisterDesc::flag(r::SF, r::ARCH)),
+        "OF" => return Some(RegisterDesc::flag(r::OF, r::ARCH)),
+        "DF" => return Some(RegisterDesc::flag(r::DF, r::ARCH)),
+        "RAX" => return Some(RegisterDesc::physical(0, r::ARCH, 64)),
+        "RCX" => return Some(RegisterDesc::physical(1, r::ARCH, 64)),
+        "RDX" => return Some(RegisterDesc::physical(2, r::ARCH, 64)),
+        "RBX" => return Some(RegisterDesc::physical(3, r::ARCH, 64)),
+        "RSP" => return Some(RegisterDesc::physical(4, r::ARCH, 64)),
+        "RBP" => return Some(RegisterDesc::physical(5, r::ARCH, 64)),
+        "RSI" => return Some(RegisterDesc::physical(6, r::ARCH, 64)),
+        "RDI" => return Some(RegisterDesc::physical(7, r::ARCH, 64)),
+        "EAX" => return Some(RegisterDesc::physical(0, r::ARCH, 32)),
+        "ECX" => return Some(RegisterDesc::physical(1, r::ARCH, 32)),
+        "EDX" => return Some(RegisterDesc::physical(2, r::ARCH, 32)),
+        "EBX" => return Some(RegisterDesc::physical(3, r::ARCH, 32)),
+        "ESP" => return Some(RegisterDesc::physical(4, r::ARCH, 32)),
+        "EBP" => return Some(RegisterDesc::physical(5, r::ARCH, 32)),
+        "ESI" => return Some(RegisterDesc::physical(6, r::ARCH, 32)),
+        "EDI" => return Some(RegisterDesc::physical(7, r::ARCH, 32)),
+        "AX" => return Some(RegisterDesc::physical(0, r::ARCH, 16)),
+        "CX" => return Some(RegisterDesc::physical(1, r::ARCH, 16)),
+        "DX" => return Some(RegisterDesc::physical(2, r::ARCH, 16)),
+        "BX" => return Some(RegisterDesc::physical(3, r::ARCH, 16)),
+        "SP" => return Some(RegisterDesc::physical(4, r::ARCH, 16)),
+        "BP" => return Some(RegisterDesc::physical(5, r::ARCH, 16)),
+        "SI" => return Some(RegisterDesc::physical(6, r::ARCH, 16)),
+        "DI" => return Some(RegisterDesc::physical(7, r::ARCH, 16)),
+        "AL" => return Some(RegisterDesc::physical(0, r::ARCH, 8)),
+        "CL" => return Some(RegisterDesc::physical(1, r::ARCH, 8)),
+        "DL" => return Some(RegisterDesc::physical(2, r::ARCH, 8)),
+        "BL" => return Some(RegisterDesc::physical(3, r::ARCH, 8)),
+        "SPL" => return Some(RegisterDesc::physical(4, r::ARCH, 8)),
+        "BPL" => return Some(RegisterDesc::physical(5, r::ARCH, 8)),
+        "SIL" => return Some(RegisterDesc::physical(6, r::ARCH, 8)),
+        "DIL" => return Some(RegisterDesc::physical(7, r::ARCH, 8)),
+        "AH" => {
+            return Some(RegisterDesc::new(
+                RegisterId::physical(0, r::ARCH).at_offset(8),
+                8,
+            ))
+        }
+        "CH" => {
+            return Some(RegisterDesc::new(
+                RegisterId::physical(1, r::ARCH).at_offset(8),
+                8,
+            ))
+        }
+        "DH" => {
+            return Some(RegisterDesc::new(
+                RegisterId::physical(2, r::ARCH).at_offset(8),
+                8,
+            ))
+        }
+        "BH" => {
+            return Some(RegisterDesc::new(
+                RegisterId::physical(3, r::ARCH).at_offset(8),
+                8,
+            ))
+        }
+        _ => {}
+    }
+    if let Some(rest) = upper.strip_prefix('R') {
+        if let Some(n_str) = rest.strip_suffix('D') {
+            if let Ok(n) = n_str.parse::<u32>()
+                && (8..16).contains(&n)
+            {
+                return Some(RegisterDesc::physical(n, r::ARCH, 32));
+            }
+        } else if let Some(n_str) = rest.strip_suffix('W') {
+            if let Ok(n) = n_str.parse::<u32>()
+                && (8..16).contains(&n)
+            {
+                return Some(RegisterDesc::physical(n, r::ARCH, 16));
+            }
+        } else if let Some(n_str) = rest.strip_suffix('B') {
+            if let Ok(n) = n_str.parse::<u32>()
+                && (8..16).contains(&n)
+            {
+                return Some(RegisterDesc::physical(n, r::ARCH, 8));
+            }
+        } else if let Ok(n) = rest.parse::<u32>()
+            && (8..16).contains(&n)
+        {
+            return Some(RegisterDesc::physical(n, r::ARCH, 64));
+        }
+    }
+    if let Some(rest) = upper.strip_prefix("XMM")
+        && let Ok(n) = rest.parse::<u32>()
+        && n < 32
+    {
+        return Some(RegisterDesc::physical(r::VEC_BASE + n, r::ARCH, 128));
+    }
+    None
+}
+
+fn parse_aarch64_name(raw: &str) -> Option<RegisterDesc> {
+    use architectura::arm64::regmap as r;
+    let upper = raw.to_ascii_uppercase();
+    match upper.as_str() {
+        "N" => return Some(RegisterDesc::flag(r::N, r::ARCH)),
+        "Z" => return Some(RegisterDesc::flag(r::Z, r::ARCH)),
+        "C" => return Some(RegisterDesc::flag(r::C, r::ARCH)),
+        "V" => return Some(RegisterDesc::flag(r::V, r::ARCH)),
+        "SP" => return Some(RegisterDesc::physical(r::SP, r::ARCH, 64)),
+        "WSP" => return Some(RegisterDesc::physical(r::SP, r::ARCH, 32)),
+        "XZR" => return Some(RegisterDesc::physical(r::XZR, r::ARCH, 64)),
+        "WZR" => return Some(RegisterDesc::physical(r::XZR, r::ARCH, 32)),
+        _ => {}
+    }
+    if let Some(rest) = upper.strip_prefix('X') {
+        if let Ok(n) = rest.parse::<u32>()
+            && n <= 30
+        {
+            return Some(RegisterDesc::physical(n, r::ARCH, 64));
+        }
+    } else if let Some(rest) = upper.strip_prefix('W') {
+        if let Ok(n) = rest.parse::<u32>()
+            && n <= 30
+        {
+            return Some(RegisterDesc::physical(n, r::ARCH, 32));
+        }
+    } else if let Some(rest) = upper.strip_prefix('Q') {
+        if let Ok(n) = rest.parse::<u32>()
+            && n < 32
+        {
+            return Some(RegisterDesc::physical(r::VEC_BASE + n, r::ARCH, 128));
+        }
+    } else if let Some(rest) = upper.strip_prefix('D')
+        && let Ok(n) = rest.parse::<u32>()
+        && n < 32
+    {
+        return Some(RegisterDesc::physical(r::VEC_BASE + n, r::ARCH, 64));
+    }
+    None
+}
+
+fn parse_evm_name(raw: &str) -> Option<RegisterDesc> {
+    const ENVIRONMENT: [&str; 14] = [
+        "address",
+        "origin",
+        "caller",
+        "callvalue",
+        "calldatasize",
+        "gasprice",
+        "coinbase",
+        "timestamp",
+        "number",
+        "prevrandao",
+        "gaslimit",
+        "chainid",
+        "basefee",
+        "blobbasefee",
+    ];
+    let lower = raw.to_ascii_lowercase();
+    if lower == "sp" {
+        return Some(architectura::evm::EVM_SP);
+    }
+    if lower == "msize" {
+        return Some(architectura::evm::EVM_MSIZE);
+    }
+    if lower == "returndatasize" {
+        return Some(architectura::evm::EVM_RETURNDATASIZE);
+    }
+    ENVIRONMENT
+        .iter()
+        .position(|&name| name == lower)
+        .and_then(|idx| architectura::evm::ENVIRONMENT_REGISTERS.get(idx).copied())
+}
+
+fn parse_wasm_name(raw: &str) -> Option<RegisterDesc> {
+    use architectura::wasm as w;
+    let lower = raw.to_ascii_lowercase();
+    // Optional explicit width suffix like "local0:64" (default 32 bits for Wasm32 locals/globals)
+    let (base_name, bits) = match lower.split_once(':') {
+        Some((name, w_str)) => (name, w_str.parse::<u16>().ok()?),
+        None => (lower.as_str(), 32),
+    };
+    if base_name == "sp" {
+        return Some(w::WASM_STACK_POINTER);
+    }
+    if base_name == "link" {
+        return Some(w::WASM_LINK);
+    }
+    let arch = w::WASM_LINK.id.arch;
+    if let Some(rest) = base_name.strip_prefix("local") {
+        if let Ok(idx) = rest.parse::<u32>() {
+            return Some(RegisterDesc::physical(
+                w::LOCAL_REGISTER_BASE + idx,
+                arch,
+                bits,
+            ));
+        }
+    } else if let Some(rest) = base_name.strip_prefix("global") {
+        if let Ok(idx) = rest.parse::<u32>() {
+            return Some(RegisterDesc::physical(
+                w::GLOBAL_REGISTER_BASE + idx,
+                arch,
+                bits,
+            ));
+        }
+    } else if let Some(rest) = base_name.strip_prefix("stack")
+        && let Ok(idx) = rest.parse::<u32>()
+    {
+        return Some(RegisterDesc::physical(
+            w::STACK_REGISTER_BASE + idx,
+            arch,
+            bits,
+        ));
+    }
+    None
 }

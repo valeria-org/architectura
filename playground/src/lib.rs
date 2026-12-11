@@ -1,5 +1,8 @@
 mod format;
+mod graph;
 mod names;
+mod sandbox;
+mod sequence;
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -119,6 +122,10 @@ struct AnalyzeRequest {
     #[serde(default)]
     base: Option<BaseAddress>,
     hex: String,
+    #[serde(default)]
+    sequence: Option<sequence::SequenceOptions>,
+    #[serde(default)]
+    sandbox: Option<sandbox::SandboxConfig>,
 }
 
 #[derive(Deserialize)]
@@ -200,19 +207,40 @@ fn analyze_inner(input: &str) -> Result<AnalyzeResponse, String> {
         return Err("bytecode input exceeds 64 KiB playground limit".to_string());
     }
 
+    let seq_opts = req.sequence.unwrap_or_default();
+    let sandbox_cfg = req.sandbox.unwrap_or_default();
+
     match arch {
-        TargetArch::X86_64 => {
-            analyze_x86(arch, architectura::x86::LONG64, "LONG64", &bytes, base_va)
-        }
-        TargetArch::X86_32 => {
-            analyze_x86(arch, architectura::x86::PROT32, "PROT32", &bytes, base_va)
-        }
-        TargetArch::X86_16 => {
-            analyze_x86(arch, architectura::x86::REAL16, "REAL16", &bytes, base_va)
-        }
-        TargetArch::Aarch64 => analyze_aarch64(arch, &bytes, base_va),
-        TargetArch::Evm => analyze_evm(arch, &bytes, base_va),
-        TargetArch::Wasm => analyze_wasm(arch, &bytes, base_va),
+        TargetArch::X86_64 => analyze_x86(
+            arch,
+            architectura::x86::LONG64,
+            "LONG64",
+            &bytes,
+            base_va,
+            &seq_opts,
+            &sandbox_cfg,
+        ),
+        TargetArch::X86_32 => analyze_x86(
+            arch,
+            architectura::x86::PROT32,
+            "PROT32",
+            &bytes,
+            base_va,
+            &seq_opts,
+            &sandbox_cfg,
+        ),
+        TargetArch::X86_16 => analyze_x86(
+            arch,
+            architectura::x86::REAL16,
+            "REAL16",
+            &bytes,
+            base_va,
+            &seq_opts,
+            &sandbox_cfg,
+        ),
+        TargetArch::Aarch64 => analyze_aarch64(arch, &bytes, base_va, &seq_opts, &sandbox_cfg),
+        TargetArch::Evm => analyze_evm(arch, &bytes, base_va, &seq_opts, &sandbox_cfg),
+        TargetArch::Wasm => analyze_wasm(arch, &bytes, base_va, &seq_opts, &sandbox_cfg),
     }
 }
 
@@ -268,14 +296,14 @@ fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
             }
         }
     }
-    if cleaned.len() % 2 != 0 {
+    if !cleaned.len().is_multiple_of(2) {
         return Err(format!(
             "odd number of hex digits ({}): expected complete byte pairs",
             cleaned.len()
         ));
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
-    for pair in cleaned.as_bytes().chunks_exact(2) {
+    for pair in cleaned.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
         let byte = u8::from_str_radix(s, 16).map_err(|e| format!("invalid hex byte {s:?}: {e}"))?;
         out.push(byte);
@@ -302,6 +330,10 @@ struct AnalyzeResponse {
     instructions: Vec<InstructionReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cfg_blocks: Option<Vec<CfgBlockInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence: Option<sequence::SequencePipelineReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution: Option<sandbox::ExecutionTraceReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
 }
@@ -387,14 +419,14 @@ struct AliasEntry {
     to: String,
 }
 
-#[derive(Serialize)]
-struct RuleFireInfo {
-    rule: String,
-    applied: usize,
-    considered: usize,
-    declined: usize,
-    choice_sensitive: usize,
-    potentially_invalid: usize,
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct RuleFireInfo {
+    pub(crate) rule: String,
+    pub(crate) applied: usize,
+    pub(crate) considered: usize,
+    pub(crate) declined: usize,
+    pub(crate) choice_sensitive: usize,
+    pub(crate) potentially_invalid: usize,
 }
 
 #[derive(Serialize)]
@@ -1049,6 +1081,87 @@ fn display_program_string(program: &SemProgram) -> String {
     architectura_core::display_sem_program(program).to_string()
 }
 
+// ── Shared Sequence & Execution Helper ───────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_native_sequence(
+    lifter_arch: architectura::lifter::TargetArch,
+    bytes: &[u8],
+    base_va: u64,
+    instructions: &mut [InstructionReport],
+    manifest: &'static ArchManifest,
+    family: ArchFamily,
+    seq_opts: &sequence::SequenceOptions,
+    sandbox_cfg: &sandbox::SandboxConfig,
+) -> (
+    Option<Vec<CfgBlockInfo>>,
+    Option<sequence::SequencePipelineReport>,
+    Option<sandbox::ExecutionTraceReport>,
+) {
+    let mut meta_by_addr: BTreeMap<u64, sequence::FragmentMeta> = BTreeMap::new();
+    for insn in instructions.iter() {
+        if let Ok(va) = u64::from_str_radix(insn.address.trim_start_matches("0x"), 16) {
+            meta_by_addr.insert(
+                va,
+                sequence::FragmentMeta {
+                    insn_index: insn.index,
+                    disassembly: insn.disassembly.clone(),
+                    mnemonic: insn.mnemonic.clone(),
+                },
+            );
+        }
+    }
+
+    let Ok(lifter) = architectura::lifter::Lifter::builder(lifter_arch).build() else {
+        return (None, None, None);
+    };
+
+    let func = match lifter.discover_slice(bytes, base_va, base_va) {
+        Ok(lifted) => lifted.function,
+        Err(architectura::lifter::LifterError::Cfg(failure)) => {
+            if failure.function.blocks().is_empty() {
+                return (None, None, None);
+            }
+            failure.function
+        }
+        Err(_) => return (None, None, None),
+    };
+
+    let mut addr_to_block = BTreeMap::new();
+    let mut cfg_blocks = Vec::new();
+    for (block_id, block) in func.blocks() {
+        cfg_blocks.push(CfgBlockInfo {
+            block_id: block_id.0,
+            start_address: format!("{:#x}", block.start_address),
+            fragment_count: block.fragments.len(),
+            terminator: format!("{:?}", block.terminator),
+        });
+        for frag in &block.fragments {
+            if let Some(a) = frag.source_address {
+                addr_to_block.insert(a, block_id.0);
+            }
+        }
+    }
+    for insn in instructions.iter_mut() {
+        if let Ok(va) = u64::from_str_radix(insn.address.trim_start_matches("0x"), 16)
+            && let Some(&bid) = addr_to_block.get(&va)
+        {
+            insn.block_id = Some(bid);
+        }
+    }
+
+    let seq_report =
+        sequence::run_sequence_pipeline(&func, &meta_by_addr, manifest, family, seq_opts);
+    let exec_report =
+        sandbox::execute_function_trace(&func, &meta_by_addr, manifest, family, sandbox_cfg);
+
+    (
+        (!cfg_blocks.is_empty()).then_some(cfg_blocks),
+        Some(seq_report),
+        Some(exec_report),
+    )
+}
+
 // ── x86 / x86-64 Frontend ────────────────────────────────────────────────
 
 fn analyze_x86(
@@ -1057,6 +1170,8 @@ fn analyze_x86(
     mode_name: &str,
     bytes: &[u8],
     base_va: u64,
+    seq_opts: &sequence::SequenceOptions,
+    sandbox_cfg: &sandbox::SandboxConfig,
 ) -> Result<AnalyzeResponse, String> {
     use architectura::x86::decode::IcedX86Decoder;
     use architectura::x86::{profile_of, X86_MANIFEST, X86_SEMANTICS};
@@ -1074,7 +1189,14 @@ fn analyze_x86(
     let profile = profile_of(mode).ok_or_else(|| format!("unknown x86 mode {mode_name}"))?;
 
     let mut formatter = iced_x86::IntelFormatter::new();
-    formatter.options_mut().set_first_operand_char_index(0);
+    let opts = formatter.options_mut();
+    opts.set_first_operand_char_index(0);
+    opts.set_hex_prefix("0x");
+    opts.set_hex_suffix("");
+    opts.set_branch_leading_zeros(false);
+    opts.set_show_branch_size(false);
+    opts.set_space_after_operand_separator(true);
+    opts.set_uppercase_hex(false);
 
     let mut offset = 0usize;
     let mut index = 0usize;
@@ -1203,6 +1325,23 @@ fn analyze_x86(
         index += 1;
     }
 
+    let lifter_arch = match arch {
+        TargetArch::X86_64 => architectura::lifter::TargetArch::X86_64,
+        TargetArch::X86_32 => architectura::lifter::TargetArch::X86_32,
+        TargetArch::X86_16 => architectura::lifter::TargetArch::X86_16,
+        _ => architectura::lifter::TargetArch::X86_64,
+    };
+    let (cfg_blocks, sequence, execution) = analyze_native_sequence(
+        lifter_arch,
+        bytes,
+        base_va,
+        &mut instructions,
+        &X86_MANIFEST,
+        ArchFamily::X86,
+        seq_opts,
+        sandbox_cfg,
+    );
+
     Ok(AnalyzeResponse {
         ok: true,
         arch: arch.canonical_name().to_string(),
@@ -1217,7 +1356,9 @@ fn analyze_x86(
             rules_fired,
         },
         instructions,
-        cfg_blocks: None,
+        cfg_blocks,
+        sequence,
+        execution,
         note: None,
     })
 }
@@ -1228,6 +1369,8 @@ fn analyze_aarch64(
     arch: TargetArch,
     bytes: &[u8],
     base_va: u64,
+    seq_opts: &sequence::SequenceOptions,
+    sandbox_cfg: &sandbox::SandboxConfig,
 ) -> Result<AnalyzeResponse, String> {
     use architectura::arm64::decode::{
         architecture_profiles_for_instruction, sem_index, Farm64Decoder,
@@ -1408,6 +1551,17 @@ fn analyze_aarch64(
         index += 1;
     }
 
+    let (cfg_blocks, sequence, execution) = analyze_native_sequence(
+        architectura::lifter::TargetArch::AArch64,
+        bytes,
+        base_va,
+        &mut instructions,
+        &ARM64_MANIFEST,
+        ArchFamily::Aarch64,
+        seq_opts,
+        sandbox_cfg,
+    );
+
     Ok(AnalyzeResponse {
         ok: true,
         arch: arch.canonical_name().to_string(),
@@ -1422,7 +1576,9 @@ fn analyze_aarch64(
             rules_fired,
         },
         instructions,
-        cfg_blocks: None,
+        cfg_blocks,
+        sequence,
+        execution,
         note: None,
     })
 }
@@ -1442,13 +1598,13 @@ fn resolve_arm64_sem_program(
     )
     .ok();
     if let Some(ref v) = validated {
-        if let Some(p) = architectura::arm64::scalable::program_for_view(v) {
+        if let Some(p) = architectura::arm64::scalable::program_for_view(v, false) {
             return Some(p);
         }
-        if let Some(entry) = sem_entry {
-            if let Some(p) = architectura::arm64::vector_state::program_for_view(v, entry) {
-                return Some(p);
-            }
+        if let Some(entry) = sem_entry
+            && let Some(p) = architectura::arm64::vector_state::program_for_view(v, entry)
+        {
+            return Some(p);
         }
     }
     sem_entry.and_then(|entry| {
@@ -1550,7 +1706,13 @@ fn lift_arm64_pure_branch<E: IrEmitter>(
 
 // ── EVM Frontend ─────────────────────────────────────────────────────────
 
-fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeResponse, String> {
+fn analyze_evm(
+    arch: TargetArch,
+    bytes: &[u8],
+    base_va: u64,
+    seq_opts: &sequence::SequenceOptions,
+    sandbox_cfg: &sandbox::SandboxConfig,
+) -> Result<AnalyzeResponse, String> {
     let code = architectura::evm::EvmCode::parse(bytes, architectura::evm::EvmFork::Osaka)
         .map_err(|err| format!("EVM decode failed: {err}"))?;
 
@@ -1685,6 +1847,35 @@ fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeRe
         }
     }
 
+    let mut evm_meta: BTreeMap<u64, sequence::FragmentMeta> = BTreeMap::new();
+    for insn in &instructions {
+        if let Ok(va) = u64::from_str_radix(insn.address.trim_start_matches("0x"), 16) {
+            let rel = va.wrapping_sub(base_va);
+            evm_meta.insert(
+                rel,
+                sequence::FragmentMeta {
+                    insn_index: insn.index,
+                    disassembly: insn.disassembly.clone(),
+                    mnemonic: insn.mnemonic.clone(),
+                },
+            );
+        }
+    }
+    let sequence = Some(sequence::run_sequence_pipeline(
+        &function,
+        &evm_meta,
+        &architectura::evm::EVM_MANIFEST,
+        ArchFamily::Evm,
+        seq_opts,
+    ));
+    let execution = Some(sandbox::execute_function_trace(
+        &function,
+        &evm_meta,
+        &architectura::evm::EVM_MANIFEST,
+        ArchFamily::Evm,
+        sandbox_cfg,
+    ));
+
     Ok(AnalyzeResponse {
         ok: true,
         arch: arch.canonical_name().to_string(),
@@ -1700,6 +1891,8 @@ fn analyze_evm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeRe
         },
         instructions,
         cfg_blocks: Some(cfg_blocks),
+        sequence,
+        execution,
         note,
     })
 }
@@ -1715,7 +1908,13 @@ fn hex_compact(bytes: &[u8]) -> String {
 
 // ── WebAssembly Frontend ─────────────────────────────────────────────────
 
-fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeResponse, String> {
+fn analyze_wasm(
+    arch: TargetArch,
+    bytes: &[u8],
+    base_va: u64,
+    seq_opts: &sequence::SequenceOptions,
+    sandbox_cfg: &sandbox::SandboxConfig,
+) -> Result<AnalyzeResponse, String> {
     let (module, note) = if bytes.starts_with(b"\0asm") {
         let m = architectura::wasm::WasmModule::parse(bytes)
             .map_err(|err| format!("WebAssembly module parse failed: {err}"))?;
@@ -1756,6 +1955,8 @@ fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeR
     let mut lifted_count = 0usize;
     let mut index = 0usize;
 
+    let mut first_func: Option<(Function, BTreeMap<u64, sequence::FragmentMeta>)> = None;
+
     for func_index in defined_funcs {
         let lifted =
             architectura::wasm::lift_function_cfg(&module, func_index, &ResourceLimits::STANDARD)
@@ -1768,6 +1969,7 @@ fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeR
             .map(|i| (i.address(), i))
             .collect();
 
+        let start_insn_idx = instructions.len();
         append_wasm_function_blocks(
             &lifted.outcome.function,
             &insn_by_addr,
@@ -1781,7 +1983,45 @@ fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeR
             &mut simplified_rtl_nodes,
             &mut rules_fired,
         )?;
+
+        if first_func.is_none() {
+            let mut wasm_meta = BTreeMap::new();
+            for insn in &instructions[start_insn_idx..] {
+                if let Ok(va) = u64::from_str_radix(insn.address.trim_start_matches("0x"), 16) {
+                    let rel = va.wrapping_sub(base_va);
+                    wasm_meta.insert(
+                        rel,
+                        sequence::FragmentMeta {
+                            insn_index: insn.index,
+                            disassembly: insn.disassembly.clone(),
+                            mnemonic: insn.mnemonic.clone(),
+                        },
+                    );
+                }
+            }
+            first_func = Some((lifted.outcome.function, wasm_meta));
+        }
     }
+
+    let (sequence, execution) = if let Some((func, wasm_meta)) = first_func {
+        let seq = sequence::run_sequence_pipeline(
+            &func,
+            &wasm_meta,
+            &architectura::wasm::WASM_MANIFEST,
+            ArchFamily::Wasm,
+            seq_opts,
+        );
+        let exec = sandbox::execute_function_trace(
+            &func,
+            &wasm_meta,
+            &architectura::wasm::WASM_MANIFEST,
+            ArchFamily::Wasm,
+            sandbox_cfg,
+        );
+        (Some(seq), Some(exec))
+    } else {
+        (None, None)
+    };
 
     Ok(AnalyzeResponse {
         ok: true,
@@ -1798,6 +2038,8 @@ fn analyze_wasm(arch: TargetArch, bytes: &[u8], base_va: u64) -> Result<AnalyzeR
         },
         instructions,
         cfg_blocks: Some(cfg_blocks),
+        sequence,
+        execution,
         note,
     })
 }
@@ -2074,7 +2316,7 @@ mod tests {
             .iter()
             .find(|w| w["parent_register"] == "RAX")
             .unwrap();
-        assert_eq!(xor_rax["known_zero_mask_hex"], "0xffffffff00000000");
+        assert_eq!(xor_rax["known_zero_mask_hex"], "0xffffffffffffffff");
 
         // Constant write: mov eax, 0 -> known_const_hex == 0x0
         let v_zero = run_ok("x86_64", "b8 00 00 00 00");
@@ -2222,5 +2464,299 @@ mod tests {
             serde_json::from_str(&analyze_json(r#"{"arch":"unknown","hex":"90"}"#)).unwrap();
         assert_eq!(bad["ok"], Value::Bool(false));
         assert!(bad["error"].as_str().unwrap().contains("unsupported"));
+    }
+
+    #[test]
+    fn x86_64_sequence_simplification_dead_flags_and_stepping() {
+        // xor eax, eax; add rax, 42; cmp rax, rbx; je +8; mov rcx, 1; ret; mov rcx, 2; ret
+        let hex =
+            "31 c0 48 83 c0 2a 48 39 d8 74 08 48 c7 c1 01 00 00 00 c3 48 c7 c1 02 00 00 00 c3";
+
+        // Case 1: RBX = 42 -> branch taken -> RCX = 2
+        let req_taken = serde_json::json!({
+            "arch": "x86_64",
+            "base": "0x401000",
+            "hex": hex,
+            "sequence": { "exit_liveness": "ignore_flags" },
+            "sandbox": {
+                "registers": { "RAX": "0xdead", "RBX": "42", "RCX": "0", "RSP": "0x7fff0020" },
+                "memory": [{ "address": "0x7fff0020", "hex": "00 20 40 00 00 00 00 00" }]
+            }
+        });
+        let v_taken: Value = serde_json::from_str(&analyze_json(&req_taken.to_string())).unwrap();
+        assert_eq!(v_taken["ok"], Value::Bool(true), "{v_taken}");
+
+        // Must have all 4 simplification stages and eliminate dead flags in Stage 3!
+        let stages = v_taken["sequence"]["stages"].as_array().unwrap();
+        assert_eq!(stages.len(), 4);
+        let raw_nodes = stages[0]["stats"]["total_nodes"].as_u64().unwrap();
+        let final_nodes = stages[3]["stats"]["total_nodes"].as_u64().unwrap();
+        assert!(
+            final_nodes < raw_nodes,
+            "expected simplification reduction: raw={raw_nodes} final={final_nodes}"
+        );
+        let dead_flags = stages[3]["stats"]["flag_writes_eliminated"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            dead_flags >= 6,
+            "expected dead flags eliminated across xor/add/cmp, got {dead_flags}"
+        );
+
+        // Regression checks: stable instruction ordering, zero bogus cross-branch edges or diffs!
+        let s3_insns = stages[3]["instructions"].as_array().unwrap();
+        let indices: Vec<u64> = s3_insns
+            .iter()
+            .map(|i| i["insn_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indices, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        for (i, insn) in s3_insns.iter().enumerate().skip(4) {
+            let elim_outs = insn["outputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["status"] == "eliminated")
+                .count();
+            assert_eq!(
+                elim_outs, 0,
+                "branch instruction I{i} must have zero bogus eliminated writes: {:?}",
+                insn["outputs"]
+            );
+        }
+        // Mutually exclusive branches (I4/I5 vs I6/I7) must have NO cross-branch edges.
+        let s3_edges = stages[3]["edges"].as_array().unwrap();
+        for e in s3_edges {
+            let from = e["from_insn"].as_u64().unwrap();
+            let to = e["to_insn"].as_u64().unwrap();
+            assert!(
+                !((from == 4 || from == 5) && (to == 6 || to == 7))
+                    && !((from == 6 || from == 7) && (to == 4 || to == 5)),
+                "mutually exclusive branches must not have data/killed edge: {e:?}"
+            );
+        }
+        // Both branch RCX writes (0x1 and 0x2) must appear in net sequence_modifies.
+        let s3_mods = stages[3]["sequence_modifies"].as_array().unwrap();
+        assert!(
+            s3_mods
+                .iter()
+                .any(|m| m["name"] == "RCX" && m["formula"] == "0x1")
+                && s3_mods
+                    .iter()
+                    .any(|m| m["name"] == "RCX" && m["formula"] == "0x2"),
+            "expected both branch RCX outputs in sequence_modifies: {s3_mods:?}"
+        );
+        // Self-contained ret formula must show mem[RSP], not dangling mem1.
+        assert!(
+            s3_mods
+                .iter()
+                .any(|m| m["parent"] == "PC" && m["formula"] == "mem[RSP]"),
+            "expected self-contained mem[RSP] formula on ret: {s3_mods:?}"
+        );
+
+        // Must execute step-by-step and take the branch to mov rcx, 2 -> RCX == 0x2!
+        let steps_taken = v_taken["execution"]["steps"].as_array().unwrap();
+        assert!(
+            steps_taken.iter().any(|s| s["outcome"] == "BranchTaken"),
+            "expected BranchTaken in {steps_taken:?}"
+        );
+        let last_regs = steps_taken.last().unwrap()["registers"].as_array().unwrap();
+        let rcx = last_regs.iter().find(|r| r["name"] == "RCX").unwrap();
+        assert_eq!(rcx["hex"], "0x2", "expected RCX=2 on taken branch: {rcx:?}");
+
+        // Case 2: RBX = 10 -> branch not taken -> RCX = 1
+        let req_not_taken = serde_json::json!({
+            "arch": "x86_64",
+            "base": "0x401000",
+            "hex": hex,
+            "sequence": { "exit_liveness": "ignore_flags" },
+            "sandbox": {
+                "registers": { "RAX": "0xdead", "RBX": "10", "RCX": "0", "RSP": "0x7fff0020" },
+                "memory": [{ "address": "0x7fff0020", "hex": "00 20 40 00 00 00 00 00" }]
+            }
+        });
+        let v_not: Value = serde_json::from_str(&analyze_json(&req_not_taken.to_string())).unwrap();
+        let steps_not = v_not["execution"]["steps"].as_array().unwrap();
+        assert!(
+            steps_not.iter().any(|s| s["outcome"] == "BranchNotTaken"),
+            "expected BranchNotTaken in {steps_not:?}"
+        );
+        let last_regs_not = steps_not.last().unwrap()["registers"].as_array().unwrap();
+        let rcx_not = last_regs_not.iter().find(|r| r["name"] == "RCX").unwrap();
+        assert_eq!(
+            rcx_not["hex"], "0x1",
+            "expected RCX=1 on fallthrough: {rcx_not:?}"
+        );
+    }
+
+    #[test]
+    fn x86_64_carry_chain_and_stack_memory_stepping() {
+        // add rax, rbx; adc rcx, rdx -> carry propagation from RAX wrap into RCX
+        let req = serde_json::json!({
+            "arch": "x86_64",
+            "base": "0x401000",
+            "hex": "48 01 d8 48 11 d1",
+            "sequence": { "exit_liveness": "ignore_flags" },
+            "sandbox": {
+                "registers": {
+                    "RAX": "0xffffffffffffffff",
+                    "RBX": "1",
+                    "RCX": "10",
+                    "RDX": "5"
+                }
+            }
+        });
+        let v: Value = serde_json::from_str(&analyze_json(&req.to_string())).unwrap();
+        assert_eq!(v["ok"], Value::Bool(true));
+        // Cross-instruction CF edge between I0 and I1 in Raw stage
+        let raw_edges = v["sequence"]["stages"][0]["edges"].as_array().unwrap();
+        assert!(
+            raw_edges
+                .iter()
+                .any(|e| e["kind"] == "flag" && e["label"] == "CF"),
+            "expected live CF edge in {raw_edges:?}"
+        );
+        let final_regs = v["execution"]["steps"].as_array().unwrap().last().unwrap()["registers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            final_regs.iter().find(|r| r["name"] == "RAX").unwrap()["hex"],
+            "0x0"
+        );
+        // 10 + 5 + 1 (CF) = 16 = 0x10
+        assert_eq!(
+            final_regs.iter().find(|r| r["name"] == "RCX").unwrap()["hex"],
+            "0x10"
+        );
+
+        // Stack frame preset: push rbp; mov rbp, rsp; add rax, [rsp+8]; pop rbp; ret
+        let req_stack = serde_json::json!({
+            "arch": "x86_64",
+            "base": "0x401000",
+            "hex": "55 48 89 e5 48 03 44 24 08 5d c3",
+            "sandbox": {
+                "registers": { "RAX": "0x100", "RBP": "0x7fff0040", "RSP": "0x7fff0020" },
+                "memory": [{ "address": "0x7fff0020", "hex": "2a 00 00 00 00 00 00 00" }]
+            }
+        });
+        let vs: Value = serde_json::from_str(&analyze_json(&req_stack.to_string())).unwrap();
+        assert_eq!(vs["ok"], Value::Bool(true));
+        let final_s = vs["execution"]["steps"].as_array().unwrap().last().unwrap()["registers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            final_s.iter().find(|r| r["name"] == "RAX").unwrap()["hex"],
+            "0x12a"
+        );
+    }
+
+    #[test]
+    fn aarch64_dead_nzcv_and_branch_stepping() {
+        // adds x0, x1, x2; subs x3, x0, #10; b.eq +8
+        let hex = "20 00 02 ab 03 28 00 f1 40 00 00 54";
+        let req = serde_json::json!({
+            "arch": "aarch64",
+            "base": "0x401000",
+            "hex": hex,
+            "sequence": { "exit_liveness": "ignore_flags" },
+            "sandbox": { "registers": { "X1": "6", "X2": "4" } }
+        });
+        let v: Value = serde_json::from_str(&analyze_json(&req.to_string())).unwrap();
+        assert_eq!(v["ok"], Value::Bool(true), "{v}");
+        let stages = v["sequence"]["stages"].as_array().unwrap();
+        assert!(
+            stages[3]["stats"]["flag_writes_eliminated"]
+                .as_u64()
+                .unwrap()
+                >= 4,
+            "expected ADDS dead NZCV eliminated: {:?}",
+            stages[3]["stats"]
+        );
+        let steps = v["execution"]["steps"].as_array().unwrap();
+        assert!(
+            steps.iter().any(|s| s["outcome"] == "BranchTaken"),
+            "expected b.eq taken when X1+X2 == 10: {steps:?}"
+        );
+    }
+
+    #[test]
+    fn evm_and_wasm_concrete_stepping_and_traps() {
+        // EVM conditional JUMPI taken when calldatasize == 0 -> JUMPDEST -> PUSH1 0x2a -> STOP
+        let req_evm_taken = serde_json::json!({
+            "arch": "evm",
+            "base": "0x0",
+            "hex": "36 60 00 14 60 08 57 00 5b 60 2a 00",
+            "sandbox": { "registers": { "calldatasize": "0" } }
+        });
+        let ve: Value = serde_json::from_str(&analyze_json(&req_evm_taken.to_string())).unwrap();
+        assert_eq!(ve["ok"], Value::Bool(true));
+        let evm_steps = ve["execution"]["steps"].as_array().unwrap();
+        assert!(
+            evm_steps.iter().any(|s| s["outcome"] == "BranchTaken"),
+            "expected JUMPI BranchTaken when calldatasize == 0: {evm_steps:?}"
+        );
+        assert!(
+            evm_steps.iter().any(|s| s["disassembly"] == "PUSH1 0x2a"),
+            "expected taken branch to execute PUSH1 0x2a: {evm_steps:?}"
+        );
+        assert_eq!(
+            evm_steps.last().unwrap()["outcome"],
+            "Stop",
+            "expected final STOP on taken branch"
+        );
+
+        // EVM conditional JUMPI fallthrough when calldatasize == 32 -> STOP directly
+        let req_evm_fall = serde_json::json!({
+            "arch": "evm",
+            "base": "0x0",
+            "hex": "36 60 00 14 60 08 57 00 5b 60 2a 00",
+            "sandbox": { "registers": { "calldatasize": "32" } }
+        });
+        let vf: Value = serde_json::from_str(&analyze_json(&req_evm_fall.to_string())).unwrap();
+        assert_eq!(vf["ok"], Value::Bool(true));
+        let fall_steps = vf["execution"]["steps"].as_array().unwrap();
+        assert!(
+            fall_steps.iter().any(|s| s["outcome"] == "BranchNotTaken"),
+            "expected JUMPI BranchNotTaken when calldatasize == 32: {fall_steps:?}"
+        );
+        assert!(
+            !fall_steps.iter().any(|s| s["disassembly"] == "PUSH1 0x2a"),
+            "fallthrough must not execute PUSH1 0x2a: {fall_steps:?}"
+        );
+        assert_eq!(
+            fall_steps.last().unwrap()["outcome"],
+            "Stop",
+            "expected final STOP on fallthrough"
+        );
+
+        // Wasm i32.div_s normal: 42 / 7 == 6
+        let req_div_ok = serde_json::json!({
+            "arch": "wasm",
+            "base": "0x0",
+            "hex": "20 00 20 01 6d 0b",
+            "sandbox": { "registers": { "local0": "42", "local1": "7" } }
+        });
+        let vw_ok: Value = serde_json::from_str(&analyze_json(&req_div_ok.to_string())).unwrap();
+        assert_eq!(vw_ok["ok"], Value::Bool(true), "{vw_ok}");
+        let ok_steps = vw_ok["execution"]["steps"].as_array().unwrap();
+        assert!(
+            !ok_steps.iter().any(|s| s["outcome"] == "Fault"),
+            "42/7 must not trap: {ok_steps:?}"
+        );
+
+        // Wasm i32.div_s trap: 42 / 0 -> Fault
+        let req_div_zero = serde_json::json!({
+            "arch": "wasm",
+            "base": "0x0",
+            "hex": "20 00 20 01 6d 0b",
+            "sandbox": { "registers": { "local0": "42", "local1": "0" } }
+        });
+        let vw_zero: Value =
+            serde_json::from_str(&analyze_json(&req_div_zero.to_string())).unwrap();
+        assert_eq!(vw_zero["ok"], Value::Bool(true));
+        let zero_steps = vw_zero["execution"]["steps"].as_array().unwrap();
+        assert!(
+            zero_steps.iter().any(|s| s["outcome"] == "Fault"),
+            "42/0 must trap: {zero_steps:?}"
+        );
     }
 }
