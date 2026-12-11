@@ -82,7 +82,8 @@ pattern FADDP @no_hoist {
         let hi = vec_extract(vn, 1) : bits<elem_bits>;
         let result = fp_binop add(lo, hi) : bits<elem_bits>;
         opaque () = faddp_scalar_effects(vn) : bits<elem_bits>;
-        write operand 0 <- result;
+        let full = zext(result) : bits<128>;
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
         finish fallthrough;
     }
 }
