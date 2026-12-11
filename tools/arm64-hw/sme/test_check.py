@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import check
+import fp
 
 
 class MatrixOracleTest(unittest.TestCase):
@@ -30,18 +31,28 @@ class MatrixOracleTest(unittest.TestCase):
             want[row*n:(row+1)*n] = val.to_bytes(4, "little")*4
         self.assertEqual(check.dot(n, (5, 2, 32, 8, 0, 0, 0, 3, 0, 3), parts), want)
 
+    def test_float_widening_exact_and_masked(self):
+        data, expected = fp.frame(16, (2, 32, 16, 0, 0), "exact")
+        # Two products of (+2) * (+3) added to +4 give 16 in tile 2.
+        self.assertEqual(data[32:36], bytes.fromhex("00008040"))
+        self.assertEqual(expected[32:36], bytes.fromhex("00008041"))
+        data, expected = fp.frame(16, (1, 16, 16, 1, 0), "inactive")
+        self.assertEqual(data[:256], expected)
+        self.assertEqual(int.from_bytes(data[16:18], "little"), 0x7fc9)
+
     @unittest.skipUnless(shutil.which("llvm-mc"), "requires llvm-mc")
     def test_fixed_words_match_assembler(self):
         lines = []
-        for filename in ("outer.def", "dot.def"):
+        for filename in ("outer.def", "dot.def", "fp.def"):
             lines.extend(line for line in Path(__file__).with_name(filename).read_text().splitlines()
                          if line.startswith("FORM("))
         source = "\n".join(line.split("//", 1)[1] for line in lines)
-        proc = subprocess.run(["llvm-mc", "-triple=aarch64", "-mattr=+sme2,+sme-i16i64",
+        features = "-mattr=+sme2p1,+sme-i16i64,+sme-f64f64,+sme-f16f16,+sme-b16b16"
+        proc = subprocess.run(["llvm-mc", "-triple=aarch64", features,
                                "-show-encoding"], input=source, text=True, capture_output=True, check=True)
         enc = re.findall(r"encoding: \[([^\]]+)\]", proc.stdout)
         assembled = [int.from_bytes(bytes(int(b, 16) for b in e.split(",")), "little") for e in enc]
-        self.assertEqual(assembled, [word for _, _, word, *_ in check.forms()])
+        self.assertEqual(assembled, [word for _, _, word, *_ in (*check.forms(), *fp.forms())])
 
 
 if __name__ == "__main__":

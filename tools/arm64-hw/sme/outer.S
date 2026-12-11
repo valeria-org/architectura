@@ -46,6 +46,16 @@ _sme_outer:
     ldr z3, [x3]
     ldr p0, [x4]
     ldr p1, [x5]
+    // SMSTART sets cumulative FPSR bits. Seed them after the transition.
+    mrs x10, fpsr
+    str x10, [x7, #88]
+    ldp x10, x11, [x7, #56]
+    msr fpcr, x10
+    msr fpsr, x11
+    isb
+    mrs x10, fpcr
+    mrs x11, fpsr
+    stp x10, x11, [x7, #72]
     .macro TRY_FORM id, word
     cmp x0, #\id
     b.ne 2f
@@ -56,9 +66,13 @@ _sme_outer:
 #define FORM(id, name, word, ...) TRY_FORM id, word
 #include "outer.def"
 #include "dot.def"
+#include "fp.def"
 #undef FORM
     b 7f
-3:  mov w12, #0
+3:  mrs x10, fpcr
+    mrs x11, fpsr
+    stp x10, x11, [x7, #40]
+    mov w12, #0
 4:  str za[w12, 0], [x6]
     add x6, x6, x9
     add w12, w12, #1

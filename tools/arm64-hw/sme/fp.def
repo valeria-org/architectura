@@ -1,0 +1,13 @@
+// ID, name, machine word, tile, accumulator/source bits, BF16 and subtract.
+FORM(37, fmopa_s,  0x80832041, 1, 32, 32, 0, 0) // fmopa za1.s,p0/m,p1/m,z2.s,z3.s
+FORM(38, fmops_s,  0x80832052, 2, 32, 32, 0, 1) // fmops za2.s,p0/m,p1/m,z2.s,z3.s
+FORM(39, fmopa_d,  0x80c32045, 5, 64, 64, 0, 0) // fmopa za5.d,p0/m,p1/m,z2.d,z3.d
+FORM(40, fmops_d,  0x80c32056, 6, 64, 64, 0, 1) // fmops za6.d,p0/m,p1/m,z2.d,z3.d
+FORM(41, fmopa_h,  0x81832049, 1, 16, 16, 0, 0) // fmopa za1.h,p0/m,p1/m,z2.h,z3.h
+FORM(42, fmops_h,  0x81832058, 0, 16, 16, 0, 1) // fmops za0.h,p0/m,p1/m,z2.h,z3.h
+FORM(43, fmopa_hs, 0x81a32042, 2, 32, 16, 0, 0) // fmopa za2.s,p0/m,p1/m,z2.h,z3.h
+FORM(44, fmops_hs, 0x81a32053, 3, 32, 16, 0, 1) // fmops za3.s,p0/m,p1/m,z2.h,z3.h
+FORM(45, bfmopa_s, 0x81832041, 1, 32, 16, 1, 0) // bfmopa za1.s,p0/m,p1/m,z2.h,z3.h
+FORM(46, bfmops_s, 0x81832052, 2, 32, 16, 1, 1) // bfmops za2.s,p0/m,p1/m,z2.h,z3.h
+FORM(47, bfmopa_h, 0x81a32048, 0, 16, 16, 1, 0) // bfmopa za0.h,p0/m,p1/m,z2.h,z3.h
+FORM(48, bfmops_h, 0x81a32059, 1, 16, 16, 1, 1) // bfmops za1.h,p0/m,p1/m,z2.h,z3.h

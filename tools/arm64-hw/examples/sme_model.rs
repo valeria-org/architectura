@@ -43,18 +43,41 @@ fn main() {
         .unwrap()
         .instruction;
     let entry = &ARM64_SEMANTICS[usize::from(decode::sem_index(insn.instruction()).unwrap().get())];
-    let feature_mask =
-        ["SME", "SME2", "SME_I16I64", "SME_I16I32"]
-            .iter()
-            .fold(0_u64, |mask, feature| {
-                mask | (1
-                    << guest::FEATURE_NAMES
-                        .iter()
-                        .position(|f| f == feature)
-                        .unwrap())
-            });
+    let feature_mask = [
+        "SME",
+        "SME2",
+        "SME2p1",
+        "SME_I16I64",
+        "SME_I16I32",
+        "SME_F64F64",
+        "SME_F16F16",
+        "SME_B16B16",
+        "FP16",
+        "BF16",
+        "EBF16",
+        "AFP",
+    ]
+    .iter()
+    .fold(0_u64, |mask, feature| {
+        mask | (1
+            << guest::FEATURE_NAMES
+                .iter()
+                .position(|f| f == feature)
+                .unwrap())
+    });
     let bindings = guest::Bindings::configured(128, (n * 8) as u16, feature_mask, 2, None).unwrap();
     let mut env = ConcreteEnvironment::new().with_arm64_bindings(bindings);
+    let fp = match &args[2..] {
+        [] => false,
+        [fpcr, fpsr] => {
+            for (reg, value) in [(regmap::REG_FPCR, fpcr), (regmap::REG_FPSR, fpsr)] {
+                let value = u32::from_str_radix(value, 16).unwrap();
+                set(&mut env, reg, &value.to_le_bytes());
+            }
+            true
+        }
+        _ => panic!("expected word, SVL in bytes, optionally FPCR and FPSR in hex"),
+    };
     set(&mut env, regmap::REG_STREAMING, &[1]);
     set(&mut env, regmap::REG_ZA_ENABLED, &[1]);
     for r in 0..256 {
@@ -90,6 +113,8 @@ fn main() {
     // The program evaluates all maximum-width 64 x 64 lanes before masking to SVL.
     let mut config = ReferenceEmitterConfig::default();
     config.execution.max_steps = 2_000_000;
+    config.execution.max_events = 300_000;
+    config.execution.max_opaque_invocations = 20_000;
     let mut emitter = ReferenceEmitter::new(&mut env, config);
     let run = arm64::lift_checked(
         &mut LiftCtx {
@@ -118,6 +143,12 @@ fn main() {
         let row = env.register(regmap::za_row(r as u32)).unwrap();
         for &limb in &row.limbs()[..n / 8] {
             output.extend(limb.to_le_bytes());
+        }
+    }
+    if fp {
+        for reg in [regmap::REG_FPCR, regmap::REG_FPSR] {
+            let value = env.register(reg).unwrap().limbs()[0] as u32;
+            output.extend(value.to_le_bytes());
         }
     }
     std::io::stdout().write_all(&output).unwrap();
