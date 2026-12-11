@@ -70,6 +70,15 @@ Ltarget:
     br x9
 .p2align 3
 Lforms:
+#ifdef SME_PROBE_CATALOG
+    .macro streaming_probe word
+        .inst \word
+        b Lcapture
+    .endm
+#define FORM(id, word, mnemonic) streaming_probe word
+#include SME_PROBE_CATALOG
+#undef FORM
+#else
     smstart sm
     b Lcapture
     smstart za
@@ -82,6 +91,7 @@ Lforms:
     b Lcapture
     smstop
     b Lcapture
+#endif
 Lcapture:
     mrs x7, svcr
     mrs x8, fpcr

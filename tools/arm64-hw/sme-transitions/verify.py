@@ -106,9 +106,12 @@ class RegisterFile:
         self.api.set_limbs(b"fpmr", 0)
 
     def run(self, before, form, seed):
-        api = self.api
         fp, data = seeds(seed)
         name, word = FORMS[form]
+        return self.execute(before, name, word, fp, data)
+
+    def execute(self, before, name, word, fp, data):
+        api = self.api
         api.load_code(PC, struct.pack("<I", word))
         api.set_pc(api.machine, PC)
         api.set_limbs(b"pstate.sm", before & 1)
