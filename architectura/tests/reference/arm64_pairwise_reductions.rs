@@ -369,8 +369,8 @@ fn scalar_addp_reduces_the_two_source_d_lanes() {
         .unwrap();
     execute(&mut environment, &instruction, "ADDP");
     assert_eq!(
-        environment.concrete.register(destination),
-        Some(&BitVector::from_u64(1, 64).unwrap()),
+        environment.concrete.register(vector(11, 128)),
+        Some(&BitVector::from_u64(1, 128).unwrap()),
         "scalar ADDP adds lanes modulo 64 bits"
     );
 }

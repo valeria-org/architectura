@@ -172,7 +172,7 @@ fn check_adjusted_shift(
         }
     }
     let env = execute(name, programs::program_for(name).unwrap(), &insn, &initial);
-    assert_eq!(env.register(vector(rd, view_bits)), Some(&packed(if scalar { &expected[..1] } else { &expected }, bits)), "{name} bits={bits} count={count} scalar={scalar} alias={alias} immediate={immediate_count:?}");
+    assert_eq!(env.register(vector(rd, 128)), Some(&packed(&expected, bits)), "{name} bits={bits} count={count} scalar={scalar} alias={alias} immediate={immediate_count:?}");
     assert_eq!(
         env.register(fpsr()).unwrap().low_u64(),
         status | (u64::from(qc) << 27),
@@ -387,11 +387,8 @@ fn check_two_operand_saturation(
     }
     let environment = execute(name, programs::program_for(name).unwrap(), &insn, &initial);
     assert_eq!(
-        environment.register(vector(rd, view_bits)),
-        Some(&packed(
-            if scalar { &expected[..1] } else { &expected },
-            bits
-        )),
+        environment.register(vector(rd, 128)),
+        Some(&packed(&expected, bits)),
         "{name} bits={bits} count={count} scalar={scalar} alias={alias}"
     );
     assert_eq!(
@@ -583,6 +580,54 @@ fn reductions_and_sha1h_clear_the_scalar_destinations_q_parent() {
             env.register(vector(0, 128)).unwrap().limbs(),
             [expected, 0],
             "{name}"
+        );
+    }
+}
+
+#[test]
+fn scalar_saturating_arithmetic_and_element_moves_write_all_of_q() {
+    let registers = [
+        (
+            vector(0, 128),
+            BitVector::from_limbs(128, &[u64::MAX; 2]).unwrap(),
+        ),
+        (vector(0, 16), BitVector::from_u64(0xffff, 16).unwrap()),
+        (
+            vector(1, 128),
+            BitVector::from_limbs(128, &[0x4000, 0xcd00_0000_0000_0000]).unwrap(),
+        ),
+        (vector(1, 16), BitVector::from_u64(0x4000, 16).unwrap()),
+        (vector(2, 16), BitVector::from_u64(0x4001, 16).unwrap()),
+        (fpsr(), BitVector::zero(32).unwrap()),
+    ];
+    for (name, word, expected, saturated) in [
+        ("SQADD", 0x5e62_0c20_u32, 0x7fff, true),
+        ("SQXTN", 0x5e21_4820, 0x7f, true),
+        ("SQSHRN", 0x5f0d_9420, 0x7f, true),
+        ("SQDMULL", 0x5e62_d020, 0x2000_8000, false),
+        ("SQDMULH", 0x5e62_b420, 0x2000, false),
+        ("SQRDMULH", 0x7e62_b420, 0x2001, false),
+        ("SQRDMLAH", 0x7e42_8420, 0x2000, false),
+        ("MOV", 0x5e1f_0420, 0xcd, false),
+    ] {
+        let bytes = word.to_le_bytes();
+        let decoded = farm64::Decoder::new(&bytes, 0x1000, farm64::DecoderOptions::NONE).decode();
+        let insn = architectura::arm64::decode::FarmInsn::try_from(decoded).unwrap();
+        let env = execute(
+            name,
+            programs::program_for(name).unwrap(),
+            &insn,
+            &registers,
+        );
+        assert_eq!(
+            env.register(vector(0, 128)).unwrap().limbs(),
+            [expected, 0],
+            "{name}"
+        );
+        assert_eq!(
+            env.register(fpsr()).unwrap().low_u64(),
+            u64::from(saturated) << 27,
+            "{name} QC"
         );
     }
 }

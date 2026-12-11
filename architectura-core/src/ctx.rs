@@ -415,14 +415,13 @@ impl<E: IrEmitter> LiftCtx<'_, E> {
     /// Apply the architecture's parent-register write contract to a decoded
     /// destination. `WriteRules::gpr_zero_extend_to` is the 32-bit GPR rule
     /// (x86/AArch64: a 32-bit write clears the upper half of the 64-bit
-    /// parent). Vector destinations keep the decoder's merge vs zero-upper
-    /// policy so encoding-sensitive action streams retain it.
+    /// parent). Bare low scalar SIMD destinations follow the manifest's
+    /// fixed-vector parent width. Explicit lane writes and decoder-selected
+    /// merge or zero-upper policies retain their own semantics.
     ///
-    /// The rule is a GPR rule: it applies to a destination in a bank whose
-    /// full width is the parent width. AArch64's `S0` is also a 32-bit
-    /// physical register, but its bank is the 128-bit vector file, and a
-    /// zero-extending 64-bit write there would be neither the GPR contract
-    /// nor the vector one.
+    /// The bank determines which parent to write. AArch64 W0 clears the
+    /// upper half of X0, while an ordinary S0 destination clears bits
+    /// 32 through 127 of Q0.
     fn write_register_destination(
         &mut self,
         insn: &dyn InsnView,
@@ -448,8 +447,31 @@ impl<E: IrEmitter> LiftCtx<'_, E> {
                 return;
             }
         }
-        self.emitter
-            .write_reg_with_policy(desc, value, insn.register_write_policy(operand));
+        let policy = insn.register_write_policy(operand);
+        if desc.id.role == RegisterRole::Physical
+            && desc.id.offset == 0
+            && policy == crate::RegisterWritePolicy::Default
+            && let Some(parent_bits) = self.arch.register_file.write_rules.vec_zero_extend_to
+            && desc.bits < parent_bits
+            && insn.operand_lane(operand).is_none()
+            && self
+                .arch
+                .register_file
+                .bank_of(desc.id)
+                .is_some_and(|bank| {
+                    bank.sub_register_map == crate::SubRegMap::VectorNested
+                        && bank.widths.contains(&parent_bits)
+                })
+        {
+            self.emitter.write_reg_with_parent(
+                desc,
+                value,
+                parent_bits,
+                FormRegisterWriteExtension::ZeroExtend,
+            );
+            return;
+        }
+        self.emitter.write_reg_with_policy(desc, value, policy);
     }
 
     /// Read a register selected by a decoded explicit operand.  Memory and

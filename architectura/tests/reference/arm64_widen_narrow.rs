@@ -902,8 +902,8 @@ fn saturating_narrows_clamp_every_lane_sticky_set_qc_and_handle_scalar_forms() {
             ],
         );
         assert_eq!(
-            environment.register(dst),
-            Some(&BitVector::from_u64(expected, destination_bits).unwrap()),
+            environment.register(vector(20)),
+            Some(&BitVector::from_u64(expected, 128).unwrap()),
             "scalar {mnemonic}"
         );
         assert_eq!(
@@ -1025,8 +1025,8 @@ fn multiply_long_covers_vector_high_indexed_and_scalar_profiles() {
             ],
         );
         assert_eq!(
-            environment.register(dst),
-            Some(&BitVector::from_u64(expected, 64).unwrap()),
+            environment.register(vector(0)),
+            Some(&BitVector::from_u64(expected, 128).unwrap()),
             "scalar {mnemonic}"
         );
     }
@@ -1113,7 +1113,7 @@ fn check_saturating_shift(
     let mut expected = if high {
         BitVector::from_u64(old_parent.low_u64(), 128).unwrap()
     } else {
-        BitVector::zero(if shape.is_some() { 128 } else { bits }).unwrap()
+        BitVector::zero(128).unwrap()
     };
     let mut qc = false;
     for lane in 0..count {
@@ -1139,7 +1139,7 @@ fn check_saturating_shift(
     };
     let environment = execute(name, &insn, &initial);
     assert_eq!(
-        environment.register(dst),
+        environment.register(vector(number)),
         Some(&expected),
         "{name} bits={bits} shift={shift} shape={shape:?} alias={alias}"
     );

@@ -589,8 +589,8 @@ pub const ARM64_MANIFEST: ArchManifest = ArchManifest {
         zero_register: regmap::ZERO_REGISTER,
         link_register: Some(regmap::REG_LR),
         stack_pointer: regmap::REG_SP,
-        // A 32-bit GPR write clears the upper half of `Xn`; a Q=0 (64-bit)
-        // Advanced SIMD write clears bits 127:64 of `Vn`.
+        // W writes clear the upper half of X. A bare B/H/S/D destination
+        // and a Q=0 vector result clear the inactive bits of the fixed Q register.
         write_rules: WriteRules {
             gpr_zero_extend_to: Some(64),
             vec_zero_extend_to: Some(128),
