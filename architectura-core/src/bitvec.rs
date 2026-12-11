@@ -712,7 +712,11 @@ pub fn binop_may_be_invalid(
     right: Option<ExactBitVec>,
     operand_bits: u16,
 ) -> Result<bool, BitVecError> {
-    validate_width(operand_bits)?;
+    // Unknown operands carry only a width. This query needs no exact-value
+    // storage, even when the fragment is wider than ExactBitVec.
+    if operand_bits == 0 {
+        return Err(BitVecError::InvalidWidth { bits: 0 });
+    }
     for value in [left, right].into_iter().flatten() {
         if value.bits != operand_bits {
             return Err(BitVecError::WidthMismatch {
@@ -741,7 +745,9 @@ pub fn binop_may_be_invalid(
 
 /// Conservatively decide whether a unary operation can be invalid at `bits`.
 pub fn unop_may_be_invalid(op: UnOp, bits: u16) -> Result<bool, BitVecError> {
-    validate_width(bits)?;
+    if bits == 0 {
+        return Err(BitVecError::InvalidWidth { bits });
+    }
     Ok(matches!(op, UnOp::Bswap) && !bits.is_multiple_of(8))
 }
 

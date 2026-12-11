@@ -6,14 +6,13 @@
 //! executor, and per-form analyses over semantic programs in this crate.
 //! `archsem-simplify` re-exports them under their original paths.
 //!
-//! The implementation deliberately uses a small fixed backing array.  The
-//! architecture IR currently promises lossless values through 512 bits, so a
-//! fixed representation keeps analysis deterministic and allocation-free.
+//! The masks cover full AArch64 Z registers. Fixed storage keeps individual
+//! transfer functions allocation-free.
 
 use std::cmp::Ordering;
 
 /// Largest integer width these lattices represent.
-pub const MAX_BITS: u16 = 512;
+pub const MAX_BITS: u16 = 2048;
 
 const LIMB_BITS: usize = u64::BITS as usize;
 const LIMBS: usize = MAX_BITS as usize / LIMB_BITS;
@@ -29,7 +28,7 @@ pub struct KnownBits {
     one: [u64; LIMBS],
 }
 
-/// An inclusive unsigned interval over the complete 512-bit analysis domain.
+/// An inclusive unsigned interval over the complete known-bit analysis domain.
 ///
 /// Unlike [`KnownBits`], this retains non-power-of-two relations between bits,
 /// such as `popcnt(x@512) * 2^200 <= 512 * 2^200`. Endpoints use the same fixed
@@ -99,8 +98,8 @@ impl UnsignedRange {
         }
         Self::from_bounds(
             known.width(),
-            known.unsigned_min_limbs(),
-            known.unsigned_max_limbs(),
+            known.unsigned_min_full_limbs(),
+            known.unsigned_max_full_limbs(),
         )
     }
 
@@ -467,14 +466,29 @@ impl KnownBits {
         })
     }
 
-    pub fn from_masks(width: u16, mut zero: [u64; LIMBS], mut one: [u64; LIMBS]) -> Option<Self> {
-        limb_count_checked(width)?;
+    /// Construct known bits for a width in `1..=512` from little-endian masks.
+    /// Bits above `width` are ignored. Use [`Self::from_full_masks`] for wider values.
+    pub fn from_masks(width: u16, zero: [u64; 8], one: [u64; 8]) -> Option<Self> {
+        let count = limb_count_checked(width)?;
+        if count > zero.len() {
+            return None;
+        }
+        Self::from_limb_slices(width, &zero[..count], &one[..count])
+    }
+
+    /// Construct known bits through [`MAX_BITS`], ignoring mask bits above `width`.
+    pub fn from_full_masks(
+        width: u16,
+        mut zero: [u64; LIMBS],
+        mut one: [u64; LIMBS],
+    ) -> Option<Self> {
+        let count = limb_count_checked(width)?;
         normalize(&mut zero, width);
         normalize(&mut one, width);
-        if zero
+        if zero[..count]
             .iter()
-            .zip(one.iter())
-            .any(|(zero, one)| zero & one != 0)
+            .zip(&one[..count])
+            .any(|(z, o)| z & o != 0)
         {
             return None;
         }
@@ -564,7 +578,7 @@ impl KnownBits {
         }
         let mut zero = [0_u64; LIMBS];
         set_range(&mut zero, 0, alignment, self.width);
-        Self::from_masks(self.width, zero, [0_u64; LIMBS])
+        Self::from_full_masks(self.width, zero, [0_u64; LIMBS])
     }
 
     pub fn shl(self, count: u16) -> Option<Self> {
@@ -574,7 +588,7 @@ impl KnownBits {
         let mut zero = shift_left(self.zero, count, self.width);
         let one = shift_left(self.one, count, self.width);
         set_range(&mut zero, 0, count, self.width);
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     pub fn lshr(self, count: u16) -> Option<Self> {
@@ -584,7 +598,7 @@ impl KnownBits {
         let mut zero = shift_right(self.zero, count, self.width);
         let one = shift_right(self.one, count, self.width);
         set_range(&mut zero, self.width - count, self.width, self.width);
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     pub fn ashr(self, count: u16) -> Option<Self> {
@@ -601,7 +615,7 @@ impl KnownBits {
         } else if sign_one {
             set_range(&mut one, self.width - count, self.width, self.width);
         }
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     pub fn rol(self, count: u16) -> Option<Self> {
@@ -616,7 +630,7 @@ impl KnownBits {
         if !valid_width(to_width) || to_width > self.width {
             return None;
         }
-        Self::from_masks(to_width, self.zero, self.one)
+        Self::from_full_masks(to_width, self.zero, self.one)
     }
 
     pub fn zext(self, to_width: u16) -> Option<Self> {
@@ -625,7 +639,7 @@ impl KnownBits {
         }
         let mut zero = self.zero;
         set_range(&mut zero, self.width, to_width, to_width);
-        Self::from_masks(to_width, zero, self.one)
+        Self::from_full_masks(to_width, zero, self.one)
     }
 
     pub fn sext(self, to_width: u16) -> Option<Self> {
@@ -640,7 +654,7 @@ impl KnownBits {
         } else if bit_is_set(&self.one, sign) {
             set_range(&mut one, self.width, to_width, to_width);
         }
-        Self::from_masks(to_width, zero, one)
+        Self::from_full_masks(to_width, zero, one)
     }
 
     pub fn extract_lane(self, lane: u32, element_bits: u16) -> Option<Self> {
@@ -662,7 +676,7 @@ impl KnownBits {
                 target,
             );
         }
-        Self::from_masks(element_bits, zero, one)
+        Self::from_full_masks(element_bits, zero, one)
     }
 
     pub fn insert_lane(self, lane: u32, element: Self) -> Option<Self> {
@@ -688,13 +702,13 @@ impl KnownBits {
             one[index] =
                 (self.one[index] & !lane_mask[index]) | (element_one[index] & lane_mask[index]);
         }
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     pub fn bit_reverse(self) -> Self {
         let zero = reverse_limbs(self.zero, self.width, u64::reverse_bits);
         let one = reverse_limbs(self.one, self.width, u64::reverse_bits);
-        Self::from_masks(self.width, zero, one).expect("permutation preserves valid masks")
+        Self::from_full_masks(self.width, zero, one).expect("permutation preserves valid masks")
     }
 
     pub fn byte_swap(self) -> Option<Self> {
@@ -703,7 +717,7 @@ impl KnownBits {
         }
         let zero = reverse_limbs(self.zero, self.width, u64::swap_bytes);
         let one = reverse_limbs(self.one, self.width, u64::swap_bytes);
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     /// Deposit low source bits into positions selected by `mask`.
@@ -753,7 +767,7 @@ impl KnownBits {
                 maximum_rank += 1;
             }
         }
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     /// Extract source bits selected by `mask` into consecutive low bits.
@@ -814,7 +828,7 @@ impl KnownBits {
                 set_bit(&mut one, target);
             }
         }
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     pub fn is_known_nonzero(&self) -> bool {
@@ -960,18 +974,28 @@ impl KnownBits {
                 set_bit(&mut zero, usize::from(bit));
             }
         }
-        Self::from_masks(width, zero, one)
+        Self::from_full_masks(width, zero, one)
     }
 
-    /// The smallest unsigned value consistent with these facts (every unknown
-    /// bit zero), as little-endian limbs padded to [`MAX_BITS`].
-    pub fn unsigned_min_limbs(&self) -> [u64; LIMBS] {
+    /// The low eight little-endian limbs of the smallest possible unsigned value.
+    /// These contain the complete, zero-padded bound for widths through 512 bits.
+    pub fn unsigned_min_limbs(&self) -> [u64; 8] {
+        std::array::from_fn(|i| self.one[i])
+    }
+
+    /// The low eight little-endian limbs of the largest possible unsigned value.
+    /// These contain the complete, zero-padded bound for widths through 512 bits.
+    pub fn unsigned_max_limbs(&self) -> [u64; 8] {
+        std::array::from_fn(|i| !self.zero[i] & limb_mask(self.width, i))
+    }
+
+    /// The smallest possible unsigned value, as little-endian limbs padded to [`MAX_BITS`].
+    pub fn unsigned_min_full_limbs(&self) -> [u64; LIMBS] {
         self.one
     }
 
-    /// The largest unsigned value consistent with these facts (every unknown
-    /// bit one), as little-endian limbs padded to [`MAX_BITS`].
-    pub fn unsigned_max_limbs(&self) -> [u64; LIMBS] {
+    /// The largest possible unsigned value, as little-endian limbs padded to [`MAX_BITS`].
+    pub fn unsigned_max_full_limbs(&self) -> [u64; LIMBS] {
         let mut maximum = [0; LIMBS];
         for (index, limb) in maximum.iter_mut().enumerate().take(limb_count(self.width)) {
             *limb = !self.zero[index] & limb_mask(self.width, index);
@@ -1004,7 +1028,7 @@ impl KnownBits {
             zero[index] = zero_op(self.zero[index], other.zero[index]);
             one[index] = one_op(self.one[index], other.one[index]);
         }
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     fn combine_xor(self, other: Self, inverted: bool) -> Option<Self> {
@@ -1024,7 +1048,7 @@ impl KnownBits {
         } else {
             (xor_zero, xor_one)
         };
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     /// Whether no in-width bit is known.
@@ -1052,8 +1076,8 @@ impl KnownBits {
 
         let minimum = add_limbs(&self.one, &other.one, carry_in, count);
         let maximum = add_limbs(
-            &self.unsigned_max_limbs(),
-            &other.unsigned_max_limbs(),
+            &self.unsigned_max_full_limbs(),
+            &other.unsigned_max_full_limbs(),
             carry_in,
             count,
         );
@@ -1073,7 +1097,7 @@ impl KnownBits {
             one[index] = minimum[index] & known;
         }
 
-        Self::from_masks(self.width, zero, one)
+        Self::from_full_masks(self.width, zero, one)
     }
 
     fn rotate(self, count: u16, left: bool) -> Self {
@@ -1087,7 +1111,7 @@ impl KnownBits {
         }
         let zero = rotate_left_limbs(self.zero, count, self.width);
         let one = rotate_left_limbs(self.one, count, self.width);
-        Self::from_masks(self.width, zero, one).expect("rotation preserves valid masks")
+        Self::from_full_masks(self.width, zero, one).expect("rotation preserves valid masks")
     }
 }
 
@@ -1423,6 +1447,44 @@ fn copy_known_bit(
 mod tests {
     use super::*;
 
+    #[test]
+    fn eight_limb_api_and_full_width_bounds() {
+        let empty = KnownBits::from_masks(12, Default::default(), Default::default()).unwrap();
+        let minimum: [u64; 8] = empty.unsigned_min_limbs();
+        let maximum: [u64; 8] = empty.unsigned_max_limbs();
+        assert_eq!(minimum, [0; 8]);
+        assert_eq!(maximum, [0xfff, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mut one = [0; 8];
+        one[7] = 1 << 63;
+        assert_eq!(
+            KnownBits::from_masks(512, [0; 8], one)
+                .unwrap()
+                .unsigned_min_limbs(),
+            one
+        );
+        assert!(KnownBits::from_masks(513, [0; 8], one).is_none());
+        assert_eq!(KnownBits::from_masks(12, one, one), Some(empty));
+
+        let mut wide_zero = [0; LIMBS];
+        let mut wide_one = [0; LIMBS];
+        wide_zero[0] = 2;
+        wide_one[0] = 1;
+        wide_one[16] = 1;
+        let wide = KnownBits::from_full_masks(1025, wide_zero, wide_one).unwrap();
+        let min = wide.unsigned_min_full_limbs();
+        let max = wide.unsigned_max_full_limbs();
+        assert_eq!(min, wide_one);
+        assert_eq!(max[0], !2_u64);
+        assert_eq!(max[16], 1);
+        assert!(max[17..].iter().all(|&limb| limb == 0));
+        assert_eq!(wide.unsigned_min_limbs(), min[..8]);
+        assert_eq!(wide.unsigned_max_limbs(), max[..8]);
+        let range = UnsignedRange::from_known_bits(wide).unwrap();
+        assert_eq!(range.minimum_limbs(), &min[..17]);
+        assert_eq!(range.maximum_limbs(), &max[..17]);
+    }
+
     fn exact(width: u16, value: u64) -> KnownBits {
         KnownBits::constant(width, &[value]).unwrap()
     }
@@ -1485,7 +1547,7 @@ mod tests {
             }
             state /= 3;
         }
-        KnownBits::from_masks(width, zero, one).unwrap()
+        KnownBits::from_full_masks(width, zero, one).unwrap()
     }
 
     #[test]
@@ -1497,7 +1559,7 @@ mod tests {
         let mut one = [0; LIMBS];
         zero[0] = 1;
         one[0] = 1;
-        assert!(KnownBits::from_masks(8, zero, one).is_none());
+        assert!(KnownBits::from_full_masks(8, zero, one).is_none());
     }
 
     #[test]
@@ -1774,7 +1836,7 @@ mod tests {
         let mut a_zero = [0; LIMBS];
         a_one[0] = 1;
         a_zero[0] = 0;
-        let a = KnownBits::from_masks(8, a_zero, a_one).unwrap();
+        let a = KnownBits::from_full_masks(8, a_zero, a_one).unwrap();
         let sum = a.add(a).unwrap();
         assert_eq!(sum.known_zero_limb(0).unwrap() & 1, 1);
         assert_eq!(sum.known_one_limb(0).unwrap(), 0);
@@ -1874,17 +1936,17 @@ mod tests {
         assert!(!high.unsigned_max_less_than(MAX_BITS));
         assert_eq!(
             KnownBits::compare_unsigned_limbs(
-                &facts.unsigned_min_limbs(),
-                &high.unsigned_max_limbs()
+                &facts.unsigned_min_full_limbs(),
+                &high.unsigned_max_full_limbs()
             ),
             Ordering::Less
         );
     }
 
-    fn wide_value(bits: &[usize]) -> [u64; LIMBS] {
-        let mut value = [0; LIMBS];
+    fn wide_value(bits: &[usize]) -> [u64; 8] {
+        let mut value = [0; 8];
         for &bit in bits {
-            set_bit(&mut value, bit);
+            value[bit / 64] |= 1_u64 << (bit % 64);
         }
         value
     }
@@ -2146,7 +2208,7 @@ mod tests {
             record_known_output(&mut zero, &mut one, bit, outputs);
             carries = next_carries;
         }
-        KnownBits::from_masks(a.width, zero, one)
+        KnownBits::from_full_masks(a.width, zero, one)
     }
 
     fn reference_sub(a: KnownBits, b: KnownBits) -> Option<KnownBits> {
@@ -2171,7 +2233,7 @@ mod tests {
             record_known_output(&mut zero, &mut one, bit, outputs);
             borrows = next_borrows;
         }
-        KnownBits::from_masks(a.width, zero, one)
+        KnownBits::from_full_masks(a.width, zero, one)
     }
 
     fn reference_set_range(limbs: &mut [u64; LIMBS], start: u16, end: u16, width: u16) {
@@ -2194,7 +2256,7 @@ mod tests {
             };
             copy_known_bit(&bits.zero, &bits.one, source, &mut zero, &mut one, target);
         }
-        KnownBits::from_masks(bits.width, zero, one).expect("rotation preserves valid masks")
+        KnownBits::from_full_masks(bits.width, zero, one).expect("rotation preserves valid masks")
     }
 
     fn reference_insert_lane(bits: KnownBits, lane: u32, element: KnownBits) -> Option<KnownBits> {
@@ -2221,7 +2283,7 @@ mod tests {
                 copy_known_bit(&bits.zero, &bits.one, target, &mut zero, &mut one, target);
             }
         }
-        KnownBits::from_masks(bits.width, zero, one)
+        KnownBits::from_full_masks(bits.width, zero, one)
     }
 
     fn reference_bit_reverse(bits: KnownBits) -> KnownBits {
@@ -2231,7 +2293,8 @@ mod tests {
             let target = usize::from(bits.width) - 1 - source;
             copy_known_bit(&bits.zero, &bits.one, source, &mut zero, &mut one, target);
         }
-        KnownBits::from_masks(bits.width, zero, one).expect("permutation preserves valid masks")
+        KnownBits::from_full_masks(bits.width, zero, one)
+            .expect("permutation preserves valid masks")
     }
 
     fn reference_byte_swap(bits: KnownBits) -> Option<KnownBits> {
@@ -2246,7 +2309,7 @@ mod tests {
             let target = (bytes - 1 - source_byte) * 8 + source % 8;
             copy_known_bit(&bits.zero, &bits.one, source, &mut zero, &mut one, target);
         }
-        KnownBits::from_masks(bits.width, zero, one)
+        KnownBits::from_full_masks(bits.width, zero, one)
     }
 
     /// Widths spanning limb boundaries, partial top limbs, and both extremes.
@@ -2290,7 +2353,7 @@ mod tests {
             zero[index] = !value & known;
             one[index] = value & known;
         }
-        KnownBits::from_masks(width, zero, one).expect("disjoint masks stay valid")
+        KnownBits::from_full_masks(width, zero, one).expect("disjoint masks stay valid")
     }
 
     /// Every known/unknown assignment of a narrow width.
@@ -2600,7 +2663,7 @@ mod tests {
                     let one = shift_left(facts.one, count, width);
                     assert_eq!(
                         facts.shl(count).unwrap(),
-                        KnownBits::from_masks(width, zero, one).unwrap(),
+                        KnownBits::from_full_masks(width, zero, one).unwrap(),
                         "shl {width}/{count}"
                     );
 
@@ -2609,7 +2672,7 @@ mod tests {
                     let one = shift_right(facts.one, count, width);
                     assert_eq!(
                         facts.lshr(count).unwrap(),
-                        KnownBits::from_masks(width, zero, one).unwrap(),
+                        KnownBits::from_full_masks(width, zero, one).unwrap(),
                         "lshr {width}/{count}"
                     );
 
@@ -2623,7 +2686,7 @@ mod tests {
                     }
                     assert_eq!(
                         facts.ashr(count).unwrap(),
-                        KnownBits::from_masks(width, zero, one).unwrap(),
+                        KnownBits::from_full_masks(width, zero, one).unwrap(),
                         "ashr {width}/{count}"
                     );
                 }
@@ -2640,7 +2703,7 @@ mod tests {
                     reference_set_range(&mut zero, width, to_width, to_width);
                     assert_eq!(
                         facts.zext(to_width).unwrap(),
-                        KnownBits::from_masks(to_width, zero, facts.one).unwrap(),
+                        KnownBits::from_full_masks(to_width, zero, facts.one).unwrap(),
                         "zext {width}->{to_width}"
                     );
 
@@ -2654,7 +2717,7 @@ mod tests {
                     }
                     assert_eq!(
                         facts.sext(to_width).unwrap(),
-                        KnownBits::from_masks(to_width, zero, one).unwrap(),
+                        KnownBits::from_full_masks(to_width, zero, one).unwrap(),
                         "sext {width}->{to_width}"
                     );
                 }

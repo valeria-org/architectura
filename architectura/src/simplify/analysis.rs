@@ -5,14 +5,14 @@ use std::fmt;
 use crate::ir::{ConvertKind, Fragment, Node, ValidationError, ValueId};
 use architectura_core::{
     binop_may_be_invalid, evaluate_binop, evaluate_compare, evaluate_unop, reflexive_compare,
-    unop_may_be_invalid, BinOp, BitVecConversion, ChoiceDomain, CmpOp, ControlGuard,
-    ControlTransferInner, ExactBitVec, ExactEval, OpaqueBitWidth, OpaqueRegisterEffectKind,
-    OpaqueRegisterTarget, RegisterDesc, RegisterRole, RegisterWritePolicy, UnOp,
+    unop_may_be_invalid, BinOp, ChoiceDomain, CmpOp, ControlGuard, ControlTransferInner,
+    ExactBitVec, ExactEval, OpaqueBitWidth, OpaqueRegisterEffectKind, OpaqueRegisterTarget,
+    RegisterDesc, RegisterRole, RegisterWritePolicy, UnOp, MAX_EXACT_BITS,
 };
 
 use architectura_core::known_bits::{KnownBits, UnsignedRange, MAX_BITS};
 
-const LIMBS: usize = 8;
+const LIMBS: usize = MAX_BITS as usize / u64::BITS as usize;
 
 /// Facts known about one SSA value.
 ///
@@ -410,7 +410,7 @@ fn known_from_exact(value: ExactBitVec) -> KnownBits {
 }
 
 fn from_masks(width: u16, zero: [u64; LIMBS], one: [u64; LIMBS]) -> KnownBits {
-    KnownBits::from_masks(width, zero, one).expect("transfer masks are disjoint and in range")
+    KnownBits::from_full_masks(width, zero, one).expect("transfer masks are disjoint and in range")
 }
 
 fn join(a: KnownBits, b: KnownBits) -> KnownBits {
@@ -934,7 +934,10 @@ fn choice_facts(bits: u16, domain: ChoiceDomain) -> ValueFacts {
                     break;
                 }
             }
-            (KnownBits::from_masks(bits, zero, one).unwrap(), Some(range))
+            (
+                KnownBits::from_full_masks(bits, zero, one).unwrap(),
+                Some(range),
+            )
         }
         ChoiceDomain::Finite(values) => {
             let (first, rest) = values
@@ -1029,25 +1032,12 @@ fn transfer_node(fragment: &Fragment, node: &Node, analysis: &mut KnownBitsAnaly
             to_bits,
         } => {
             let input = analysis.get(*a).expect("validated definition").clone();
-            let known = if let Some(value) = exact_value(input.known) {
-                let conversion = match kind {
-                    ConvertKind::Zext => BitVecConversion::ZeroExtend,
-                    ConvertKind::Sext => BitVecConversion::SignExtend,
-                    ConvertKind::Trunc => BitVecConversion::Truncate,
-                };
-                known_from_exact(
-                    value
-                        .convert(conversion, *to_bits)
-                        .expect("conversion widths were validated"),
-                )
-            } else {
-                match kind {
-                    ConvertKind::Zext => input.known.zext(*to_bits),
-                    ConvertKind::Sext => input.known.sext(*to_bits),
-                    ConvertKind::Trunc => input.known.trunc(*to_bits),
-                }
-                .expect("conversion widths were validated")
-            };
+            let known = match kind {
+                ConvertKind::Zext => input.known.zext(*to_bits),
+                ConvertKind::Sext => input.known.sext(*to_bits),
+                ConvertKind::Trunc => input.known.trunc(*to_bits),
+            }
+            .expect("conversion widths were validated");
             let range = input.unsigned_range.and_then(|range| match kind {
                 ConvertKind::Zext => range.zext(*to_bits),
                 ConvertKind::Sext => range.sext(*to_bits),
@@ -1316,7 +1306,9 @@ fn transfer_binop(
             }
         };
     }
-    if let (Some(left), Some(right)) = (exact_value(left.known), exact_value(right.known)) {
+    if result_bits <= MAX_EXACT_BITS
+        && let (Some(left), Some(right)) = (exact_value(left.known), exact_value(right.known))
+    {
         return match evaluate_binop(op, left, right).expect("validated widths fit the evaluator") {
             ExactEval::Value(value) => ValueFacts::with_known(known_from_exact(value), flags),
             ExactEval::Invalid(_) => {
@@ -1842,11 +1834,11 @@ fn trailing_known_zeros(bits: KnownBits) -> u16 {
 }
 
 fn minimum(bits: KnownBits) -> Raw {
-    Raw::new(bits.width(), bits.unsigned_min_limbs())
+    Raw::new(bits.width(), bits.unsigned_min_full_limbs())
 }
 
 fn maximum(bits: KnownBits) -> Raw {
-    Raw::new(bits.width(), bits.unsigned_max_limbs())
+    Raw::new(bits.width(), bits.unsigned_max_full_limbs())
 }
 
 fn signed_bounds(bits: KnownBits) -> (Raw, Raw) {
@@ -1860,9 +1852,9 @@ fn signed_bounds(bits: KnownBits) -> (Raw, Raw) {
         return (minimum(bits), maximum(bits));
     }
 
-    let mut min = bits.unsigned_min_limbs();
+    let mut min = bits.unsigned_min_full_limbs();
     min[sign_limb] |= sign_mask;
-    let mut max = bits.unsigned_max_limbs();
+    let mut max = bits.unsigned_max_full_limbs();
     max[sign_limb] &= !sign_mask;
     (Raw::new(bits.width(), min), Raw::new(bits.width(), max))
 }
@@ -2567,6 +2559,29 @@ mod tests {
         assert_eq!(exact(&analysis, add), vec![0b1110_0001]);
         assert_eq!(exact(&analysis, neg), vec![0b0101_1011]);
         assert_eq!(exact(&analysis, wide_wrap), vec![0; 8]);
+    }
+
+    #[test]
+    fn full_z_width_preserves_high_bits_and_partial_operation_facts() {
+        let mut emitter = RtlEmitter::new();
+        let sign_bit = emitter.imm_wide(&[0, 0, 0, 0, 0, 0, 0, 1 << 63], 512);
+        let squared = emitter.binop(BinOp::MulWideU, sign_bit, sign_bit, 512);
+        let sign_extended = emitter.sext(sign_bit, 2048);
+        let count = emitter.imm(2047, 2048);
+        let high_bit = emitter.binop(BinOp::LShr, sign_extended, count, 2048);
+        let zero = emitter.imm(0, 2048);
+        let invalid = emitter.binop(BinOp::UDiv, sign_extended, zero, 2048);
+        let fragment = emitter.finish_legacy(ControlEffect::FallThrough);
+
+        let facts = analyze_known_bits(&fragment).unwrap();
+        let mut product = vec![0; 16];
+        product[15] = 1 << 62;
+        assert_eq!(exact(&facts, squared), product);
+        let mut one = vec![0; 32];
+        one[0] = 1;
+        assert_eq!(exact(&facts, high_bit), one);
+        assert!(!facts.get(high_bit).unwrap().may_be_invalid);
+        assert!(facts.get(invalid).unwrap().may_be_invalid);
     }
 
     #[test]
