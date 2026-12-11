@@ -230,6 +230,9 @@ fn run(code: &[u8], fcw: u16, fsw: u16, memory: &[u8], stack: &[u128]) -> Out {
         set(&mut env, regmap::system(regmap::SEG_BASE + n, 16), 0x2b);
     }
     set(&mut env, regmap::gpr(regmap::RSI, 64), u128::from(DATA));
+    // The x87 unit is available (CR0.EM/TS clear) and reports native #MF
+    // (CR0.NE set).
+    set(&mut env, regmap::system(regmap::CR_BASE, 64), 0x8005_0033);
     let mut env = HostPolicy(env);
 
     let mut emitter = ReferenceEmitter::new(&mut env, ReferenceEmitterConfig::default());
@@ -412,15 +415,19 @@ fn memory_store_overflow_suppresses_store_and_pop() {
 
 #[test]
 fn pending_unmasked_exception_delivers_mf_before_waiting_instructions() {
-    // FNOP with IE set and unmasked (ES derived, even though bit 7 is clear).
-    let out = run(&[0xd9, 0xd0], 0x037e, 0x0001, &[], &[ONE]);
+    // FNOP with IE set and unmasked: FSW.ES summarizes it.
+    let out = run(&[0xd9, 0xd0], 0x037e, 0x0081, &[], &[ONE]);
     assert!(out.trapped);
+    // Waiting instructions test the saved ES flag (SDM Vol. 1 §8.7.1), not
+    // the unmasked exception flags; FLDCW and the state loads maintain it.
+    let out = run(&[0xd9, 0xd0], 0x037e, 0x0001, &[], &[ONE]);
+    assert!(!out.trapped);
     // Masked flags do not trap.
     let out = run(&[0xd9, 0xd0], 0x037f, 0x0001, &[], &[ONE]);
     assert!(!out.trapped);
     assert_eq!(out.fip, CODE);
     // FNSTCW does not wait.
-    let out = run(&[0xd9, 0x3e], 0x037e, 0x0041, &[], &[ONE]);
+    let out = run(&[0xd9, 0x3e], 0x037e, 0x00c1, &[], &[ONE]);
     assert!(!out.trapped);
     assert_eq!(&out.memory[..2], &0x037eu16.to_le_bytes());
 }

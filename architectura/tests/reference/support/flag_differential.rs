@@ -241,7 +241,10 @@ pub fn fidelity() -> SemanticFidelity {
 /// having both failed identically and every test would pass while proving
 /// nothing. Running out of budget is a property of the harness, not of the
 /// semantics, so this suite raises the ceiling instead of comparing wreckage.
+/// The same holds for the program's static size: the machine-profile flag tails
+/// put two-operand `IMUL` past the corpus' 256 program ops.
 const FLAG_LIMITS: architectura_core::ResourceLimits = architectura_core::ResourceLimits {
+    program_ops: 4_096,
     expansion_ops: 65_536,
     ir_values: 65_536,
     ir_events: 16_384,
@@ -276,6 +279,25 @@ pub fn flag_label(flag: Flag) -> &'static str {
     }
 }
 
+/// The status flag an effect target names, whether as a conceptual flag or as
+/// that flag's 1-bit storage cell.
+///
+/// A `flags` block writes the conceptual flag, while a guarded `write reg ZF`
+/// (the machine-profile tails of MUL/IMUL/DIV/IDIV) writes its storage. Both
+/// are the same architectural flag, and `ProgramEffectSummary::flag_effects_mask`
+/// projects them identically; reporting the second as anonymous storage would
+/// hide which flag a program writes.
+fn status_flag(target: ProgramFlagTarget) -> Option<Flag> {
+    match target {
+        ProgramFlagTarget::Conceptual(flag) => Some(flag),
+        ProgramFlagTarget::Storage(register) => STATUS_FLAGS
+            .iter()
+            .find(|(_, storage)| regmap::flag(*storage) == register)
+            .map(|(flag, _)| *flag),
+        _ => None,
+    }
+}
+
 /// The flag effects a program declares, keyed by conceptual flag. Two programs
 /// that agree here write the same flags, under the same conditions, with the
 /// same determinate/undefined split.
@@ -294,10 +316,10 @@ pub fn flag_effects(
         if effect.kind == ProgramFlagEffectKind::Read {
             continue;
         }
-        let label = match effect.target {
-            ProgramFlagTarget::Conceptual(flag) => flag_label(flag),
-            ProgramFlagTarget::AllFlags => "all_flags",
-            _ => "storage",
+        let label = match (status_flag(effect.target), effect.target) {
+            (Some(flag), _) => flag_label(flag),
+            (None, ProgramFlagTarget::AllFlags) => "all_flags",
+            (None, _) => "storage",
         };
         effects
             .entry(label)
@@ -321,7 +343,7 @@ pub fn determinate_flags(name: &'static str, program: &'static SemProgram) -> Ve
         .iter()
         .filter(|(flag, _)| {
             summary.flag_effects.iter().any(|effect| {
-                effect.target == ProgramFlagTarget::Conceptual(*flag)
+                status_flag(effect.target) == Some(*flag)
                     && effect.kind == ProgramFlagEffectKind::Write
             })
         })
@@ -335,6 +357,22 @@ pub fn execute(
     program: &'static SemProgram,
     shape: Shape,
     operands: &[u64],
+    flags_in: u64,
+    observed: &[Flag],
+) -> Outcome {
+    execute_with_registers(name, program, shape, operands, &[], flags_in, observed)
+}
+
+/// [`execute`], with `registers` written over the seeded GPR file and the
+/// operands, for a family whose implicit inputs need chosen rather than hashed
+/// values (DIV/IDIV's dividend: a hashed `RDX` overflows the quotient on
+/// nearly every input).
+pub fn execute_with_registers(
+    name: &'static str,
+    program: &'static SemProgram,
+    shape: Shape,
+    operands: &[u64],
+    registers: &[(RegisterDesc, u64)],
     flags_in: u64,
     observed: &[Flag],
 ) -> Outcome {
@@ -372,6 +410,15 @@ pub fn execute(
             .set_register(
                 shape.register(index),
                 BitVector::from_u64(*value, shape.width).expect("operand fits its width"),
+            )
+            .expect("a GPR is a settable concrete register");
+    }
+    for (register, value) in registers {
+        environment
+            .inner_mut()
+            .set_register(
+                *register,
+                BitVector::from_u64(*value, register.bits).expect("preset fits its register"),
             )
             .expect("a GPR is a settable concrete register");
     }
@@ -900,20 +947,7 @@ pub fn execute_vector(
         ),
         BitVector::from_u64(0x1F80, 32).expect("MXCSR is 32 bits"),
     );
-    // Enable SSE, SIMD exceptions, and the AVX/AVX-512 state used by the flag families.
-    for (register, value) in [
-        (regmap::CR_BASE, 0),
-        (regmap::CR_BASE + 4, (1 << 9) | (1 << 10) | (1 << 18)),
-        (regmap::XCR0, 0xe7),
-    ] {
-        environment
-            .inner_mut()
-            .set_register(
-                regmap::system(register, 64),
-                BitVector::from_u64(value, 64).unwrap(),
-            )
-            .unwrap();
-    }
+    seed_simd_state(environment.inner_mut());
     // GPRs too: some of these families write an index or a mask to a GPR, and
     // the explicit-length string compares (`PCMPESTRI`/`PCMPESTRM`) *read* their
     // two lengths from `EAX`/`EDX`.
@@ -1148,6 +1182,9 @@ pub fn execute_opmask(
             )
             .expect("a flag is a settable concrete register");
     }
+    // The opmask instructions are VEX-encoded AVX-512 operations, and like the
+    // vector families they check the OS-enabled state before running.
+    seed_simd_state(environment.inner_mut());
 
     let mut emitter = ReferenceEmitter::new(&mut environment, reference_config());
     let control =
@@ -1233,6 +1270,26 @@ pub fn assert_opmask_semantics_preserved(
                 "{name}: operands {vector:x?} with incoming flags {flags_in:#08b}                  produce different architectural state after the rewrite"
             );
         }
+    }
+}
+
+/// Enable SSE, SIMD exceptions, and the AVX/AVX-512 state the flag families
+/// check before they run (`avx_require_state`, `sse_require_state`): CR0.EM/TS
+/// clear, CR4.OSFXSR/OSXMMEXCPT/OSXSAVE set, and XCR0 enabling x87, SSE, AVX
+/// and the three AVX-512 components. Without them the first control-register
+/// read stops the oracle, which this file refuses to compare.
+fn seed_simd_state(environment: &mut ConcreteEnvironment) {
+    for (register, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 9) | (1 << 10) | (1 << 18)),
+        (regmap::XCR0, 0xe7),
+    ] {
+        environment
+            .set_register(
+                regmap::system(register, 64),
+                BitVector::from_u64(value, 64).expect("a control register is 64 bits"),
+            )
+            .expect("a control register is a settable concrete register");
     }
 }
 

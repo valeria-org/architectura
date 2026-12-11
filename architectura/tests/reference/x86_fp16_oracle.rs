@@ -358,13 +358,23 @@ fn run(
             BitVector::from_u64(MXCSR_DEFAULT, 32).unwrap(),
         )
         .unwrap();
-    environment
-        .concrete
-        .set_register(
-            RegisterDesc::new(RegisterId::system(regmap::CR_BASE + 4, regmap::ARCH), 64),
-            BitVector::from_u64(1 << 10, 64).unwrap(),
-        )
-        .unwrap();
+    // EVEX needs CR4.OSXSAVE and the AVX-512 XCR0 components, outside
+    // virtual-8086 mode; CR4.OSXMMEXCPT delivers unmasked SIMD exceptions as
+    // #XM.
+    for (cid, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 10) | (1 << 18)),
+        (regmap::XCR0, 0xe7),
+        (regmap::RFLAGS_CONTROL, 2),
+    ] {
+        environment
+            .concrete
+            .set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     for (register, value) in registers {
         environment
             .concrete

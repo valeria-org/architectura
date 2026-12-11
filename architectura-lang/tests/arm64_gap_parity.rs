@@ -140,12 +140,7 @@ impl FloatingPointEnvironment for GapEnvironment {
     }
 }
 
-fn execute(
-    program: &SemProgram,
-    insn: &dyn InsnView,
-    entry: &SemEntry,
-    fpcr: u64,
-) -> ReferenceExecution {
+fn fixture(insn: &dyn InsnView, fpcr: u64) -> ConcreteEnvironment {
     use architectura::arm64::{
         guest::{Bindings, FEATURE_NAMES},
         pair_memory::{PairMemoryPolicy, ScaGranule},
@@ -260,6 +255,24 @@ fn execute(
             )
             .unwrap();
     }
+    environment
+}
+
+fn execute(
+    program: &SemProgram,
+    insn: &dyn InsnView,
+    entry: &SemEntry,
+    fpcr: u64,
+) -> ReferenceExecution {
+    run(fixture(insn, fpcr), program, insn, entry)
+}
+
+fn run(
+    environment: ConcreteEnvironment,
+    program: &SemProgram,
+    insn: &dyn InsnView,
+    entry: &SemEntry,
+) -> ReferenceExecution {
     let mut environment = GapEnvironment(environment);
     let mut state = NoState;
     let execution = execute_sem_program(
@@ -286,6 +299,75 @@ fn execute(
         execution.completion
     );
     execution
+}
+
+// The lifter selects Apple APFLG routes from decoder state, not from the
+// mnemonic. Decode the real word with every manifest feature enabled and
+// compare the live lift.
+fn check_lifted_route(
+    program: &SemProgram,
+    word: u32,
+    fpcr: u64,
+    registers: &[(RegisterDesc, u64)],
+) {
+    use architectura::arm64;
+    use architectura::reference::ReferenceEmitter;
+    use architectura_core::{
+        DecodeContext, DecodeFeature, Decoder, EnabledFeatures, LiftCtx, NoDecodeState,
+        ResourceLimits,
+    };
+
+    let limits = ResourceLimits::STANDARD;
+    let features = EnabledFeatures::try_from_iter(
+        (0..ARM64_MANIFEST.extensions.len()).map(|n| DecodeFeature(n as u16)),
+        &limits,
+    )
+    .unwrap();
+    let context =
+        DecodeContext::for_manifest(&ARM64_MANIFEST, A64, features, NoDecodeState, &limits)
+            .unwrap();
+    let insn = decode::Farm64Decoder
+        .decode(&word.to_le_bytes(), 0x1000, &context)
+        .unwrap()
+        .instruction;
+    let entry = &ARM64_SEMANTICS[usize::from(decode::sem_index(insn.instruction()).unwrap().get())];
+    let environment = || {
+        let mut environment = fixture(&insn, fpcr);
+        for &(register, value) in registers {
+            environment
+                .set_register(register, BitVector::from_u64(value, register.bits).unwrap())
+                .unwrap();
+        }
+        environment
+    };
+    let mut live_env = GapEnvironment(environment());
+    let mut emitter = ReferenceEmitter::new(&mut live_env, ReferenceEmitterConfig::default());
+    let control = arm64::lift_checked(
+        &mut LiftCtx {
+            emitter: &mut emitter,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile: profile_of(A64).unwrap(),
+            insn_va: insn.address(),
+            next_va: insn.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        &insn,
+        entry,
+    );
+    let live = emitter.finish_vm(control);
+    assert!(
+        matches!(live.completion, Ok(ReferenceCompletion::Control(_))),
+        "{word:08x} live lift failed: {:?}",
+        live.completion
+    );
+    let compiled = run(environment(), program, &insn, entry);
+    assert_eq!(
+        compiled.outcome, live.outcome,
+        "{word:08x} fpcr={fpcr:x} {registers:?}"
+    );
 }
 
 // MRS and MSR select these two programs by the encoded system register.
@@ -626,6 +708,48 @@ fn authored_gap_sources_match_live_semantics_on_real_decoder_forms() {
     for (route, read) in [("MRS.lor", true), ("MSR.lor", false)] {
         check_lor_program(authored.get(route).unwrap(), read);
         tested.insert(route.to_owned(), 1);
+    }
+    for form in decode::decoder_form_catalog().unwrap() {
+        if form.unsupported_reason.is_some() {
+            continue;
+        }
+        // FEAT_FPRCVT forms route by encoding. Compare the base route, as the
+        // loop above does; the V-over-Z write hook has its own tests.
+        let route = format!("{}.fprcvt", form.mnemonic);
+        if form.encoding.ends_with("Fprcvt")
+            && let Some(program) = authored.get(route.as_str())
+        {
+            let entry = &ARM64_SEMANTICS
+                [usize::from(decode::sem_index(form.insn.instruction()).unwrap().get())];
+            let live = architectura::arm64::scalable::program_for_view(&form.insn, false).unwrap();
+            for fpcr in [0, 2, 4, 6, 1 << 22, (2 << 22) | 4, 3 << 22] {
+                let expected = execute(live, &form.insn, entry, fpcr);
+                let actual = execute(program, &form.insn, entry, fpcr);
+                assert_eq!(
+                    actual.outcome.state_delta, expected.outcome.state_delta,
+                    "{} {} fpcr={fpcr:x}",
+                    form.mnemonic, form.encoding
+                );
+            }
+            *tested.entry(route).or_default() += 1;
+        }
+        let route = format!("{}.apple_apflg", form.mnemonic);
+        if let Some(program) = authored.get(route.as_str()) {
+            for enabled in [0, 1] {
+                for nzcv in 0..16 {
+                    check_lifted_route(
+                        program,
+                        form.representative_word,
+                        nzcv,
+                        &[
+                            (regmap::REG_APPLE_APFLG_ENABLED, enabled),
+                            (regmap::REG_APPLE_APFLG_FLAGS, 3),
+                        ],
+                    );
+                }
+            }
+            *tested.entry(route).or_default() += 1;
+        }
     }
     let untested: Vec<&str> = authored
         .keys()

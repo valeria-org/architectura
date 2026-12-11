@@ -774,6 +774,14 @@ fn environment(case: &Case) -> ConcreteEnvironment {
         env.set_register(register, bv(value, register.bits))
             .unwrap();
     };
+    // The x87 unit is available (CR0.EM/TS clear) and reports native #MF
+    // (CR0.NE set); real-address mode leaves protection and paging off.
+    let cr0 = if case.rep.mode == REAL16 {
+        0x30
+    } else {
+        0x8005_0033
+    };
+    set(regmap::system(regmap::CR_BASE, 64), cr0);
     for (p, &value) in case.st.iter().enumerate() {
         set(physical(regmap::ST_BASE + p as u32, 80), value);
     }

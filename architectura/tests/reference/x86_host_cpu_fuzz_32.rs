@@ -2120,6 +2120,33 @@ impl FloatingPointEnvironment for HostEnv {
         self.fp_requests += 1;
         let fail =
             |detail: &str| EnvironmentError::unsupported("floating point", detail.to_string());
+        // The Rust operators below round to nearest. A directed binary
+        // operation runs on the host under that MXCSR.RC; negation is exact.
+        if let Some(rc) = request.rounding().and_then(host_profile::directed_rc) {
+            match request {
+                FloatingPointRequest::Binary {
+                    op,
+                    left,
+                    right,
+                    bits,
+                    ..
+                } => {
+                    let value = host_profile::directed_binop(
+                        *op,
+                        *bits,
+                        left.low_u64(),
+                        right.low_u64(),
+                        rc,
+                    )
+                    .ok_or_else(|| fail("unsupported directed binop"))?;
+                    return Ok((fp_bits(value, *bits)?, 0));
+                }
+                FloatingPointRequest::Unary {
+                    op: FpUnOp::Neg, ..
+                } => {}
+                _ => return Err(fail("directed rounding outside the host IEEE oracle")),
+            }
+        }
         let value = match request {
             FloatingPointRequest::Binary {
                 op,
@@ -2662,13 +2689,20 @@ fn execute_archsem_in(
         .ok_or_else(|| AsemError::Refused("semantic index out of range".into()))?;
 
     let mut environment = HostEnv::new();
-    // The compatibility-mode guest shares the task's OS-managed vector state.
-    let avx = u64::from(std::is_x86_feature_detected!("avx"));
-    let avx512 = u64::from(std::is_x86_feature_detected!("avx512f"));
+    // The compatibility-mode guest shares the task's OS-managed extended
+    // state, including the XFD arming of AMX tile data without permission.
+    let xstate = &*host_profile::XSTATE;
     for (cid, value) in [
         (regmap::CR_BASE, 0x8005_0033),
-        (regmap::CR_BASE + 4, 0x600 | (avx << 18)),
-        (regmap::XCR0, 3 | (avx << 2) | (avx512 * 0xe0)),
+        (
+            regmap::CR_BASE + 4,
+            0x600 | (u64::from(xstate.osxsave) << 18),
+        ),
+        (regmap::XCR0, xstate.xcr0),
+        (
+            regmap::IA32_XFD,
+            u64::from(xstate.tiles && !xstate.tile_data) << 18,
+        ),
     ] {
         environment.set_register(
             regmap::system(cid, 64),

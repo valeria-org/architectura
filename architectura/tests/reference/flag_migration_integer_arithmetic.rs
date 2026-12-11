@@ -17,19 +17,21 @@ mod harness;
 #[path = "baselines/integer_arithmetic_baseline.rs"]
 mod integer_arithmetic_baseline;
 
-use architectura_core::Flag;
+use architectura::x86::regmap;
+use architectura_core::{Flag, SemProgram};
 use harness::{
-    assert_semantics_preserved, assert_semantics_preserved_over, current, determinate_flags,
-    execute, Shape,
+    assert_semantics_preserved_over, current, determinate_flags, execute, execute_with_registers,
+    flag_effects, input_vectors, Shape,
 };
 
 /// The flags MUL/IMUL architecturally *define*: CF and OF.
 ///
 /// SF, ZF, AF, and PF are undefined after both instructions (SDM Vol. 2A,
 /// MUL/IMUL). The pre-rewrite baseline pinned them to result-derived values and
-/// AF to zero, which the Asem source reproduced; that was a modelling bug and
-/// the current source writes a fresh `unspecified` choice per flag instead, so
-/// the equivalence check is narrowed to the two defined flags.
+/// AF to zero, which the Asem source reproduced; that was a modelling bug. The
+/// current source makes them a machine-profile choice (`MUL_IMUL_STATUS_FLAGS`)
+/// whose generic profile writes a fresh `unspecified` choice per flag, so the
+/// equivalence check is narrowed to the two defined flags.
 const MUL_DEFINED_FLAGS: [Flag; 2] = [Flag::Carry, Flag::Overflow];
 
 const IMPLICIT_SHAPE: Shape = Shape {
@@ -84,24 +86,117 @@ const DIVIDE_SHAPE: Shape = Shape {
     destination: 0,
 };
 
+/// Every status flag, as `flag_effects` labels them.
+const ALL_STATUS_FLAGS: [&str; 6] = ["aux_carry", "carry", "overflow", "parity", "sign", "zero"];
+
+/// DIV/IDIV define none of the six status flags: "The CF, OF, SF, ZF, AF, and
+/// PF flags are undefined" (SDM Vol. 2A, DIV/IDIV). The baseline wrote a fresh
+/// `unspecified` choice to each of them in every form. The audited source keeps
+/// that as the generic machine profile and adds two measured ones —
+/// `DIV_PRESERVES_STATUS` leaves all six alone, `DIV_ZEN_STATUS` writes the
+/// Zen pattern — so the six writes are now guarded by the profile choice. That
+/// is a deliberate change of certainty, from form-dependent to conditional, and
+/// is asserted as one; nothing else about the clobber may change.
+///
+/// No flag value is compared: none is defined. What is compared on every input
+/// is whether it faults (#DE) and, under the generic profile the reference
+/// oracle selects, that all six flags are still written.
+fn assert_divide_flags_stay_undefined(
+    name: &'static str,
+    baseline: &'static SemProgram,
+    current: &'static SemProgram,
+) {
+    let before = flag_effects(name, baseline);
+    let after = flag_effects(name, current);
+    for (side, effects, certainty) in [
+        ("baseline", &before, "Write/FormDependent"),
+        ("current", &after, "Write/Conditional"),
+    ] {
+        assert_eq!(
+            effects.keys().copied().collect::<Vec<_>>(),
+            ALL_STATUS_FLAGS,
+            "{name}: the {side} program must clobber exactly the six status flags"
+        );
+        for label in ALL_STATUS_FLAGS {
+            assert_eq!(
+                effects[label],
+                [certainty],
+                "{name}: {side} declared effect on {label}"
+            );
+        }
+    }
+    assert_eq!(
+        determinate_flags(name, baseline),
+        determinate_flags(name, current),
+        "{name}: the profile choice must not change which flags are written"
+    );
+
+    // The harness hashes `RDX:RAX` from the divisor, which makes nearly every
+    // signed quotient overflow; the dividend is therefore also swept over
+    // explicit `(RDX, RAX)` pairs around both signs and the overflow boundary.
+    let accumulator = [regmap::gpr(regmap::RDX, 64), regmap::gpr(regmap::RAX, 64)];
+    let dividends: [Option<(u64, u64)>; 7] = [
+        None,
+        Some((0, 0)),
+        Some((0, 1)),
+        Some((0, i64::MAX as u64)),
+        Some((u64::MAX, u64::MAX)),
+        Some((u64::MAX, 1 << 63)),
+        Some((1, 0)),
+    ];
+    let (mut faulted, mut completed) = (0, 0);
+    for vector in input_vectors(DIVIDE_SHAPE, 96) {
+        for dividend in dividends {
+            let registers: Vec<_> = dividend
+                .map(|(high, low)| vec![(accumulator[0], high), (accumulator[1], low)])
+                .unwrap_or_default();
+            for flags_in in [0u64, 0b11_1111, 0b01_0101] {
+                let run = |program| {
+                    execute_with_registers(
+                        name,
+                        program,
+                        DIVIDE_SHAPE,
+                        &vector,
+                        &registers,
+                        flags_in,
+                        &[],
+                    )
+                };
+                let (before, after) = (run(baseline), run(current));
+                assert_eq!(
+                    before, after,
+                    "{name}: divisor {vector:x?}, dividend {dividend:x?}, incoming flags \
+                     {flags_in:#08b} fault or clobber flags differently after the rewrite"
+                );
+                // #DE leaves through an architectural exit; a completed division
+                // falls through.
+                if after.completion.starts_with("ArchitecturalExit") {
+                    faulted += 1;
+                } else {
+                    assert_eq!(
+                        after.written.iter().copied().collect::<Vec<_>>(),
+                        ALL_STATUS_FLAGS,
+                        "{name}: the generic profile must clobber all six flags on \
+                         divisor {vector:x?}, dividend {dividend:x?}"
+                    );
+                    completed += 1;
+                }
+            }
+        }
+    }
+    // Both halves must be exercised, or the comparison above is vacuous.
+    assert!(faulted > 0, "{name}: no input raised #DE");
+    assert!(completed > 0, "{name}: no input completed the division");
+}
+
 #[test]
 fn div_flag_semantics_survive_the_rewrite() {
-    assert_semantics_preserved(
-        "DIV",
-        &integer_arithmetic_baseline::DIV,
-        current("DIV"),
-        DIVIDE_SHAPE,
-    );
+    assert_divide_flags_stay_undefined("DIV", &integer_arithmetic_baseline::DIV, current("DIV"));
 }
 
 #[test]
 fn idiv_flag_semantics_survive_the_rewrite() {
-    assert_semantics_preserved(
-        "IDIV",
-        &integer_arithmetic_baseline::IDIV,
-        current("IDIV"),
-        DIVIDE_SHAPE,
-    );
+    assert_divide_flags_stay_undefined("IDIV", &integer_arithmetic_baseline::IDIV, current("IDIV"));
 }
 
 /// A guard on the harness itself: if the baseline and the current program were

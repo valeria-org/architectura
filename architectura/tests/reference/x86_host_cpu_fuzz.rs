@@ -207,6 +207,11 @@ fn denied_mnemonic(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Rdrand
             | Mnemonic::Rdseed
             | Mnemonic::Rdpid
+            | Mnemonic::Rdpkru
+            | Mnemonic::Wrpkru
+            // Without UINTR, F3-prefixed CLUI/STUI execute as RDPKRU/WRPKRU.
+            | Mnemonic::Clui
+            | Mnemonic::Stui
             | Mnemonic::Wrfsbase
             | Mnemonic::Wrgsbase
             | Mnemonic::Swapgs
@@ -1305,6 +1310,36 @@ impl FloatingPointEnvironment for HostFpEnv {
     ) -> Result<(BitVector, u32), EnvironmentError> {
         let fail =
             |detail: &str| EnvironmentError::unsupported("floating point", detail.to_string());
+        // The Rust operators below round to nearest. A directed binary
+        // operation runs on the host under that MXCSR.RC; negation is exact.
+        if let Some(rc) = request.rounding().and_then(host_profile::directed_rc) {
+            match request {
+                FloatingPointRequest::Binary {
+                    op,
+                    left,
+                    right,
+                    bits,
+                    ..
+                } => {
+                    let value = host_profile::directed_binop(
+                        *op,
+                        *bits,
+                        left.low_u64(),
+                        right.low_u64(),
+                        rc,
+                    )
+                    .ok_or_else(|| fail("unsupported directed binop"))?;
+                    let value = BitVector::from_u64(value, *bits).map_err(|error| {
+                        EnvironmentError::failure("floating point", error.to_string())
+                    })?;
+                    return Ok((value, 0));
+                }
+                FloatingPointRequest::Unary {
+                    op: FpUnOp::Neg, ..
+                } => {}
+                _ => return Err(fail("directed rounding outside the host IEEE oracle")),
+            }
+        }
         let value = match request {
             FloatingPointRequest::Binary {
                 op,
@@ -1431,7 +1466,10 @@ impl FloatingPointEnvironment for HostFpEnv {
 
 struct ArchsemOutcome {
     state: HostState,
-    fault: bool,
+    /// The architectural exit's fault name.
+    fault: Option<&'static str>,
+    /// TILECFG afterwards, when the host OS enabled AMX.
+    tiles: Option<[u8; 64]>,
     mem: Option<[u8; STRING_WINDOW_LEN]>,
 }
 
@@ -1764,6 +1802,77 @@ fn compare_x87(instr: &Instruction, host: &HostState, asem: &HostState) -> Vec<S
     diffs
 }
 
+/// Return this thread's tile configuration to its initial state.
+fn release_tiles() {
+    // tilerelease
+    unsafe { core::arch::asm!(".byte 0xc4, 0xe2, 0x78, 0x49, 0xc0", options(nostack)) };
+}
+
+/// This thread's tile configuration image.
+fn tile_config() -> [u8; 64] {
+    let mut image = [0u8; 64];
+    // sttilecfg [rdi]
+    unsafe {
+        core::arch::asm!(
+            ".byte 0xc4, 0xe2, 0x79, 0x49, 0x07",
+            in("rdi") image.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    image
+}
+
+/// Linux keeps the LA57 flag in /proc/cpuinfo only while it runs 5-level
+/// paging (CR4.LA57).
+static LA57: LazyLock<bool> = LazyLock::new(|| {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .is_ok_and(|info| info.split_whitespace().any(|flag| flag == "la57"))
+});
+
+/// Linux user-mode execution enables x87 and SSE, and FSGSBASE when the
+/// kernel reports it in AT_HWCAP2. CR4.OSXSAVE, CR4.LA57, XCR0 and the AMX
+/// tile-data permission are this process's, which has not enabled linear
+/// address masking (CR3.LAM_U48/U57 clear; the page-table base is not
+/// modeled). RDFSBASE/RDGSBASE read this thread's bases. `run_case` releases
+/// the host tiles before each case, so TILECFG starts in its initial state.
+fn seed_host_control_registers(environment: &mut HostFpEnv) {
+    const HWCAP2_FSGSBASE: u64 = 1 << 1;
+    const ARCH_GET_FS: i64 = 0x1003;
+    const ARCH_GET_GS: i64 = 0x1004;
+    let xstate = &*host_profile::XSTATE;
+    let osxsave = u64::from(xstate.osxsave);
+    let la57 = u64::from(*LA57);
+    let fsgsbase = u64::from(unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_FSGSBASE != 0);
+    let xfd = u64::from(xstate.tiles && !xstate.tile_data) << 18;
+    let base = |code: i64| {
+        let mut base = 0u64;
+        let status = unsafe { libc::syscall(libc::SYS_arch_prctl, code, &raw mut base) };
+        assert_eq!(status, 0, "arch_prctl({code:#x})");
+        base
+    };
+    for (cid, value) in [
+        (regmap::CR_BASE, 0x8005_0033),
+        (regmap::CR_BASE + 3, 0),
+        (
+            regmap::CR_BASE + 4,
+            0x600 | (la57 << 12) | (fsgsbase << 16) | (osxsave << 18),
+        ),
+        (regmap::XCR0, xstate.xcr0),
+        (regmap::IA32_XFD, xfd),
+        (regmap::FS_BASE, base(ARCH_GET_FS)),
+        (regmap::GS_BASE, base(ARCH_GET_GS)),
+    ] {
+        environment.set_register(
+            regmap::system(cid, 64),
+            BitVector::from_u64(value, 64).unwrap(),
+        );
+    }
+    environment.set_register(
+        regmap::system(regmap::TILECFG, 512),
+        BitVector::zero(512).unwrap(),
+    );
+}
+
 fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, String> {
     let decoded = host_profile::decoder()
         .decode(bytes, VA, &decode_context())
@@ -1788,20 +1897,7 @@ fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, St
     }
 
     let mut environment = HostFpEnv::new();
-    // Linux user-mode execution enables SSE. Rust's AVX feature probes also
-    // require the corresponding OS-managed XCR0 state.
-    let avx = u64::from(std::is_x86_feature_detected!("avx"));
-    let avx512 = u64::from(std::is_x86_feature_detected!("avx512f"));
-    for (cid, value) in [
-        (regmap::CR_BASE, 0x8005_0033),
-        (regmap::CR_BASE + 4, 0x600 | (avx << 18)),
-        (regmap::XCR0, 3 | (avx << 2) | (avx512 * 0xe0)),
-    ] {
-        environment.set_register(
-            regmap::system(cid, 64),
-            BitVector::from_u64(value, 64).unwrap(),
-        );
-    }
+    seed_host_control_registers(&mut environment);
     for cid in 0..16u32 {
         if cid == regmap::RSP && start.gpr[regmap::RSP as usize] == 0 {
             continue;
@@ -1890,10 +1986,11 @@ fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, St
     let execution = emitter.finish_vm(control);
     match execution.completion {
         Ok(ReferenceCompletion::Control(_)) => {}
-        Ok(ReferenceCompletion::ArchitecturalExit(_)) => {
+        Ok(ReferenceCompletion::ArchitecturalExit(exit)) => {
             return Ok(ArchsemOutcome {
                 state: *start,
-                fault: true,
+                fault: Some(exit.kind.name),
+                tiles: None,
                 mem: None,
             });
         }
@@ -1920,9 +2017,20 @@ fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, St
         apply_register_delta(&mut out, delta, instruction.instruction().encoding());
     }
     let mem = start_uses_string_arena(start).then(|| environment.snapshot_string_window());
+    let tiles = host_profile::XSTATE.tiles.then(|| {
+        let config = environment
+            .read_register(regmap::system(regmap::TILECFG, 512))
+            .expect("TILECFG is seeded");
+        let mut image = [0u8; 64];
+        for (bytes, limb) in image.as_chunks_mut::<8>().0.iter_mut().zip(config.limbs()) {
+            *bytes = limb.to_le_bytes();
+        }
+        image
+    });
     Ok(ArchsemOutcome {
         state: out,
-        fault: false,
+        fault: None,
+        tiles,
         mem,
     })
 }
@@ -3465,13 +3573,16 @@ fn run_case(instr: &Instruction, bytes: &[u8], mismatches: &mut Vec<Mismatch>, s
         if arena {
             prepare_string_arena();
         }
+        if host_profile::XSTATE.tiles {
+            release_tiles();
+        }
         let host = match host::execute(bytes, start, trap) {
             Ok(state) => state,
             Err(HostFault::Ill) => {
                 if let Some(expected) = remaining_crypto_oracle(instr, start) {
                     match execute_archsem(bytes, start) {
                         Ok(asem) => {
-                            if asem.fault {
+                            if asem.fault.is_some() {
                                 stats.mismatches += 1;
                                 mismatches.push(Mismatch {
                                     mnemonic: format!("{:?}", instr.mnemonic()),
@@ -3510,7 +3621,7 @@ fn run_case(instr: &Instruction, bytes: &[u8], mismatches: &mut Vec<Mismatch>, s
             }
             Err(HostFault::Fpe) => {
                 match execute_archsem(bytes, start) {
-                    Ok(asem) if asem.fault => {
+                    Ok(asem) if asem.fault.is_some() => {
                         note_compared(instr, start, stats);
                     }
                     Ok(_) => {
@@ -3528,7 +3639,7 @@ fn run_case(instr: &Instruction, bytes: &[u8], mismatches: &mut Vec<Mismatch>, s
             Err(HostFault::Segv) if RSI_MISALIGN.with(std::cell::Cell::get) != 0 => {
                 // Misaligned sweep: the host's alignment #GP arrives as SIGSEGV.
                 match execute_archsem(bytes, start) {
-                    Ok(asem) if asem.fault => stats.compared_faults += 1,
+                    Ok(asem) if asem.fault.is_some() => stats.compared_faults += 1,
                     Ok(_) => {
                         stats.mismatches += 1;
                         mismatches.push(Mismatch {
@@ -3541,25 +3652,38 @@ fn run_case(instr: &Instruction, bytes: &[u8], mismatches: &mut Vec<Mismatch>, s
                 }
                 continue;
             }
-            Err(fault) => {
-                stats.skipped_host += 1;
-                if matches!(fault, HostFault::Segv) {
-                    mismatches.push(Mismatch {
-                        mnemonic: format!("{:?}", instr.mnemonic()),
-                        bytes: bytes.to_vec(),
-                        detail: format!("unexpected host fault {fault:?}"),
-                    });
+            Err(HostFault::Segv) => {
+                // SIGSEGV delivers #GP, #SS and #PF, as for an invalid
+                // LDTILECFG image.
+                match execute_archsem(bytes, start) {
+                    Ok(asem) if matches!(asem.fault, Some("#GP" | "#SS" | "#PF")) => {
+                        stats.compared_faults += 1;
+                    }
+                    Ok(asem) => {
+                        stats.mismatches += 1;
+                        mismatches.push(Mismatch {
+                            mnemonic: format!("{:?}", instr.mnemonic()),
+                            bytes: bytes.to_vec(),
+                            detail: format!("host SIGSEGV but archsem {:?}", asem.fault),
+                        });
+                    }
+                    Err(_) => stats.skipped_archsem += 1,
                 }
+                continue;
+            }
+            Err(_) => {
+                stats.skipped_host += 1;
                 return;
             }
         };
+        let host_tiles = host_profile::XSTATE.tiles.then(tile_config);
         let host_mem = arena.then(snapshot_string_window);
         if arena {
             prepare_string_arena();
         }
         match execute_archsem(bytes, start) {
             Ok(asem) => {
-                if asem.fault {
+                if asem.fault.is_some() {
                     stats.mismatches += 1;
                     mismatches.push(Mismatch {
                         mnemonic: format!("{:?}", instr.mnemonic()),
@@ -3583,6 +3707,15 @@ fn run_case(instr: &Instruction, bytes: &[u8], mismatches: &mut Vec<Mismatch>, s
                         mnemonic: format!("{:?}", instr.mnemonic()),
                         bytes: bytes.to_vec(),
                         detail,
+                    });
+                    return;
+                }
+                if host_tiles != asem.tiles {
+                    stats.mismatches += 1;
+                    mismatches.push(Mismatch {
+                        mnemonic: format!("{:?}", instr.mnemonic()),
+                        bytes: bytes.to_vec(),
+                        detail: format!("TILECFG: host={host_tiles:02x?} asem={:02x?}", asem.tiles),
                     });
                     return;
                 }
@@ -3692,7 +3825,7 @@ fn double_shifts_match_the_host_cpu_at_every_width_and_count() {
                     prepare_string_arena();
                 }
                 let asem = match execute_archsem(&bytes, &start) {
-                    Ok(asem) if !asem.fault => asem,
+                    Ok(asem) if asem.fault.is_none() => asem,
                     Ok(_) => {
                         mismatches.push(Mismatch {
                             mnemonic: format!("{:?}", instr.mnemonic()),
@@ -4710,6 +4843,7 @@ fn gs_fx_archsem(
     let index = sem_index(instruction.instruction()).ok_or("no semantic index")?;
     let entry = lookup(X86_SEMANTICS, index).ok_or("semantic index out of range")?;
     let mut environment = HostFpEnv::new();
+    seed_host_control_registers(&mut environment);
     environment.set_register(regmap::gpr(regmap::RSI, 64), bv(offset, 64));
     environment.set_register(regmap::system(regmap::GS_BASE, 64), bv(gs_base, 64));
     seed_fx_environment(&mut environment, seed, mxcsr_mask);
@@ -5061,6 +5195,7 @@ fn rep_pf_archsem(
     let index = sem_index(instruction.instruction()).ok_or("no semantic index")?;
     let entry = lookup(X86_SEMANTICS, index).ok_or("semantic index out of range")?;
     let mut environment = HostFpEnv::new();
+    seed_host_control_registers(&mut environment);
     for (cid, value) in [
         (regmap::RAX, rax),
         (regmap::RCX, start.rcx),
@@ -5475,6 +5610,7 @@ fn write_probe_archsem(
     let index = sem_index(instruction.instruction()).ok_or("no semantic index")?;
     let entry = lookup(X86_SEMANTICS, index).ok_or("semantic index out of range")?;
     let mut environment = HostFpEnv::new();
+    seed_host_control_registers(&mut environment);
     environment.set_register(regmap::gpr(regmap::RDI, 64), bv(rdi, 64));
     if let Some(stack) = stack {
         environment.set_register(regmap::gpr(regmap::RSP, 64), bv(stack, 64));
