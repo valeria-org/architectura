@@ -2689,13 +2689,20 @@ fn execute_archsem_in(
         .ok_or_else(|| AsemError::Refused("semantic index out of range".into()))?;
 
     let mut environment = HostEnv::new();
-    // The compatibility-mode guest shares the task's OS-managed vector state.
-    let avx = u64::from(std::is_x86_feature_detected!("avx"));
-    let avx512 = u64::from(std::is_x86_feature_detected!("avx512f"));
+    // The compatibility-mode guest shares the task's OS-managed extended
+    // state, including the XFD arming of AMX tile data without permission.
+    let xstate = &*host_profile::XSTATE;
     for (cid, value) in [
         (regmap::CR_BASE, 0x8005_0033),
-        (regmap::CR_BASE + 4, 0x600 | (avx << 18)),
-        (regmap::XCR0, 3 | (avx << 2) | (avx512 * 0xe0)),
+        (
+            regmap::CR_BASE + 4,
+            0x600 | (u64::from(xstate.osxsave) << 18),
+        ),
+        (regmap::XCR0, xstate.xcr0),
+        (
+            regmap::IA32_XFD,
+            u64::from(xstate.tiles && !xstate.tile_data) << 18,
+        ),
     ] {
         environment.set_register(
             regmap::system(cid, 64),

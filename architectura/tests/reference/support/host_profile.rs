@@ -239,6 +239,57 @@ pub static SSE4A: LazyLock<Option<Sse4aProfile>> = LazyLock::new(|| {
     })
 });
 
+/// The OS-managed extended state this process runs with.
+pub struct XstateProfile {
+    /// CR4.OSXSAVE, which CPUID.1:ECX[27] reflects.
+    pub osxsave: bool,
+    /// XCR0; x87 and SSE alone without OSXSAVE.
+    pub xcr0: u64,
+    /// The OS enabled the AMX components (XCR0[18:17]).
+    pub tiles: bool,
+    /// Linux granted this process XTILEDATA, so the kernel resolves the XFD
+    /// `#NM` of the first tile-data use instead of raising SIGILL.
+    pub tile_data: bool,
+}
+
+pub static XSTATE: LazyLock<XstateProfile> = LazyLock::new(|| {
+    const TILE_COMPONENTS: u64 = 0x6_0000;
+    const ARCH_REQ_XCOMP_PERM: i64 = 0x1023;
+    const XFEATURE_XTILEDATA: i64 = 18;
+    let osxsave = core::arch::x86_64::__cpuid(1).ecx & (1 << 27) != 0;
+    let xcr0 = if osxsave {
+        let (low, high): (u32, u32);
+        unsafe {
+            core::arch::asm!(
+                "xgetbv",
+                in("ecx") 0,
+                out("eax") low,
+                out("edx") high,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        u64::from(low) | (u64::from(high) << 32)
+    } else {
+        3
+    };
+    let tiles = xcr0 & TILE_COMPONENTS == TILE_COMPONENTS;
+    // Without the permission Linux keeps IA32_XFD[18] armed for this process.
+    let tile_data = tiles
+        && unsafe {
+            libc::syscall(
+                libc::SYS_arch_prctl,
+                ARCH_REQ_XCOMP_PERM,
+                XFEATURE_XTILEDATA,
+            )
+        } == 0;
+    XstateProfile {
+        osxsave,
+        xcr0,
+        tiles,
+        tile_data,
+    }
+});
+
 /// MXCSR.RC of a directed rounding mode. `None` for round-to-nearest and for
 /// the dynamic mode, which follows the harnesses' round-to-nearest MXCSR, as
 /// the Rust operators do.
