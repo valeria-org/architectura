@@ -84,7 +84,8 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
     // Four legacy routes, the four VEX ones, and the four REX.W explicit-length
     // ones. The VEX routes instantiate the same templates — `pcmpestri.pdf`
     // states the flag paragraph once, ahead of any encoding split, so the AVX
-    // row's behaviour is identical. The REX.W routes instantiate them at
+    // row's behaviour is identical apart from its activation check. The REX.W
+    // routes instantiate them at
     // `len_bits = 64` instead, which changes only the length-derivation slots;
     // the phase machine this test pins is the same shape, so they are asserted
     // here too.
@@ -92,23 +93,41 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
 
     // Slot counts and numbers are the compiler's allocation now that the
     // source pins none (the predecessor pinned 64 slots); the streams are the
-    // pinned predecessor's renumbered. Each `V` mask route adds the zero for
-    // the XMM0 upper-bit write and each `64` route its 64-bit lane constant.
+    // pinned predecessor's renumbered. The SSE activation prologue adds six
+    // slots and the AVX one eight; each `V` mask route adds the zero for the
+    // XMM0 upper-bit write and each `64` route its 64-bit lane constant.
     for (name, slots) in [
-        ("PCMPESTRI", 48),
-        ("PCMPESTRM", 47),
-        ("PCMPISTRI", 48),
-        ("PCMPISTRM", 47),
-        ("VPCMPESTRI", 48),
-        ("VPCMPESTRM", 48),
-        ("VPCMPISTRI", 48),
-        ("VPCMPISTRM", 48),
-        ("PCMPESTRI64", 49),
-        ("PCMPESTRM64", 48),
-        ("VPCMPESTRI64", 49),
-        ("VPCMPESTRM64", 49),
+        ("PCMPESTRI", 54),
+        ("PCMPESTRM", 53),
+        ("PCMPISTRI", 54),
+        ("PCMPISTRM", 53),
+        ("VPCMPESTRI", 56),
+        ("VPCMPESTRM", 56),
+        ("VPCMPISTRI", 56),
+        ("VPCMPISTRM", 56),
+        ("PCMPESTRI64", 55),
+        ("PCMPESTRM64", 54),
+        ("VPCMPESTRI64", 57),
+        ("VPCMPESTRM64", 57),
     ] {
         let program = route(&unit, name).program.as_program();
+        // SDM Exceptions Type 4: every route opens with the activation check
+        // (CR0/CR4 for SSE, XCR0/OSXSAVE for VEX), which ends in a #UD trap
+        // followed by the CR0.TS #NM trap. The phase machine follows it.
+        let prologue = program
+            .ops
+            .iter()
+            .position(|op| matches!(op, MicroOpRef::ReadOp { op: 0, .. }))
+            .unwrap_or_else(|| panic!("{name}: operand 0 is never read"));
+        let traps: Vec<&str> = program.ops[..prologue]
+            .iter()
+            .filter_map(|op| match op {
+                MicroOpRef::TrapIf { kind, .. } => Some(kind.name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(traps, ["#UD", "#NM"], "{name}: activation prologue traps");
+        let ops = &program.ops[prologue..];
         assert_eq!(program.n_slots, slots, "{name}: slot count");
         // The STRI routes lead with two constants and the STRM routes with
         // one: `v7` only ever fed the index-writing output phase, so the mask
@@ -119,9 +138,9 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
         let family = name.trim_start_matches('V').trim_end_matches("64");
         let phases = if family.ends_with('I') { 10 } else { 9 };
         let base = phases - 6;
-        assert_eq!(program.ops.len(), phases, "{name}: top-level phase count");
+        assert_eq!(ops.len(), phases, "{name}: top-level phase count");
         assert!(matches!(
-            program.ops[0],
+            ops[0],
             MicroOpRef::ReadOp {
                 dst: 0,
                 op: 0,
@@ -129,52 +148,50 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
             }
         ));
         assert!(matches!(
-            program.ops[1],
+            ops[1],
             MicroOpRef::ReadOp {
                 dst: 1,
                 op: 1,
                 w: ImmExprRef::Lit(128)
             }
         ));
-        assert!(matches!(
-            program.ops[2],
+        let MicroOpRef::Const {
+            dst: one,
+            val: ImmExprRef::Lit(1),
+            w: ImmExprRef::Lit(32),
+        } = ops[2]
+        else {
+            panic!("{name}: third op must be the 32-bit constant 1");
+        };
+        let zero = family.ends_with('I').then(|| match ops[3] {
             MicroOpRef::Const {
-                dst: 2,
-                val: ImmExprRef::Lit(1),
-                w: ImmExprRef::Lit(32)
-            }
-        ));
-        if family.ends_with('I') {
-            assert!(matches!(
-                program.ops[3],
-                MicroOpRef::Const {
-                    dst: 3,
-                    val: ImmExprRef::Lit(0),
-                    w: ImmExprRef::Lit(32)
-                }
-            ));
-        }
-        // The validity phase starts at the first slot after those constants.
-        let first_phase_slot = if family.ends_with('I') { 4 } else { 3 };
+                dst,
+                val: ImmExprRef::Lit(0),
+                w: ImmExprRef::Lit(32),
+            } => dst,
+            ref other => panic!("{name}: fourth op must be the 32-bit constant 0, found {other:?}"),
+        });
+        // Slot numbers are the compiler's allocation; what stays pinned is that
+        // the validity phase does not overwrite the operands or the constants
+        // that stay live into the output phase.
+        let live = [0, 1, one];
+        let first_phase_slot_is_fresh = |dst| !live.contains(&dst) && Some(dst) != zero;
         for offset in 0..5 {
-            assert!(matches!(
-                program.ops[base + offset],
-                MicroOpRef::Unroll { .. }
-            ));
+            assert!(matches!(ops[base + offset], MicroOpRef::Unroll { .. }));
         }
         assert!(matches!(
-            program.ops[phases - 1],
+            ops[phases - 1],
             MicroOpRef::Return(EffectSpecRef::FallThrough)
         ));
 
-        let validity = phase(&program.ops[base]);
+        let validity = phase(&ops[base]);
         // The VEX routes carry a `V` prefix but are the same explicit- vs
         // implicit-length families, so the discriminator has to ignore it.
         if family.starts_with("PCMPESTR") {
             assert!(matches!(
                 validity.first(),
                 Some(MicroOpRef::ReadReg { dst, reg: RegRef::Named(reg), .. })
-                    if reg.cid == 0 && *dst == first_phase_slot
+                    if reg.cid == 0 && first_phase_slot_is_fresh(*dst)
             ));
         } else {
             assert!(matches!(
@@ -183,24 +200,22 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
                     dst,
                     val: ImmExprRef::Lit(0),
                     w: ImmExprRef::Lit(32)
-                }) if *dst == first_phase_slot
+                }) if first_phase_slot_is_fresh(*dst)
             ));
         }
 
-        let aggregation = phase(&program.ops[base + 1]);
+        let aggregation = phase(&ops[base + 1]);
         assert_eq!(aggregation.len(), 1, "{name}: aggregation dispatch wrapper");
         assert!(matches!(aggregation[0], MicroOpRef::StaticIf { .. }));
-        let polarity = phase(&program.ops[base + 2]);
+        let polarity = phase(&ops[base + 2]);
         assert_eq!(polarity.len(), 1, "{name}: polarity dispatch wrapper");
         assert!(matches!(polarity[0], MicroOpRef::StaticIf { .. }));
 
-        let output = phase(&program.ops[base + 3]);
+        let output = phase(&ops[base + 3]);
         if family.ends_with('I') {
             assert_eq!(output.len(), 6, "{name}: STRI output body");
-            // The index compare reuses a validity-phase slot that is dead by
-            // the output phase.
-            let index_slot = if family.starts_with("PCMPESTR") { 4 } else { 6 };
-            assert!(matches!(output[0], MicroOpRef::Cmp { dst, .. } if dst == index_slot));
+            // The index compare tests against the shared zero constant.
+            assert!(matches!(output[0], MicroOpRef::Cmp { b, .. } if Some(b) == zero));
             assert!(matches!(
                 output.last(),
                 Some(MicroOpRef::WriteReg { reg: RegRef::Named(reg), w: ImmExprRef::Lit(64), .. })
@@ -239,7 +254,7 @@ fn all_routes_preserve_the_handwritten_phase_machine_shape() {
         // self-contained body writing each of the six status flags exactly once.
         // Value equivalence across the rewrite is proved separately, by
         // `archsem-ref/tests/flag_migration_pcmpstr.rs`.
-        let flags = phase(&program.ops[base + 4]);
+        let flags = phase(&ops[base + 4]);
         let mut written: Vec<Flag> = flags
             .iter()
             .filter_map(|op| match op {

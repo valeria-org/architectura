@@ -4940,7 +4940,9 @@ mod tests {
                 // change executable definitions while preserving all 5,542 keys.
                 // CPU-profile choices change only the bodies of the 14 CMPS/SCAS
                 // profile records and the two FXSAVE records.
-                "12ce49aa0f956044",
+                // The PCMPxSTRx activation checks (SDM Exceptions Type 4) change
+                // only `semantic_definition` of the 12 PCMPxSTRx records.
+                "3c79096f8805c897",
             ),
             (
                 "arm64",

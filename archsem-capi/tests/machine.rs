@@ -4138,6 +4138,7 @@ fn x86_vex_pcmpstrm_zeroes_the_upper_xmm0_lanes() {
         ),
     ] {
         let machine = Machine::new(abi::ARCH_X86_64, 0);
+        enable_simd(&machine);
         set_vector(&machine, "zmm0", &[0x6463_6261, 0, 5, 5, 6, 6, 7, 7]);
         set_vector(&machine, "zmm1", &[0x6463_6261, 0, 0, 0, 0, 0, 0, 0]);
         machine.set("rax", 4);
@@ -4152,6 +4153,98 @@ fn x86_vex_pcmpstrm_zeroes_the_upper_xmm0_lanes() {
             vec![5, 5, 6, 6, 7, 7]
         };
         assert_eq!(upper, expected, "{name}");
+    }
+}
+
+/// PCMPxSTRx follow SDM Exceptions Type 4: the legacy forms need CR0.EM clear
+/// and CR4.OSFXSR set, the VEX forms CR4.OSXSAVE and XCR0[2:1], and both raise
+/// #NM while CR0.TS is set.
+#[test]
+fn x86_pcmpstr_forms_check_sse_and_avx_activation() {
+    const CR0_EM: u64 = 1 << 2;
+    const CR0_TS: u64 = 1 << 3;
+    const CR4_ENABLED: u64 = (1 << 9) | (1 << 10) | (1 << 18);
+    const CR4_OSFXSR: u64 = 1 << 9;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    for (name, code, vex) in [
+        (
+            "pcmpestri",
+            &[0x66, 0x0f, 0x3a, 0x61, 0xc1, 0x00][..],
+            false,
+        ),
+        (
+            "pcmpestrm",
+            &[0x66, 0x0f, 0x3a, 0x60, 0xc1, 0x00][..],
+            false,
+        ),
+        (
+            "pcmpistri",
+            &[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x00][..],
+            false,
+        ),
+        (
+            "pcmpistrm",
+            &[0x66, 0x0f, 0x3a, 0x62, 0xc1, 0x00][..],
+            false,
+        ),
+        (
+            "vpcmpestri",
+            &[0xc4, 0xe3, 0x79, 0x61, 0xc1, 0x00][..],
+            true,
+        ),
+        (
+            "vpcmpestrm",
+            &[0xc4, 0xe3, 0x79, 0x60, 0xc1, 0x00][..],
+            true,
+        ),
+        (
+            "vpcmpistri",
+            &[0xc4, 0xe3, 0x79, 0x63, 0xc1, 0x00][..],
+            true,
+        ),
+        (
+            "vpcmpistrm",
+            &[0xc4, 0xe3, 0x79, 0x62, 0xc1, 0x00][..],
+            true,
+        ),
+    ] {
+        // (case, CR0, CR4, XCR0, expected fault)
+        let mut cases = vec![
+            ("enabled", 0, CR4_ENABLED, 7, None),
+            ("CR0.TS", CR0_TS, CR4_ENABLED, 7, Some("#NM")),
+        ];
+        if vex {
+            cases.extend([
+                ("CR0.EM", CR0_EM, CR4_ENABLED, 7, None),
+                ("no OSXSAVE", 0, CR4_ENABLED & !CR4_OSXSAVE, 7, Some("#UD")),
+                ("XCR0 without YMM", 0, CR4_ENABLED, 3, Some("#UD")),
+            ]);
+        } else {
+            cases.extend([
+                ("CR0.EM", CR0_EM, CR4_ENABLED, 7, Some("#UD")),
+                ("no OSFXSR", 0, CR4_ENABLED & !CR4_OSFXSR, 7, Some("#UD")),
+                ("XCR0 without YMM", 0, CR4_ENABLED, 3, None),
+            ]);
+        }
+        for (case, cr0, cr4, xcr0, fault) in cases {
+            let machine = Machine::new(abi::ARCH_X86_64, 0);
+            machine.set("cr0:64", cr0);
+            machine.set("cr4:64", cr4);
+            set_system(&machine, architectura::x86::regmap::XCR0, xcr0);
+            set_vector(&machine, "zmm0", &[0x6463_6261, 0, 0, 0, 0, 0, 0, 0]);
+            set_vector(&machine, "zmm1", &[0x6463_6261, 0, 0, 0, 0, 0, 0, 0]);
+            machine.set("rax", 4);
+            machine.set("rdx", 4);
+            machine.load(0x1000, code);
+            let outcome = machine.step();
+            match fault {
+                None => assert_eq!(outcome.exit, abi::EXIT_NEXT, "{name} {case}: {outcome:?}"),
+                Some(fault) => {
+                    assert_eq!(outcome.exit, abi::EXIT_FAULT, "{name} {case}: {outcome:?}");
+                    assert_eq!(outcome.detail, fault, "{name} {case}");
+                }
+            }
+        }
     }
 }
 
