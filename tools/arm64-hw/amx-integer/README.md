@@ -24,3 +24,20 @@ both SHA-256 digests before running the comparisons.
 ```sh
 python tools/arm64-hw/amx-integer/check.py replay --scratch target/amx-integer-replay --archive path/to/amx-integer.zip
 ```
+
+## Extract and register transfers
+
+The companion suite checks 258 fixed control words across both extraction axes.
+It covers cross-bank copies, the four legacy widths, lane masks, narrowing
+with integer rounding and saturation, FP32 conversion to FP16 or BF16, and
+two- and four-vector transfers across the end of the X or Y register bank.
+Its matrix oracle compares the complete X/Y/Z state. All 1,032 M5 Pro
+observations matched both the M4 and M5 models. The 160 multi-vector cases
+also distinguish the destination alignment. Rounding the offset down to a
+64-byte row matched every case. The 16-byte and 32-byte alternatives matched
+32 and 64 cases respectively. [Horizontal controls](https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/extr_h.md) · [Vertical controls](https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/extr_v.md)
+
+```sh
+python3 tools/arm64-hw/amx-integer/extract_check.py capture --scratch target/amx-extract --archive target/amx-extract/observed.zip
+python tools/arm64-hw/amx-integer/extract_check.py replay --scratch target/amx-extract-replay --archive path/to/amx-extract.zip
+```

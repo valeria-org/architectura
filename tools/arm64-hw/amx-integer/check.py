@@ -32,7 +32,7 @@ def materialize(work, forms):
     inc, rust = [], []
     for i, case in enumerate(forms):
         steps = [(0x201000 + (op << 5), v) for op, v in case.steps]
-        assert all(op in (18, 20, 22) for op, _ in case.steps)
+        assert all(op in (8, 9, 18, 20, 22) for op, _ in case.steps)
         params = ",".join(f"0x{word:08x},0x{v:016x}ULL" for word, v in steps)
         inc.append(f"{'ONE' if len(steps)==1 else 'TWO'}({i},{params})")
         rust.append("&[" + ",".join(f"(0x{word:08x},0x{v:016x})" for word, v in steps) + "]")
@@ -69,6 +69,21 @@ def build_model(work):
     rsp.write_text("\n".join(args))
     subprocess.run(["rustc", "@" + str(rsp)], check=True)
     return exe
+
+
+def capture_native(work, packet):
+    if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        raise ValueError("capture requires an Apple Silicon Mac")
+    binary = work / "observe"
+    subprocess.run(["cc", "-O2", str(work / "native.c"), "-o", str(binary)], check=True)
+    native = subprocess.check_output([str(binary)], input=packet)
+    identity = dict(
+        cpu=subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
+        macos=subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip(),
+        native_sha256=sha(binary.read_bytes()),
+        utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    )
+    return native, identity
 
 
 def stimuli(forms):
@@ -222,17 +237,7 @@ def main():
             native = xor(z.read("hardware-xor-input.bin"), b"".join(states))
             assert sha(native) == old["native_sha256"]
     elif args.action == "capture":
-        if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
-            p.error("capture requires an Apple Silicon Mac")
-        binary = work / "observe"
-        subprocess.run(["cc", "-O2", str(work / "native.c"), "-o", str(binary)], check=True)
-        native = subprocess.check_output([str(binary)], input=packet)
-        identity = dict(
-            cpu=subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
-            macos=subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip(),
-            native_sha256=sha(binary.read_bytes()),
-            utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        )
+        native, identity = capture_native(work, packet)
     else:
         native = args.raw_native.read_bytes()
         identity = json.loads(args.identity.read_text())
