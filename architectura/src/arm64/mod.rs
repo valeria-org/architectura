@@ -2633,6 +2633,26 @@ mod farm64_tests {
     }
 
     #[test]
+    fn zero_memory_indices_are_constants_in_tile_and_scalar_lifts() {
+        for (word, base) in [
+            (0xe01f_0207, 16), // LD1B {ZA0H.B[W12,7]}, P0/Z, [X16]
+            (0xf87f_7820, 1),  // LDR X0, [X1, XZR, LSL #3]
+            (0xf87f_5820, 1),  // LDR X0, [X1, WZR, UXTW #3]
+        ] {
+            let (_, fragment) = lift_word_ir(word);
+            assert!(fragment.nodes.iter().any(|node| matches!(
+                node, Node::ReadReg { reg, .. } if reg.id == regmap::gpr(base, 64).id
+            )));
+            assert!(
+                !fragment.nodes.iter().any(|node| matches!(
+                    node, Node::ReadReg { reg, .. } if reg.id == regmap::gpr(regmap::XZR, 64).id
+                )),
+                "{word:#010x} must materialize the zero index"
+            );
+        }
+    }
+
+    #[test]
     fn memory_index_extension_precedes_scaling() {
         for (word, expected_kind) in [
             (

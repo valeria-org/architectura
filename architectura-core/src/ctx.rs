@@ -648,6 +648,14 @@ impl<E: IrEmitter> LiftCtx<'_, E> {
         self.arch.register_file.zero_register == Some(desc.id)
     }
 
+    pub(crate) fn read_address_register(&mut self, desc: RegisterDesc) -> E::Value {
+        if self.is_zero_reg(desc) {
+            self.emitter.imm(0, desc.bits)
+        } else {
+            self.emitter.reg(desc)
+        }
+    }
+
     fn compute_address(&mut self, mv: &MemoryView) -> E::Value {
         let address = self.decoded_memory_address(mv);
         materialize_decoded_memory_address(self.emitter, address)
@@ -700,8 +708,14 @@ impl<E: IrEmitter> LiftCtx<'_, E> {
             },
             None => SegmentBaseResolution::Flat,
         };
+        // A base plus the architectural zero register is a base-only address.
+        // Keeping the base also preserves the decoded address arithmetic width.
+        let mut components = *memory;
+        if memory.base.is_some() {
+            components.index = memory.index.filter(|(reg, _)| !self.is_zero_reg(*reg));
+        }
         DecodedMemoryAddress {
-            memory: *memory,
+            memory: components,
             address_width_bits: self.operand_address_bits(memory),
             segment_base,
         }
