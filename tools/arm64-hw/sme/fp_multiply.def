@@ -1,0 +1,5 @@
+// ID, name, word, vector-group size, accumulator/source bits, BF16, subtract, row offset, RHS index.
+FORM(231, fmlal_h_idx7,  0xc1839c40, 1, 32, 16, 0, 0, 0, 7) // fmlal za.s[w8,0:1],z2.h,z3.h[7]
+FORM(232, fmlsl_h_idx3,  0xc194140d, 2, 32, 16, 0, 1, 2, 3) // fmlsl za.s[w8,2:3,vgx2],{z0.h-z1.h},z4.h[3]
+FORM(233, bfmlal_h_idx5, 0xc1949814, 4, 32, 16, 1, 0, 0, 5) // bfmlal za.s[w8,0:1,vgx4],{z0.h-z3.h},z4.h[5]
+FORM(234, bfmlsl_h_idx1, 0xc1831458, 1, 32, 16, 1, 1, 0, 1) // bfmlsl za.s[w8,0:1],z2.h,z3.h[1]

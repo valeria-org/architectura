@@ -1,6 +1,7 @@
-"""Compare floating outer products on the streaming ZA array with the checked lift.
+"""Compare floating outer products and indexed widening multiplies on streaming ZA.
 
 Run with the same --native, --model and --report paths as check.py.
+Use --suite indexed to check per-segment FP16 and BF16 broadcasts.
 The native probe captures FPCR and FPSR immediately after the matrix instruction.
 """
 import argparse
@@ -14,8 +15,8 @@ import struct
 import subprocess
 
 
-def forms():
-    lines = Path(__file__).with_name("fp.def").read_text()
+def forms(filename="fp.def"):
+    lines = Path(__file__).with_name(filename).read_text()
     for fields in re.findall(r"^FORM\(([^)]+)\)", lines, re.M):
         id_, name, word, *config = (s.strip() for s in fields.split(","))
         yield int(id_), name, int(word, 16), tuple(map(int, config))
@@ -114,18 +115,59 @@ def frame(n, conf, case):
     return bytes(za)+a+b+pa+pb, expected
 
 
-def checked(native_call, model, selected=None, cases=CASES):
+INDEXED_CASES = ((11, 0, 0), (23, 0, 0x08000090), (37, 1 << 22, 0x10))
+
+
+def indexed_frame(n, config, seed):
+    groups, _, _, bf, subtract, offset, index = config
+    stride = n // groups
+    first = ((61 + offset) % stride) & ~1
+    rows = {first + g * stride + r for g in range(groups) for r in range(2)}
+    za = bytearray(struct.pack("<f", 4096) * (n*n//4))
+
+    def vector(reg):
+        # Every halfword lane and all four 128-bit segments differ on the M5.
+        vals = [(17 * lane + 11 * reg + seed) % 61 - 30 for lane in range(n//2)]
+        if bf:
+            return b"".join(struct.pack("<f", v)[2:] for v in vals)
+        return struct.pack(f"<{len(vals)}e", *vals)
+
+    # Native Z0/Z1/Z4..Z7 initially alias the input bytes for ZA rows 0..5.
+    # At shorter SVLs an updated row may overlap these fixtures: leave that
+    # row initialized to exact 4096 so its two interpretations remain finite.
+    for row, reg in enumerate((0, 1, 4, 5, 6, 7)):
+        if row not in rows:
+            za[row*n:(row+1)*n] = vector(reg)
+    a, b = vector(2), vector(3)
+    zs = [za[:n], za[n:2*n], a, b, za[2*n:3*n]]
+    want = bytearray(za)
+
+    def half(z, lane):
+        raw = z[2*lane:2*lane+2]
+        return struct.unpack("<f", bytes(2) + raw)[0] if bf else struct.unpack("<e", raw)[0]
+
+    rhs = zs[3 if groups == 1 else 4]
+    for member in range(groups):
+        lhs = zs[2 if groups == 1 else member]
+        for lane in range(n//2):
+            row, col = first + member * stride + lane % 2, lane // 2
+            product = half(lhs, lane) * half(rhs, (lane // 8) * 8 + index)
+            struct.pack_into("<f", want, row*n + col*4, 4096 - product if subtract else 4096 + product)
+    return bytes(za) + a + b + bytes(n//4), bytes(want)
+
+
+def checked(native_call, model, selected=None, cases=CASES, catalog=forms, make_frame=frame):
     prior, n = struct.unpack("<2Q", native_call(["info"], b""))
     assert prior == 0 and n in range(16, 257, 16)
     report = {"utc": datetime.now(timezone.utc).isoformat(), "svl_bytes": n, "forms": {}}
-    for id_, name, word, conf in forms():
+    for id_, name, word, conf in catalog():
         if selected is not None and name not in selected:
             continue
         rows = report["forms"][name] = []
         for case, fpcr, fpsr in cases:
             if case in ("partial_pair", "disjoint_pairs") and conf[1:3] != (32,16):
                 continue
-            data, exact = frame(n, conf, case)
+            data, exact = make_frame(n, conf, case)
             row = {"case": case, "word": f"{word:08x}", "fpcr": fpcr, "fpsr": fpsr}
             rows.append(row)
             try:
@@ -165,7 +207,11 @@ def checked(native_call, model, selected=None, cases=CASES):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("native", "model", "report"):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--native", type=Path)
+    source.add_argument("--capture", type=Path)
+    parser.add_argument("--suite", choices=["outer", "indexed"], default="outer")
+    for flag in ("model", "report"):
         parser.add_argument("--"+flag, required=True, type=Path)
     args = parser.parse_args()
 
@@ -173,6 +219,13 @@ if __name__ == "__main__":
         return subprocess.run([str(args.native.resolve()), *extra], input=data, capture_output=True,
                               check=True, timeout=30).stdout
 
-    report = checked(native_call, args.model)
+    if args.capture:
+        from group import replay_capture
+        native_call = replay_capture(args.capture, "fp")
+    if args.suite == "indexed":
+        report = checked(native_call, args.model, cases=INDEXED_CASES,
+                         catalog=lambda: forms("fp_multiply.def"), make_frame=indexed_frame)
+    else:
+        report = checked(native_call, args.model)
     args.report.write_text(json.dumps(report, indent=2)+"\n")
     raise SystemExit(int(any(not row.get("pass") for rows in report["forms"].values() for row in rows)))

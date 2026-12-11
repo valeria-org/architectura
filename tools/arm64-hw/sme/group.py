@@ -188,7 +188,7 @@ def replay_capture(path, operation="group"):
     data = zlib.decompress(path.read_bytes())
     header = struct.Struct("<8sQQI")
     magic, svcr, n, count = header.unpack_from(data)
-    expected_magic = {"group": b"SMEGRP1\0", "pred": b"SVEPRED1"}[operation]
+    expected_magic = {"group": b"SMEGRP1\0", "pred": b"SVEPRED1", "fp": b"SMEFPMA1"}[operation]
     if magic != expected_magic or svcr or n not in range(16, 257, 16):
         raise ValueError("invalid SME capture header")
     item = struct.Struct("<32siI")

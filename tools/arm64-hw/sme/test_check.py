@@ -1,5 +1,6 @@
 import re
 import shutil
+import struct
 import subprocess
 import unittest
 from pathlib import Path
@@ -42,6 +43,15 @@ class MatrixOracleTest(unittest.TestCase):
         data, expected = fp.frame(16, (1, 16, 16, 1, 0), "inactive")
         self.assertEqual(data[:256], expected)
         self.assertEqual(int.from_bytes(data[16:18], "little"), 0x7fc9)
+
+    def test_float_indexed_widening_uses_each_segments_rhs(self):
+        for bfloat in (False, True):
+            _, want = fp.indexed_frame(64, (1,32,16,bfloat,0,0,7), 11)
+            # Z3 lane 7 is +11, lane 15 is +25. Both adjacent ZA rows use the
+            # same multiplier in each segment and distinct consecutive Z2 lanes.
+            self.assertEqual(struct.unpack_from("<f", want, 60*64)[0], 4096 + 3*11)
+            self.assertEqual(struct.unpack_from("<f", want, 61*64)[0], 4096 + 20*11)
+            self.assertEqual(struct.unpack_from("<f", want, 60*64+16)[0], 4096 + 17*25)
 
     def test_vertical_slice_zeroes_inactive_load_and_preserves_inactive_store(self):
         n = 16
@@ -102,7 +112,7 @@ class MatrixOracleTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("llvm-mc"), "requires llvm-mc")
     def test_fixed_words_match_assembler(self):
         lines = []
-        for filename in ("outer.def", "dot.def", "fp.def", "slice.def", "group.def", "predicate.def", "multiply.def"):
+        for filename in ("outer.def", "dot.def", "fp.def", "slice.def", "group.def", "predicate.def", "multiply.def", "fp_multiply.def"):
             lines.extend(line for line in Path(__file__).with_name(filename).read_text().splitlines()
                          if line.startswith("FORM("))
         source = "\n".join(line.split("//", 1)[1] for line in lines)
@@ -111,7 +121,8 @@ class MatrixOracleTest(unittest.TestCase):
                                "-show-encoding"], input=source, text=True, capture_output=True, check=True)
         enc = re.findall(r"encoding: \[([^\]]+)\]", proc.stdout)
         assembled = [int.from_bytes(bytes(int(b, 16) for b in e.split(",")), "little") for e in enc]
-        catalog = (*check.forms(), *fp.forms(), *slice.forms(), *group.forms(), *predicate.forms(), *group.forms("multiply.def"))
+        catalog = (*check.forms(), *fp.forms(), *slice.forms(), *group.forms(), *predicate.forms(),
+                   *group.forms("multiply.def"), *fp.forms("fp_multiply.def"))
         self.assertEqual(assembled, [word for _, _, word, *_ in catalog])
         self.assertEqual(len({id_ for id_, *_ in catalog}), len(catalog))
 
