@@ -499,7 +499,8 @@ template fcsel(apple_prsv: width) {
         let parent = read decoded operand 1 parent bits<128>;
         expand apple_prsv_write(result, parent, apple_enabled);
     } else {
-        write operand 0 <- result;
+        let full = zext(result) : bits<128>;
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
     }
     finish fallthrough;
 }

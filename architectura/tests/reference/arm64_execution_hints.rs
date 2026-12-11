@@ -7,22 +7,22 @@
 //!
 //! `FCSEL` left the shared core `CondSelect` template for its generated
 //! `fp_scalar_arith.asem` program; decoded `FCSEL` words select the right
-//! source bits for a taken and an untaken condition.
+//! source bits and define the full 128-bit destination.
 #![cfg(feature = "arm64-guest")]
 
 use architectura::arm64::{
     decode::{self, Farm64Decoder, FarmInsn},
-    profile_of, programs, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
+    profile_of, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
 };
 use architectura::record::ActionRecorder;
 use architectura::reference::{
-    execute_sem_program, BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter,
-    ReferenceEmitterConfig, ReferenceExecution, ReferenceProgramInput,
+    BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
+    ReferenceExecution,
 };
 use architectura_core::{
     BinaryMode, ControlTransfer, DecodeContext, DecodeFeature, DecodeTransitionIntent, Decoder,
     EnabledFeatures, InsnView, IrEmitter, LiftCtx, LiftError, NoDecodeState, NoState,
-    OpaqueIntrinsic, OperandView, RecompilationDisposition, ResourceLimits, SemEntry,
+    OpaqueIntrinsic, RecompilationDisposition, RegisterDesc, ResourceLimits, SemEntry,
     SemanticControl,
 };
 
@@ -56,8 +56,12 @@ fn context() -> DecodeContext<NoDecodeState> {
 }
 
 fn decoded(word: u32) -> (FarmInsn, &'static SemEntry) {
+    decoded_in(word, &context())
+}
+
+fn decoded_in(word: u32, context: &DecodeContext<NoDecodeState>) -> (FarmInsn, &'static SemEntry) {
     let insn = Farm64Decoder
-        .decode(&word.to_le_bytes(), 0x1000, &context())
+        .decode(&word.to_le_bytes(), 0x1000, context)
         .unwrap_or_else(|error| panic!("{word:08x} decodes: {error:?}"))
         .instruction;
     let index = decode::sem_index(insn.instruction())
@@ -218,76 +222,94 @@ fn wait_event_and_barrier_hints_keep_their_guest_services() {
     }
 }
 
-/// `FCSEL Dd, Dn, Dm, cond` / `FCSEL Sd, Sn, Sm, cond` with NZCV = 0b0100
-/// (Z set): `EQ` takes `Dn`, `NE` takes `Dm`. The select is a bit copy, so the
-/// payloads are arbitrary non-canonical NaN bit patterns. The decoded word's
-/// row must resolve to its generated program, which runs on the decoded form
-/// (the V-over-Z write extent is covered by `neon_vector_state`'s own tests).
+/// The model selected the correct scalar in both seed-zero reproductions. The
+/// M5 Pro also cleared the rest of Vd. Distinct Q inputs expose stale upper
+/// bits from either the old destination or the selected source.
 #[test]
-fn fcsel_selects_the_condition_chosen_source_bits() {
-    // (base word with Rd=0, Rn=1, Rm=2, width)
-    for (base, bits) in [
-        (0x1e60_0c20_u32 | (2 << 16), 64_u16),
-        (0x1e20_0c20 | (2 << 16), 32),
-    ] {
-        for (cond, takes_n) in [(0b0000_u32, true), (0b0001, false)] {
-            let word = base | (cond << 12);
-            let (insn, entry) = decoded(word);
-            assert_eq!(entry.mnemonic, "FCSEL", "{word:08x}");
-            let program = programs::program_for(entry.mnemonic)
-                .expect("FCSEL resolves to its generated program");
-            let n_value = 0x7ff4_0000_dead_beef_u64 & (u64::MAX >> (64 - bits));
-            let m_value = 0xfff8_1234_5678_9abc_u64 & (u64::MAX >> (64 - bits));
-            let mut environment = ConcreteEnvironment::new();
-            let register = |index: usize| match insn.operand(index) {
-                OperandView::Register(register) => register,
-                other => panic!("{word:08x} operand {index} is not a register: {other:?}"),
-            };
-            for (index, value) in [(1, n_value), (2, m_value)] {
-                environment
-                    .set_register(register(index), BitVector::from_u64(value, bits).unwrap())
+fn fcsel_selects_scalar_bits_and_clears_the_rest_of_vd() {
+    let limits = ResourceLimits::STANDARD;
+    let fp_features = ARM64_MANIFEST
+        .extensions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, feature)| {
+            matches!(feature.name, "fp" | "neon").then_some(DecodeFeature(i as u16))
+        });
+    let context = DecodeContext::for_manifest(
+        &ARM64_MANIFEST,
+        A64,
+        EnabledFeatures::try_from_iter(fp_features, &limits).unwrap(),
+        NoDecodeState,
+        &limits,
+    )
+    .unwrap();
+    let vectors = [
+        u128::MAX,
+        0x1111_2222_3333_4444_7ff4_0000_7fa1_2345,
+        0x5555_6666_7777_8888_fff8_0000_ffc5_abcd,
+    ];
+    for (base, bits) in [(0x1e22_0c20, 32), (0x1e62_0c20, 64)] {
+        // EQ and NE each select both sources as Z changes.
+        for (condition, z, source) in [
+            (0, 0, vectors[2]),
+            (0, 1, vectors[1]),
+            (1, 0, vectors[1]),
+            (1, 1, vectors[2]),
+        ] {
+            let word = base | (condition << 12);
+            let (insn, entry) = decoded_in(word, &context);
+            assert_eq!(entry.mnemonic, "FCSEL");
+            let bindings =
+                architectura::arm64::guest::Bindings::configured(128, 128, 0, 1 << 2, None)
                     .unwrap();
+            let mut environment = ConcreteEnvironment::new().with_arm64_bindings(bindings);
+            for (index, value) in vectors.iter().copied().enumerate() {
+                for width in [bits, 128, 2048] {
+                    let register = RegisterDesc::physical(
+                        regmap::VEC_BASE + index as u32,
+                        regmap::ARCH,
+                        width,
+                    );
+                    environment
+                        .set_register(register, BitVector::from_u128(value, width).unwrap())
+                        .unwrap();
+                }
             }
-            for (i, cid) in FLAG_CIDS.into_iter().enumerate() {
-                environment
-                    .set_register(
-                        regmap::flag(cid),
-                        BitVector::from_u64(u64::from((0b0100_u8 >> (3 - i)) & 1), 1).unwrap(),
-                    )
-                    .unwrap();
-            }
-            let mut state = NoState;
-            let execution = execute_sem_program(
-                &mut environment,
-                ReferenceEmitterConfig::default(),
-                ReferenceProgramInput {
-                    program,
+            environment
+                .set_register(regmap::flag(regmap::Z), BitVector::from_u64(z, 1).unwrap())
+                .unwrap();
+            let mut emitter =
+                ReferenceEmitter::new(&mut environment, ReferenceEmitterConfig::default());
+            let control = architectura::arm64::lift_checked(
+                &mut LiftCtx {
+                    emitter: &mut emitter,
                     arch: &ARM64_MANIFEST,
                     mode: A64,
-                    profile: profile_of(A64).expect("A64 profile"),
+                    profile: profile_of(A64).unwrap(),
                     insn_va: insn.address(),
                     next_va: insn.next_address(),
                     image: None,
                     binary_mode: BinaryMode::Image,
-                    arch_state: &mut state,
-                    insn: &insn,
-                    entry,
+                    arch_state: &mut NoState,
                 },
+                &insn,
+                entry,
             );
+            let execution = emitter.finish_vm(control);
             assert!(
                 matches!(execution.completion, Ok(ReferenceCompletion::Control(_))),
-                "{word:08x}: {:?}",
+                "{word:08x}, Z={z}: {:?}",
                 execution.completion
             );
-            let expected = if takes_n { n_value } else { m_value };
+            let expected = BitVector::from_u128(source & ((1_u128 << bits) - 1), 128).unwrap();
+            let q0 = RegisterDesc::physical(regmap::VEC_BASE, regmap::ARCH, 128);
             assert_eq!(
-                environment
-                    .register(register(0))
-                    .unwrap_or_else(|| panic!("{word:08x} wrote no destination"))
-                    .low_u64(),
-                expected,
-                "{word:08x}"
+                environment.register(q0),
+                Some(&expected),
+                "{word:08x}, Z={z}"
             );
+            let z0 = environment.register(regmap::scalable_vector(0)).unwrap();
+            assert_eq!(&z0.limbs()[..2], expected.limbs(), "{word:08x}, Z={z}");
         }
     }
 }
