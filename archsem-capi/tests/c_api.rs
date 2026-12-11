@@ -1070,7 +1070,10 @@ fn architectural_descriptor_routes_lift_with_their_requirements() {
     let pred = unsafe { *require.inputs };
     assert_eq!(fragment.value_bits()[pred as usize], 1);
     let reason = unsafe { text(require.op_name) };
-    assert!(reason.contains("CR4.CET"), "{reason}");
+    assert_eq!(
+        reason,
+        "architectural transfers with CET require a CET route"
+    );
     assert_eq!(unsafe { text(require.detail) }, reason);
     assert!(
         fragment

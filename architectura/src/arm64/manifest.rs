@@ -412,6 +412,19 @@ pub const ARM64_FEATURE_APPLE_AFP_FMUL: DecodeFeature = DecodeFeature(33);
 /// Select the bounded Apple AFP scalar min/max model.
 pub const ARM64_FEATURE_APPLE_AFP_MINMAX: DecodeFeature = DecodeFeature(34);
 
+/// Decode features that change the semantics of existing encodings under
+/// guarded-stack or Apple vendor guest state. A default feature set (the
+/// `Lifter` builder or a C lifter without an extension list) leaves them
+/// disabled; name them explicitly to opt in.
+pub const ARM64_OPT_IN_FEATURES: &[DecodeFeature] = &[
+    ARM64_FEATURE_GCS,
+    ARM64_FEATURE_APPLE_APFLG,
+    ARM64_FEATURE_APPLE_PRSV,
+    ARM64_FEATURE_APPLE_AFP,
+    ARM64_FEATURE_APPLE_AFP_FMUL,
+    ARM64_FEATURE_APPLE_AFP_MINMAX,
+];
+
 const EXTENSIONS: &[Extension] = &[
     Extension::new("neon"),
     Extension::new("fp"),

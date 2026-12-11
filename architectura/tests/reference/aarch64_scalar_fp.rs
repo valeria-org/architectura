@@ -586,11 +586,12 @@ fn fixed_point_converts_match_ieee_oracle_across_scalar_vector_fp16_and_fpcr() {
             )
             .unwrap();
         }
-        // Wd writes zero-extend into the 64-bit Xd parent cell in ConcreteEnvironment.
+        // Wd writes zero-extend into the 64-bit Xd parent cell, and scalar FP
+        // writes into the 128-bit Q parent that IsMerging(FPCR()) may preserve.
         let dst_cell = if dst_reg.id.cid < regmap::VEC_BASE {
             RegisterDesc::new(dst_reg.id, 64)
         } else {
-            dst_reg
+            RegisterDesc::new(dst_reg.id, 128)
         };
         env.set_register(
             dst_cell,
@@ -913,9 +914,9 @@ fn fixed_point_converts_match_ieee_oracle_across_scalar_vector_fp16_and_fpcr() {
         "expected FP underflow architectural trap when UFE=1 and FZ16=0: {trapped_completion:?}"
     );
     assert_eq!(
-        trapped_out.low_u64(),
-        0xffff,
-        "trapped op must not write H0"
+        trapped_out,
+        BitVector::from_u128(u128::MAX, 128).unwrap(),
+        "trapped op must not write Q0"
     );
     assert_eq!(trapped_fpsr, 0, "trapped op must not commit FPSR");
 

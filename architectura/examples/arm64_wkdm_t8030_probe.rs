@@ -331,8 +331,8 @@ fn main() {
     for sample in 0..29 {
         let mut env = ConcreteEnvironment::new().with_arm64_wkdm_t8030(policy);
         let mut memory = vec![0xa5; 2 * page];
-        for (i, word) in memory[..page].chunks_exact_mut(4).enumerate() {
-            word.copy_from_slice(&fixture_word(sample, i, page).to_le_bytes());
+        for (i, word) in memory[..page].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *word = fixture_word(sample, i, page).to_le_bytes();
         }
         let direct = direct_packet(sample, page, &mut memory);
         env.initialize_memory_bytes(AddrSpace::Data, &address(0), &memory)

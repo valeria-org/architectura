@@ -1,12 +1,24 @@
 language asem 1.0;
 module x86.pcmpstr;
+import "avx_activation.asem";
 import "registers.asem";
 
 // Exact SSE4.2 PCMPESTRI/PCMPISTRI state-machine stream.  The slot names are
 // intentionally slot-based: the handwritten SemProgram reuses scratch slots
 // between the validity, aggregation, output, and flag phases.
 
-template pcmpstr_explicit_stri(len_bits: width, wide: width) {
+// SDM Vol. 2B lists the legacy and VEX.128 rows under Exceptions Type 4 with
+// no alignment requirement: CR0/CR4 activation for SSE, XCR0/OSXSAVE for VEX.
+fragment pcmpstr_require_state(vex: const) {
+    static if vex {
+        expand avx_require_state(0);
+    } else {
+        expand sse_require_state();
+    }
+}
+
+template pcmpstr_explicit_stri(len_bits: width, wide: width, vex: width) {
+    expand pcmpstr_require_state(vex);
     let v0 = read operand 0 : bits<128>;
     let v1 = read operand 1 : bits<128>;
     let v6 = const 1 : bits<32>;
@@ -249,6 +261,7 @@ template pcmpstr_explicit_stri(len_bits: width, wide: width) {
 }
 
 template pcmpstr_explicit_strm(len_bits: width, wide: width, vex: width) {
+    expand pcmpstr_require_state(vex);
     let v0 = read operand 0 : bits<128>;
     let v1 = read operand 1 : bits<128>;
     let v6 = const 1 : bits<32>;
@@ -491,7 +504,8 @@ template pcmpstr_explicit_strm(len_bits: width, wide: width, vex: width) {
     finish fallthrough;
 }
 
-template pcmpstr_implicit_stri() {
+template pcmpstr_implicit_stri(vex: width) {
+    expand pcmpstr_require_state(vex);
     let v0 = read operand 0 : bits<128>;
     let v1 = read operand 1 : bits<128>;
     let v6 = const 1 : bits<32>;
@@ -702,6 +716,7 @@ template pcmpstr_implicit_stri() {
 }
 
 template pcmpstr_implicit_strm(vex: width) {
+    expand pcmpstr_require_state(vex);
     let v0 = read operand 0 : bits<128>;
     let v1 = read operand 1 : bits<128>;
     let v6 = const 1 : bits<32>;
@@ -919,9 +934,9 @@ template pcmpstr_implicit_strm(vex: width) {
     finish fallthrough;
 }
 
-program PCMPESTRI route "PCMPESTRI" = pcmpstr_explicit_stri(32, 0);
+program PCMPESTRI route "PCMPESTRI" = pcmpstr_explicit_stri(32, 0, 0);
 program PCMPESTRM route "PCMPESTRM" = pcmpstr_explicit_strm(32, 0, 0);
-program PCMPISTRI route "PCMPISTRI" = pcmpstr_implicit_stri();
+program PCMPISTRI route "PCMPISTRI" = pcmpstr_implicit_stri(0);
 program PCMPISTRM route "PCMPISTRM" = pcmpstr_implicit_strm(0);
 
 // The AVX encodings. `pcmpestri.pdf` and friends state the flag paragraph once,
@@ -934,8 +949,8 @@ program PCMPISTRM route "PCMPISTRM" = pcmpstr_implicit_strm(0);
 // iced gives the VEX forms their own mnemonics (`Mnemonic::Vpcmpestri`), and the
 // route key is the uppercased mnemonic with no V-prefix stripping, so without
 // their own routes these encodings resolved to nothing and produced none of the
-// six flag writes. The behaviour is identical to the legacy row, so they
-// instantiate the same templates.
+// six flag writes. The behaviour is identical to the legacy row apart from the
+// AVX activation check, so they instantiate the same templates.
 // The REX.W explicit-length encodings. pcmpestri.pdf's "Effective Operand Size"
 // table gives the REX.W row "Length 1 = RAX, Length 2 = RDX" where every other
 // row uses EAX/EDX, so these are NOT the same program: the length templates are
@@ -946,14 +961,14 @@ program PCMPISTRM route "PCMPISTRM" = pcmpstr_implicit_strm(0);
 // shortcut. `RAX = 0xFFFF_FFFF_0000_0005` has |RAX| far above the saturation
 // bound, so SF must reset — but a low-32 read sees 5 and would set it.
 
-program PCMPESTRI64 route "PCMPESTRI64"  = pcmpstr_explicit_stri(64, 1);
+program PCMPESTRI64 route "PCMPESTRI64"  = pcmpstr_explicit_stri(64, 1, 0);
 program PCMPESTRM64 route "PCMPESTRM64"  = pcmpstr_explicit_strm(64, 1, 0);
-program VPCMPESTRI64 route "VPCMPESTRI64" = pcmpstr_explicit_stri(64, 1);
+program VPCMPESTRI64 route "VPCMPESTRI64" = pcmpstr_explicit_stri(64, 1, 1);
 program VPCMPESTRM64 route "VPCMPESTRM64" = pcmpstr_explicit_strm(64, 1, 1);
 
-program VPCMPESTRI route "VPCMPESTRI" = pcmpstr_explicit_stri(32, 0);
+program VPCMPESTRI route "VPCMPESTRI" = pcmpstr_explicit_stri(32, 0, 1);
 program VPCMPESTRM route "VPCMPESTRM" = pcmpstr_explicit_strm(32, 0, 1);
-program VPCMPISTRI route "VPCMPISTRI" = pcmpstr_implicit_stri();
+program VPCMPISTRI route "VPCMPISTRI" = pcmpstr_implicit_stri(1);
 program VPCMPISTRM route "VPCMPISTRM" = pcmpstr_implicit_strm(1);
 
 form PCMPESTRI_XMM_XMMM128_IMM8 for PCMPESTRI {

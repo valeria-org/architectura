@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Default AArch64 decode features (`architectura::lifter`, C API):** A lifter built without an explicit extension list no longer enables the opt-in `gcs`, `apple_apflg`, `apple_prsv`, `apple_afp`, `apple_afp_fmul` and `apple_afp_minmax` features (`arm64::ARM64_OPT_IN_FEATURES`). In 0.3.0 the default set enabled them, so ordinary `RET`, `ADDS`, `AXFLAG`, `FMIN` and similar instructions required guarded-stack or Apple guest state. Name these extensions explicitly to select those profiles.
+
 ### Fixed
 
 - **APX extended EVEX instructions (`architectura::x86`):** Existing EVEX (AVX-512, AVX10, FP16) instructions now decode with the Intel APX GPR extensions: EVEX.R4 for a GPR in ModRM.reg, EVEX.B4 for a GPR in ModRM.rm or the base, and EVEX.X4 (`~EVEX.U`) for the index. These encodings previously lifted as `#UD`. EVEX.U clear with a register ModRM.rm remains `#UD`; unused B4 and X4 bits are ignored, as the APX specification states.
+- **PCMPESTRI/PCMPESTRM/PCMPISTRI/PCMPISTRM activation checks (`architectura::x86`):** The legacy SSE4.2 forms now raise `#UD` when `CR0.EM` is set or `CR4.OSFXSR` is clear and `#NM` when `CR0.TS` is set, and the VEX forms apply the AVX `XCR0`/`CR4.OSXSAVE` check, matching the rest of the audited SSE and AVX instructions (Intel SDM Exceptions Type 4). Standalone consumers must initialize these control registers for the string-compare instructions too.
 
 ## [0.3.0] - 2026-12-09
 

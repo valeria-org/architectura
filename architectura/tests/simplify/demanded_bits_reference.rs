@@ -429,11 +429,16 @@ fn repeat_groups_report_loop_carried_reads_and_their_writes() {
                     .collect::<Vec<_>>()
             };
             let physical = RegisterRole::Physical;
+            // The root also reads EDI (and ESI for MOVS) for the guarded
+            // zero-count pointer write of a 32-bit address size
+            // (`rep_string_start`). A later iteration reads the whole
+            // register, so the write's low half stays demanded with it.
+            let pointer = [(0, 32, vec![u64::from(u32::MAX)]), (0, 64, vec![u64::MAX])];
             assert_eq!(reads(physical, regmap::RCX), [(0, 64, vec![u64::MAX])]);
-            assert_eq!(reads(physical, regmap::RDI), [(0, 64, vec![u64::MAX])]);
+            assert_eq!(reads(physical, regmap::RDI), pointer);
             assert_eq!(reads(RegisterRole::Flag, regmap::DF), [(0, 1, vec![1])]);
             if source {
-                assert_eq!(reads(physical, regmap::RSI), [(0, 64, vec![u64::MAX])]);
+                assert_eq!(reads(physical, regmap::RSI), pointer);
                 assert!(reads(physical, regmap::RAX).is_empty());
             } else {
                 assert!(reads(physical, regmap::RSI).is_empty());

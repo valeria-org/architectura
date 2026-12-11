@@ -209,6 +209,14 @@ impl Run {
     }
 }
 
+/// Distinct RAX, RCX, RDX and RBX seeds.
+const GPRS: [u64; 4] = [
+    0x0000_0000_dead_0000,
+    0x0000_0000_0000_0010,
+    0x0000_0000_feed_0002,
+    0x0000_0000_0000_beef,
+];
+
 /// The machine state one execution starts from. Every register the routes
 /// read is seeded; the GPRs and control/debug registers hold distinct values.
 #[derive(Clone)]
@@ -220,6 +228,8 @@ struct Machine {
     rflags: u64,
     dr7: u64,
     vmx_status: u64,
+    /// RAX, RCX, RDX and RBX, indexed by register number.
+    gprs: [u64; 4],
 }
 
 impl Machine {
@@ -232,6 +242,7 @@ impl Machine {
             rflags: 0,
             dr7: 0x400,
             vmx_status: 0,
+            gprs: GPRS,
         }
     }
 
@@ -244,6 +255,7 @@ impl Machine {
             rflags,
             dr7: 0x400,
             vmx_status: 0,
+            gprs: GPRS,
         }
     }
 
@@ -259,6 +271,11 @@ impl Machine {
 
     fn vmx_status(mut self, status: u64) -> Self {
         self.vmx_status = status;
+        self
+    }
+
+    fn gpr(mut self, cid: u32, value: u64) -> Self {
+        self.gprs[cid as usize] = value;
         self
     }
 
@@ -286,14 +303,12 @@ impl Machine {
                 )
                 .expect("set register");
         };
-        for (cid, value) in [
-            (regmap::RAX, 0x0000_0000_dead_0000),
-            (regmap::RCX, 0x0000_0000_0000_0010),
-            (regmap::RDX, 0x0000_0000_feed_0002),
-            (regmap::RBX, 0x0000_0000_0000_beef),
-        ] {
+        for (cid, &value) in (regmap::RAX..).zip(&self.gprs) {
             seed(gpr(cid), value);
         }
+        // x87 and SSE state enabled, MXCSR at its reset value.
+        seed(regmap::system(regmap::XCR0, 64), 3);
+        seed(regmap::system(regmap::MXCSR, 32), 0x1f80);
         for index in 0..16 {
             seed(cr(index), 0x1000 + u64::from(index));
             seed(dr(index), 0x2000 + u64::from(index));
@@ -567,17 +582,29 @@ fn msr_access_is_ring_zero_only_ahead_of_the_msr_boundary() {
 
 #[test]
 fn xcr_access_needs_osxsave_and_xsetbv_needs_ring_zero() {
-    // xgetbv: #UD without CR4.OSXSAVE at any CPL, otherwise unprivileged.
+    // xgetbv: #UD without CR4.OSXSAVE at any CPL, otherwise unprivileged. An
+    // ECX naming no XCR is #GP(0).
     assert_eq!(
         Machine::long(RING0).run(&[0x0F, 0x01, 0xD0]).exit(),
         Some("#UD")
     );
+    assert_eq!(
+        Machine::long(RING3)
+            .cr4(CR4_OSXSAVE)
+            .run(&[0x0F, 0x01, 0xD0])
+            .exit(),
+        Some("#GP")
+    );
     let read = Machine::long(RING3)
         .cr4(CR4_OSXSAVE)
+        .gpr(regmap::RCX, 0)
         .run(&[0x0F, 0x01, 0xD0]);
     assert_eq!(read.mnemonic, "XGETBV");
     assert!(read.completed());
     assert_eq!(read.opaque_calls, ["x86.xgetbv"]);
+    // EDX:EAX = XCR0.
+    assert_eq!(read.register(regmap::gpr(regmap::RAX, 32)), 3);
+    assert_eq!(read.register(regmap::gpr(regmap::RDX, 32)), 0);
 
     // xsetbv: the #UD outranks the privilege #GP.
     assert_eq!(
@@ -589,8 +616,12 @@ fn xcr_access_needs_osxsave_and_xsetbv_needs_ring_zero() {
         .run(&[0x0F, 0x01, 0xD1]);
     assert_eq!(denied.exit(), Some("#GP"));
     assert!(denied.opaque_calls.is_empty());
+    // xsetbv XCR0 <- x87 | SSE.
     let write = Machine::long(RING0)
         .cr4(CR4_OSXSAVE)
+        .gpr(regmap::RAX, 3)
+        .gpr(regmap::RCX, 0)
+        .gpr(regmap::RDX, 0)
         .run(&[0x0F, 0x01, 0xD1]);
     assert_eq!(write.mnemonic, "XSETBV");
     assert!(write.completed());

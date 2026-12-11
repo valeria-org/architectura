@@ -77,6 +77,8 @@ fn binding(
     }
 }
 
+// One flag per guest-service variation under test.
+#[allow(clippy::too_many_arguments)]
 fn environment(
     call: bool,
     enabled: bool,

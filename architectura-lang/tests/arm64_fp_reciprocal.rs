@@ -430,6 +430,15 @@ impl OpaqueEnvironment for Environment {
             .map_err(|error| EnvironmentError::unsupported("FEAT_RPRES", error.to_string()))?;
             return Ok(vec![bv(u128::from(increased), 1)]);
         }
+        if i.descriptor.identity.name.as_str() == architectura::arm64::fp_round::CONTROL_QUERY_ID {
+            // The fixtures model FEAT_AFP outside streaming mode: NEP merges.
+            assert_eq!(i.arguments.len(), 1);
+            let fpcr = i.arguments[0].low_u64() as u32;
+            assert_eq!(fpcr, self.control);
+            let controls =
+                architectura::arm64::fp_round::controls(fpcr, Some(true), Some(false)).unwrap();
+            return Ok(vec![bv(u128::from(controls), 3)]);
+        }
         assert!(matches!(
             i.descriptor.identity.name.as_str(),
             "aarch64.frecpx.effects"

@@ -37,31 +37,32 @@ fn rendered(program: &architectura_core::SemProgram) -> String {
 #[test]
 fn all_four_routes_resolve_to_the_checked_in_generated_streams() {
     // Slot counts are the compiler's allocation now that `pcmpstr.asem` pins
-    // none; the STRM forms do not materialize the index-only constant.
+    // none; the STRM forms do not materialize the index-only constant, and the
+    // SSE activation check adds six.
     for (mnemonic, routed, generated, slots) in [
         (
             "PCMPESTRI",
             &programs::PCMPESTRI,
             &generated_pcmpstr::PCMPESTRI,
-            48,
+            54,
         ),
         (
             "PCMPESTRM",
             &programs::PCMPESTRM,
             &generated_pcmpstr::PCMPESTRM,
-            47,
+            53,
         ),
         (
             "PCMPISTRI",
             &programs::PCMPISTRI,
             &generated_pcmpstr::PCMPISTRI,
-            48,
+            54,
         ),
         (
             "PCMPISTRM",
             &programs::PCMPISTRM,
             &generated_pcmpstr::PCMPISTRM,
-            47,
+            53,
         ),
     ] {
         // Without this the stream comparison below would be an identity check on

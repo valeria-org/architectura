@@ -12,7 +12,10 @@ mod harness;
 mod baseline;
 
 use architectura_core::Flag;
-use harness::{assert_semantics_preserved, current, determinate_flags, execute, Shape};
+use harness::{
+    assert_semantics_preserved, current, determinate_flags, execute, flag_effects, input_vectors,
+    Shape,
+};
 
 const SHIFT_SHAPE: Shape = Shape {
     operands: 2,
@@ -114,9 +117,69 @@ fn rcr_flag_semantics_survive_the_rewrite() {
     assert_semantics_preserved("RCR", &baseline::RCR, current("RCR"), SHIFT_SHAPE);
 }
 
+/// BT's flag tail is now a machine-profile choice (`BIT_TEST_STATUS_FLAGS`).
+/// Its generic profile is the SDM's and the baseline's: CF is the selected bit,
+/// ZF is unaffected, and OF/SF/AF/PF are undefined. AMD APM Vol. 3 also leaves
+/// ZF undefined, so the AMD profile adds `zero <- undefined when ...`, which
+/// every other profile resolves to ZF's own incoming value. That one declared
+/// ZF write is the whole intended difference: every effect the baseline
+/// declared stays as it was, and under the generic profile ZF still holds
+/// whatever it held on entry.
 #[test]
 fn bt_flag_semantics_survive_the_rewrite() {
-    assert_semantics_preserved("BT", &baseline::BT, current("BT"), BT_SHAPE);
+    let (baseline, current) = (&baseline::BT, current("BT"));
+
+    let mut expected = flag_effects("BT", baseline);
+    assert!(
+        !expected.contains_key("zero"),
+        "BT: the baseline leaves ZF unaffected, as the SDM does"
+    );
+    expected.insert("zero", vec!["Write/FormDependent".to_owned()]);
+    assert_eq!(
+        flag_effects("BT", current),
+        expected,
+        "BT: the AMD profile's undefined ZF must be the only new flag effect"
+    );
+
+    let mut observed = determinate_flags("BT", baseline);
+    assert!(observed.contains(&Flag::Carry), "BT: CF is the tested bit");
+    let current_flags = determinate_flags("BT", current);
+    assert_eq!(
+        current_flags
+            .iter()
+            .copied()
+            .filter(|flag| *flag != Flag::Zero)
+            .collect::<Vec<_>>(),
+        observed,
+        "BT: the rewritten program determines a different set of flags"
+    );
+    assert!(current_flags.contains(&Flag::Zero));
+    observed.push(Flag::Zero);
+
+    // `flags_in` drives ZF both ways, so a ZF that was cleared or set rather
+    // than kept would show up as a value difference.
+    for vector in input_vectors(BT_SHAPE, 96) {
+        for flags_in in [0u64, 0b11_1111, 0b01_0101] {
+            let before = execute("BT", baseline, BT_SHAPE, &vector, flags_in, &observed);
+            let after = execute("BT", current, BT_SHAPE, &vector, flags_in, &observed);
+            let context = format!("BT: operands {vector:x?} with incoming flags {flags_in:#08b}");
+            assert_eq!(before.completion, after.completion, "{context}: completion");
+            assert_eq!(
+                before.destination, after.destination,
+                "{context}: destination"
+            );
+            assert_eq!(
+                before.flags, after.flags,
+                "{context}: CF, the undefined flags, and the incoming ZF"
+            );
+            let mut written = before.written.clone();
+            written.insert("zero");
+            assert_eq!(
+                after.written, written,
+                "{context}: ZF's write-back is the only new flag write"
+            );
+        }
+    }
 }
 
 /// A guard on the harness itself: if the baseline and the current program were

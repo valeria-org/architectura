@@ -169,6 +169,14 @@ fn execute(mode: CpuMode, code: &[u8], wide: bool, registers: bool) {
             BitVector::from_u64(64, 8).unwrap(),
         )
         .unwrap();
+    // The x87 unit is available (CR0.EM/TS clear) and reports native #MF
+    // (CR0.NE set).
+    environment
+        .set_register(
+            system(regmap::CR_BASE, 64),
+            BitVector::from_u64(0x8005_0033, 64).unwrap(),
+        )
+        .unwrap();
 
     let mut emitter = ReferenceEmitter::new(&mut environment, ReferenceEmitterConfig::default());
     let mut state = NoState;

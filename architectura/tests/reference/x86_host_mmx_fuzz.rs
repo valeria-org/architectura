@@ -464,6 +464,13 @@ fn archsem_execute(bytes: &[u8], start: &Mmx) -> Result<Mmx, String> {
     let mut env = Env {
         inner: ConcreteEnvironment::new(),
     };
+    // Linux user mode runs with x87/MMX available (CR0.EM and CR0.TS clear).
+    env.inner
+        .set_register(
+            regmap::system(regmap::CR_BASE, 64),
+            BitVector::from_u64(0x8005_0033, 64).unwrap(),
+        )
+        .unwrap();
     // Match the native FXRSTOR image used by host_execute for the pending-#MF check.
     for (cid, word) in [
         (regmap::FPCW, 0x037f),

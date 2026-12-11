@@ -263,6 +263,9 @@ fn seeded(machine: &Machine) -> ConcreteEnvironment {
     set(regmap::system(regmap::FPU_DS, 16), 0x2b);
     set(regmap::system(regmap::FPU_POINTER_BITS, 8), 64);
     set(regmap::system(regmap::FPU_POINTER_KNOWN_BITS, 8), 64);
+    // The x87 unit is available (CR0.EM/TS clear) and reports native #MF
+    // (CR0.NE set).
+    set(regmap::system(regmap::CR_BASE, 64), 0x8005_0033);
     for (flag, cid) in machine.flags.iter().zip(FLAG_CIDS) {
         set(regmap::flag(cid), u128::from(*flag));
     }

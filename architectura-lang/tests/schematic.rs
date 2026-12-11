@@ -169,8 +169,7 @@ fn an_embedded_subprogram_renders_in_its_own_slot_scope() {
 fn the_dot_graph_has_a_node_for_every_op() {
     let path = repo_root().join("architectura/semantics/arm64/conditional_ops.asem");
     let source = std::fs::read_to_string(&path).expect("read source");
-    let unit = architectura_lang::compile("conditional_ops.asem", &source)
-        .unwrap_or_else(|diagnostics| panic!("{}", diagnostics.render()));
+    let unit = compile_file("conditional_ops.asem", &path, &source);
     let naming = Naming::for_unit(&unit);
     let program = unit
         .programs

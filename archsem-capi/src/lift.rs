@@ -213,7 +213,8 @@ pub(crate) struct Lifter {
 
 impl Lifter {
     /// `extensions`: the decoder extensions to enable by manifest name, or
-    /// `None` for all of them. `segmentation`: an `ARCHSEM_SEGMENTATION_*`
+    /// `None` for all but the architecture's opt-in ones
+    /// (`ARM64_OPT_IN_FEATURES`). `segmentation`: an `ARCHSEM_SEGMENTATION_*`
     /// value; anything else is rejected. `optimize` overrides the default
     /// settings `LIFTER_OPTIMIZE` selects, and enables optimization by itself.
     pub fn new(
@@ -282,11 +283,16 @@ impl Lifter {
                 })
                 .collect::<Result<_, _>>()?,
         };
-        let features = indices
+        let opt_in: &[DecodeFeature] = match (isa, extensions) {
+            (Isa::Aarch64, None) => architectura::arm64::ARM64_OPT_IN_FEATURES,
+            _ => &[],
+        };
+        let mut features = indices
             .into_iter()
             .map(|index| u16::try_from(index).map(DecodeFeature))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Failure::new(abi::STATUS_INTERNAL, "extension catalog exceeds u16"))?;
+        features.retain(|feature| !opt_in.contains(feature));
         let features = EnabledFeatures::try_from_iter(features, &ResourceLimits::STANDARD)
             .map_err(|error| Failure::new(abi::STATUS_INVALID_ARGUMENT, error.to_string()))?;
         let context = DecodeContext::for_manifest(
