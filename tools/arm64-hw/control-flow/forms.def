@@ -1,0 +1,106 @@
+// Branches reach fixed local labels at PC-8 and PC+12. Fallthrough is PC+4.
+// Kind: 0 branch, 1 BL, 2 ADR, 3 ADRP. Checked with llvm-mc -triple=aarch64 -show-encoding.
+FORM(b_eq_forward, 0x54000060, 0) // b.eq #12
+FORM(b_ne_forward, 0x54000061, 0) // b.ne #12
+FORM(b_hs_forward, 0x54000062, 0) // b.hs #12
+FORM(b_lo_forward, 0x54000063, 0) // b.lo #12
+FORM(b_mi_forward, 0x54000064, 0) // b.mi #12
+FORM(b_pl_forward, 0x54000065, 0) // b.pl #12
+FORM(b_vs_forward, 0x54000066, 0) // b.vs #12
+FORM(b_vc_forward, 0x54000067, 0) // b.vc #12
+FORM(b_hi_forward, 0x54000068, 0) // b.hi #12
+FORM(b_ls_forward, 0x54000069, 0) // b.ls #12
+FORM(b_ge_forward, 0x5400006a, 0) // b.ge #12
+FORM(b_lt_forward, 0x5400006b, 0) // b.lt #12
+FORM(b_gt_forward, 0x5400006c, 0) // b.gt #12
+FORM(b_le_forward, 0x5400006d, 0) // b.le #12
+FORM(b_al_forward, 0x5400006e, 0) // b.al #12
+FORM(b_nv_forward, 0x5400006f, 0) // b.nv #12
+FORM(cbz_w1_forward, 0x34000061, 0) // cbz w1, #12
+FORM(cbnz_w1_forward, 0x35000061, 0) // cbnz w1, #12
+FORM(cbz_x1_forward, 0xb4000061, 0) // cbz x1, #12
+FORM(cbnz_x1_forward, 0xb5000061, 0) // cbnz x1, #12
+FORM(cbz_wzr_forward, 0x3400007f, 0) // cbz wzr, #12
+FORM(cbnz_wzr_forward, 0x3500007f, 0) // cbnz wzr, #12
+FORM(cbz_xzr_forward, 0xb400007f, 0) // cbz xzr, #12
+FORM(cbnz_xzr_forward, 0xb500007f, 0) // cbnz xzr, #12
+FORM(tbz_0_forward, 0x36000061, 0) // tbz w1, #0, #12
+FORM(tbz_1_forward, 0x36080061, 0) // tbz w1, #1, #12
+FORM(tbz_7_forward, 0x36380061, 0) // tbz w1, #7, #12
+FORM(tbz_15_forward, 0x36780061, 0) // tbz w1, #15, #12
+FORM(tbz_30_forward, 0x36f00061, 0) // tbz w1, #30, #12
+FORM(tbz_31_forward, 0x36f80061, 0) // tbz w1, #31, #12
+FORM(tbz_32_forward, 0xb6000061, 0) // tbz x1, #32, #12
+FORM(tbz_47_forward, 0xb6780061, 0) // tbz x1, #47, #12
+FORM(tbz_62_forward, 0xb6f00061, 0) // tbz x1, #62, #12
+FORM(tbz_63_forward, 0xb6f80061, 0) // tbz x1, #63, #12
+FORM(tbnz_0_forward, 0x37000061, 0) // tbnz w1, #0, #12
+FORM(tbnz_1_forward, 0x37080061, 0) // tbnz w1, #1, #12
+FORM(tbnz_7_forward, 0x37380061, 0) // tbnz w1, #7, #12
+FORM(tbnz_15_forward, 0x37780061, 0) // tbnz w1, #15, #12
+FORM(tbnz_30_forward, 0x37f00061, 0) // tbnz w1, #30, #12
+FORM(tbnz_31_forward, 0x37f80061, 0) // tbnz w1, #31, #12
+FORM(tbnz_32_forward, 0xb7000061, 0) // tbnz x1, #32, #12
+FORM(tbnz_47_forward, 0xb7780061, 0) // tbnz x1, #47, #12
+FORM(tbnz_62_forward, 0xb7f00061, 0) // tbnz x1, #62, #12
+FORM(tbnz_63_forward, 0xb7f80061, 0) // tbnz x1, #63, #12
+FORM(b_forward, 0x14000003, 0) // b #12
+FORM(bl_forward, 0x94000003, 1) // bl #12
+FORM(b_eq_backward, 0x54ffffc0, 0) // b.eq #-8
+FORM(b_ne_backward, 0x54ffffc1, 0) // b.ne #-8
+FORM(b_hs_backward, 0x54ffffc2, 0) // b.hs #-8
+FORM(b_lo_backward, 0x54ffffc3, 0) // b.lo #-8
+FORM(b_mi_backward, 0x54ffffc4, 0) // b.mi #-8
+FORM(b_pl_backward, 0x54ffffc5, 0) // b.pl #-8
+FORM(b_vs_backward, 0x54ffffc6, 0) // b.vs #-8
+FORM(b_vc_backward, 0x54ffffc7, 0) // b.vc #-8
+FORM(b_hi_backward, 0x54ffffc8, 0) // b.hi #-8
+FORM(b_ls_backward, 0x54ffffc9, 0) // b.ls #-8
+FORM(b_ge_backward, 0x54ffffca, 0) // b.ge #-8
+FORM(b_lt_backward, 0x54ffffcb, 0) // b.lt #-8
+FORM(b_gt_backward, 0x54ffffcc, 0) // b.gt #-8
+FORM(b_le_backward, 0x54ffffcd, 0) // b.le #-8
+FORM(b_al_backward, 0x54ffffce, 0) // b.al #-8
+FORM(b_nv_backward, 0x54ffffcf, 0) // b.nv #-8
+FORM(cbz_w1_backward, 0x34ffffc1, 0) // cbz w1, #-8
+FORM(cbnz_w1_backward, 0x35ffffc1, 0) // cbnz w1, #-8
+FORM(cbz_x1_backward, 0xb4ffffc1, 0) // cbz x1, #-8
+FORM(cbnz_x1_backward, 0xb5ffffc1, 0) // cbnz x1, #-8
+FORM(cbz_wzr_backward, 0x34ffffdf, 0) // cbz wzr, #-8
+FORM(cbnz_wzr_backward, 0x35ffffdf, 0) // cbnz wzr, #-8
+FORM(cbz_xzr_backward, 0xb4ffffdf, 0) // cbz xzr, #-8
+FORM(cbnz_xzr_backward, 0xb5ffffdf, 0) // cbnz xzr, #-8
+FORM(tbz_0_backward, 0x3607ffc1, 0) // tbz w1, #0, #-8
+FORM(tbz_1_backward, 0x360fffc1, 0) // tbz w1, #1, #-8
+FORM(tbz_7_backward, 0x363fffc1, 0) // tbz w1, #7, #-8
+FORM(tbz_15_backward, 0x367fffc1, 0) // tbz w1, #15, #-8
+FORM(tbz_30_backward, 0x36f7ffc1, 0) // tbz w1, #30, #-8
+FORM(tbz_31_backward, 0x36ffffc1, 0) // tbz w1, #31, #-8
+FORM(tbz_32_backward, 0xb607ffc1, 0) // tbz x1, #32, #-8
+FORM(tbz_47_backward, 0xb67fffc1, 0) // tbz x1, #47, #-8
+FORM(tbz_62_backward, 0xb6f7ffc1, 0) // tbz x1, #62, #-8
+FORM(tbz_63_backward, 0xb6ffffc1, 0) // tbz x1, #63, #-8
+FORM(tbnz_0_backward, 0x3707ffc1, 0) // tbnz w1, #0, #-8
+FORM(tbnz_1_backward, 0x370fffc1, 0) // tbnz w1, #1, #-8
+FORM(tbnz_7_backward, 0x373fffc1, 0) // tbnz w1, #7, #-8
+FORM(tbnz_15_backward, 0x377fffc1, 0) // tbnz w1, #15, #-8
+FORM(tbnz_30_backward, 0x37f7ffc1, 0) // tbnz w1, #30, #-8
+FORM(tbnz_31_backward, 0x37ffffc1, 0) // tbnz w1, #31, #-8
+FORM(tbnz_32_backward, 0xb707ffc1, 0) // tbnz x1, #32, #-8
+FORM(tbnz_47_backward, 0xb77fffc1, 0) // tbnz x1, #47, #-8
+FORM(tbnz_62_backward, 0xb7f7ffc1, 0) // tbnz x1, #62, #-8
+FORM(tbnz_63_backward, 0xb7ffffc1, 0) // tbnz x1, #63, #-8
+FORM(b_backward, 0x17fffffe, 0) // b #-8
+FORM(bl_backward, 0x97fffffe, 1) // bl #-8
+FORM(adr_n1048576, 0x10800000, 2) // adr x0, #-1048576
+FORM(adr_n4095, 0x30ff8000, 2) // adr x0, #-4095
+FORM(adr_n1, 0x70ffffe0, 2) // adr x0, #-1
+FORM(adr_p0, 0x10000000, 2) // adr x0, #0
+FORM(adr_p1, 0x30000000, 2) // adr x0, #1
+FORM(adr_p4095, 0x70007fe0, 2) // adr x0, #4095
+FORM(adr_p1048575, 0x707fffe0, 2) // adr x0, #1048575
+FORM(adrp_n4294967296, 0x90800000, 3) // adrp x0, #-4294967296
+FORM(adrp_n4096, 0xf0ffffe0, 3) // adrp x0, #-4096
+FORM(adrp_p0, 0x90000000, 3) // adrp x0, #0
+FORM(adrp_p4096, 0xb0000000, 3) // adrp x0, #4096
+FORM(adrp_p4294963200, 0xf07fffe0, 3) // adrp x0, #4294963200
