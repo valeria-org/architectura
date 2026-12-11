@@ -25,7 +25,7 @@ python3 fp16-grid/grid.py replay --observations native.json.gz --library LIB --j
 python3 fp16-grid/grid.py replay --observations native.json.gz --library LIB --jobs 2 --optimized --report optimized.json.gz
 ```
 
-The arithmetic check computes exact integer results for the 786,432 baseline cases across 12 forms. It compares squared integer distances when rounding square roots and retains NaN payloads, signed zero, and status flags. The three reciprocal-estimate forms are included in the public-library check. Each library mode uses fetched single-step execution on the 17 explicit witnesses and executes the lifted instruction for the other inputs. Add `--witnesses-only` for a 1,870-case smoke replay. A differing digest identifies a block of inputs, and `states.zip` retains each individual hardware result.
+The arithmetic check computes results for all 983,040 baseline cases across 15 forms. It compares squared integer distances when rounding square roots, uses the repository's exact-rational fixture oracle for reciprocal estimates, and retains NaN payloads, signed zero, and status flags. Each library mode uses fetched single-step execution on the 17 explicit witnesses and executes the lifted instruction for the other inputs. Add `--witnesses-only` for a 1,870-case smoke replay. A differing digest identifies a block of inputs, and `states.zip` retains each individual hardware result.
 
 To print the five limbs for one input on the model host, run the following command. Substituting `--native ./libfp16.dylib` performs the same check on Apple Silicon.
 

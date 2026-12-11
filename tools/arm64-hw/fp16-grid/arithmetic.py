@@ -1,10 +1,13 @@
 """Replay default-control M5 half results with exact integer arithmetic."""
 import argparse
 from bisect import bisect_left
+from functools import cache
 import gzip
 import hashlib
 import json
 from pathlib import Path
+import struct
+import sys
 
 from grid import BLOCK, COUNT, NZCV, Q0, WORDS, X0, save, summarize
 
@@ -17,7 +20,6 @@ def units(magnitude):
 
 VALUES = [units(h) for h in range(0x7c00)]
 SQUARES = [v * v for v in VALUES]
-SUPPORTED = tuple(k for k in WORDS if k not in ("frecpe", "frecpx", "frsqrte"))
 
 
 def widen(h, width):
@@ -54,6 +56,39 @@ def root(h):
     return (hi if 4 * square > midpoint or 4 * square == midpoint and hi % 2 == 0 else low), 0x10
 
 
+@cache
+def estimate_oracle():
+    # Reuse the repository's exact-rational fixture generator. Import it only
+    # when computing estimates, so standalone native capture needs no fixtures.
+    fixtures = Path(__file__).resolve().parents[3] / "architectura-lang/tests/fixtures"
+    sys.path.insert(0, str(fixtures))
+    from generate_arm64_estimates import estimate
+    return estimate
+
+
+def reciprocal(h, op):
+    sign, mag = h & 0x8000, h & 0x7fff
+    if mag > 0x7c00:
+        return h | 0x200, int((mag & 0x200) == 0)
+    if op == "frecpx":
+        exponent = mag >> 10
+        return sign | ((31 - exponent if exponent else 30) << 10), 0
+    if mag == 0:
+        return sign | 0x7c00, 2  # division by zero
+    if op == "frsqrte" and sign:
+        return 0x7e00, 1
+    if mag == 0x7c00:
+        return sign, 0
+    if op == "frecpe" and mag < 256:  # abs(source) < 2^-16
+        return sign | 0x7c00, 0x14  # overflow and inexact
+    # Baseline H and S use the same eight-bit significand estimate. Widening
+    # each input exactly lets the existing rational bucket oracle handle both.
+    raw = estimate_oracle()(widen(h, 32)[0], 32, op == "frsqrte", 0, False)
+    value, = struct.unpack("<f", struct.pack("<I", raw))
+    half, = struct.unpack("<H", struct.pack("<e", value))
+    return half, 0
+
+
 def rounded(h, op):
     mag = h & 0x7fff
     sign = h >> 15
@@ -86,7 +121,7 @@ def rounded(h, op):
 
 class Arithmetic:
     def setup(self, op, profile):
-        if profile != "default" or op not in SUPPORTED:
+        if profile != "default" or op not in WORDS:
             raise ValueError(f"unmodeled arithmetic case {op}/{profile}")
         self.op = op
 
@@ -99,6 +134,8 @@ class Arithmetic:
             value, status = root(h)
         elif self.op in ("fcvt_s", "fcvt_d"):
             value, status = widen(h, 32 if self.op == "fcvt_s" else 64)
+        elif self.op in ("frecpe", "frecpx", "frsqrte"):
+            value, status = reciprocal(h, self.op)
         else:
             value, status = rounded(h, self.op)
         return (value, *Q0, NZCV, status) if self.op.endswith("_w") else (X0, value, 0, NZCV, status)
@@ -114,7 +151,7 @@ def main():
     if capture["version"] != 1 or capture["block_size"] != BLOCK:
         raise ValueError("unexpected capture format")
     report = {"observations_sha256": hashlib.sha256(data).hexdigest(), "rows": {}}
-    for op in SUPPORTED:
+    for op in WORDS:
         row = capture["rows"][op + "/default"]
         got = summarize(Arithmetic(), op, "default")
         for field in ("word", "fpcr", "cases"):
