@@ -136,7 +136,8 @@ typedef uint32_t archsem_arch;
 
 typedef struct archsem_lifter archsem_lifter;
 
-/* Create a lifter with every decoder extension of the architecture enabled. */
+/* Create a lifter with the architecture's default decoder extensions.
+ * AArch64 opt-in profiles are listed in archsem_lifter_options below. */
 archsem_status archsem_lifter_new(archsem_arch arch, uint32_t flags, archsem_lifter **out,
                                   archsem_error **error);
 void archsem_lifter_free(archsem_lifter *lifter);

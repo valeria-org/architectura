@@ -272,8 +272,8 @@ pub unsafe extern "C" fn archsem_error_free(error: *mut Error) {
 
 // ─── lifter ──────────────────────────────────────────────────────────────
 
-/// Create a lifter for one architecture/mode with every decoder extension
-/// enabled.
+/// Create a lifter with the architecture's default decoder extensions.
+/// Select AArch64 opt-in profiles through [`archsem_lifter_new_with_options`].
 ///
 /// # Safety
 ///
