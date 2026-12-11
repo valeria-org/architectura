@@ -1,0 +1,124 @@
+//! Compare SME integer arithmetic through the production A64 decoder and checked lift.
+use architectura::arm64::{self, decode, guest, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS};
+use architectura::core::{
+    BinaryMode, ControlTransferKind, DecodeContext, DecodeFeature, Decoder, EnabledFeatures,
+    InsnView, LiftCtx, NoDecodeState, NoState, RegisterDesc, ResourceLimits,
+};
+use architectura::reference::{
+    BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
+};
+use std::io::{Read, Write};
+
+fn set(env: &mut ConcreteEnvironment, reg: RegisterDesc, data: &[u8]) {
+    let limbs: Vec<_> = data
+        .chunks(8)
+        .map(|part| {
+            let mut bytes = [0; 8];
+            bytes[..part.len()].copy_from_slice(part);
+            u64::from_le_bytes(bytes)
+        })
+        .collect();
+    env.set_register(reg, BitVector::from_limbs(reg.bits, &limbs).unwrap())
+        .unwrap();
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let word = u32::from_str_radix(&args[0], 16).unwrap();
+    let n: usize = args[1].parse().unwrap();
+    assert!((16..=256).contains(&n) && n.is_multiple_of(16));
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    assert_eq!(input.len(), n * n + 2 * n + n / 4);
+    let limits = ResourceLimits::STANDARD;
+    let enabled = EnabledFeatures::try_from_iter(
+        (0..ARM64_MANIFEST.extensions.len()).map(|i| DecodeFeature(i as u16)),
+        &limits,
+    )
+    .unwrap();
+    let ctx =
+        DecodeContext::for_manifest(&ARM64_MANIFEST, A64, enabled, NoDecodeState, &limits).unwrap();
+    let insn = decode::Farm64Decoder
+        .decode(&word.to_le_bytes(), 0x1000, &ctx)
+        .unwrap()
+        .instruction;
+    let entry = &ARM64_SEMANTICS[usize::from(decode::sem_index(insn.instruction()).unwrap().get())];
+    let feature_mask =
+        ["SME", "SME2", "SME_I16I64", "SME_I16I32"]
+            .iter()
+            .fold(0_u64, |mask, feature| {
+                mask | (1
+                    << guest::FEATURE_NAMES
+                        .iter()
+                        .position(|f| f == feature)
+                        .unwrap())
+            });
+    let bindings = guest::Bindings::configured(128, (n * 8) as u16, feature_mask, 2, None).unwrap();
+    let mut env = ConcreteEnvironment::new().with_arm64_bindings(bindings);
+    set(&mut env, regmap::REG_STREAMING, &[1]);
+    set(&mut env, regmap::REG_ZA_ENABLED, &[1]);
+    for r in 0..256 {
+        let data = if r < n {
+            &input[r * n..(r + 1) * n]
+        } else {
+            &[]
+        };
+        set(&mut env, regmap::za_row(r as u32), data);
+    }
+    let offset = n * n;
+    for (row, z) in [0, 1, 4, 5, 6, 7].into_iter().enumerate() {
+        set(
+            &mut env,
+            regmap::scalable_vector(z),
+            &input[row * n..(row + 1) * n],
+        );
+    }
+    set(&mut env, regmap::gpr(8, 32), &61_u32.to_le_bytes());
+    set(
+        &mut env,
+        regmap::scalable_vector(2),
+        &input[offset..offset + n],
+    );
+    set(
+        &mut env,
+        regmap::scalable_vector(3),
+        &input[offset + n..offset + 2 * n],
+    );
+    let preds = offset + 2 * n;
+    set(&mut env, regmap::predicate(0), &input[preds..preds + n / 8]);
+    set(&mut env, regmap::predicate(1), &input[preds + n / 8..]);
+    // The program evaluates all maximum-width 64 x 64 lanes before masking to SVL.
+    let mut config = ReferenceEmitterConfig::default();
+    config.execution.max_steps = 2_000_000;
+    let mut emitter = ReferenceEmitter::new(&mut env, config);
+    let run = arm64::lift_checked(
+        &mut LiftCtx {
+            emitter: &mut emitter,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile: arm64::profile_of(A64).unwrap(),
+            insn_va: insn.address(),
+            next_va: insn.next_address(),
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        &insn,
+        entry,
+    );
+    let result = emitter.finish_vm(run);
+    assert!(
+        matches!(&result.completion, Ok(ReferenceCompletion::Control(flow))
+        if flow.kind() == ControlTransferKind::Fallthrough),
+        "{:?}",
+        result.completion
+    );
+    let mut output = Vec::with_capacity(n * n);
+    for r in 0..n {
+        let row = env.register(regmap::za_row(r as u32)).unwrap();
+        for &limb in &row.limbs()[..n / 8] {
+            output.extend(limb.to_le_bytes());
+        }
+    }
+    std::io::stdout().write_all(&output).unwrap();
+}

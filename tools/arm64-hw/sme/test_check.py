@@ -1,0 +1,48 @@
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+import check
+
+
+class MatrixOracleTest(unittest.TestCase):
+    def test_outer_predicate_and_physical_tile(self):
+        n = 16
+        za = bytes(n*n)
+        a = bytes([0xFE]) + bytes(n-1)
+        b = bytes(4) + bytes([3]) + bytes(n-5)
+        parts = (za, a, b, b"\x01\x00", b"\x10\x00")
+        # Row 0, column 1 of tile 1. Only the first signed byte product contributes.
+        want = bytearray(za)
+        want[n+4:n+8] = (-6).to_bytes(4, "little", signed=True)
+        self.assertEqual(check.scalar(n, (1, 32, 8, 1, 1, 0, 0), parts), want)
+
+    def test_dot_index_and_wrapped_group(self):
+        n = 16
+        za = bytes([2])*n + bytes([3])*n + bytes(n*(n-2))
+        rhs = bytes(12) + bytes([7])*4
+        parts = (za, bytes(n), rhs, bytes(2), bytes(2))
+        # W8=61 plus offset 5 wraps to row 2 of each 8-row half.
+        want = bytearray(za)
+        for row, val in ((2, 56), (10, 84)):
+            want[row*n:(row+1)*n] = val.to_bytes(4, "little")*4
+        self.assertEqual(check.dot(n, (5, 2, 32, 8, 0, 0, 0, 3, 0, 3), parts), want)
+
+    @unittest.skipUnless(shutil.which("llvm-mc"), "requires llvm-mc")
+    def test_fixed_words_match_assembler(self):
+        lines = []
+        for filename in ("outer.def", "dot.def"):
+            lines.extend(line for line in Path(__file__).with_name(filename).read_text().splitlines()
+                         if line.startswith("FORM("))
+        source = "\n".join(line.split("//", 1)[1] for line in lines)
+        proc = subprocess.run(["llvm-mc", "-triple=aarch64", "-mattr=+sme2,+sme-i16i64",
+                               "-show-encoding"], input=source, text=True, capture_output=True, check=True)
+        enc = re.findall(r"encoding: \[([^\]]+)\]", proc.stdout)
+        assembled = [int.from_bytes(bytes(int(b, 16) for b in e.split(",")), "little") for e in enc]
+        self.assertEqual(assembled, [word for _, _, word, *_ in check.forms()])
+
+
+if __name__ == "__main__":
+    unittest.main()

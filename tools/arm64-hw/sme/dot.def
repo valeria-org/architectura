@@ -1,0 +1,13 @@
+// ID, name, word, W8 offset, group size, accumulator/source bits, signed A/B,
+// vertical, first RHS Z, RHS group or single, and RHS index (-1 = unindexed).
+FORM(26, sdot_index_b,  0xc1531c23, 3, 2, 32,  8, 1, 1, 0, 3, 0,  3) // sdot za.s[w8,3,vgx2],{z0.b-z1.b},z3.b[3]
+FORM(27, udot_vector_b, 0xc1231413, 3, 2, 32,  8, 0, 0, 0, 3, 0, -1) // udot za.s[w8,3,vgx2],{z0.b-z1.b},z3.b
+FORM(28, usdot_vector_b,0xc123140b, 3, 2, 32,  8, 0, 1, 0, 3, 0, -1) // usdot za.s[w8,3,vgx2],{z0.b-z1.b},z3.b
+FORM(29, sudot_index_b, 0xc1531c3b, 3, 2, 32,  8, 1, 0, 0, 3, 0,  3) // sudot za.s[w8,3,vgx2],{z0.b-z1.b},z3.b[3]
+FORM(30, sdot_vgx4_b,   0xc1549423, 3, 4, 32,  8, 1, 1, 0, 4, 0,  1) // sdot za.s[w8,3,vgx4],{z0.b-z3.b},z4.b[1]
+FORM(31, udot_vgx4_h_d, 0xc1d4841e, 6, 4, 64, 16, 0, 0, 0, 4, 0,  1) // udot za.d[w8,6,vgx4],{z0.h-z3.h},z4.h[1]
+FORM(32, sdot_vgx2_h_s, 0xc1541805, 5, 2, 32, 16, 1, 1, 0, 4, 0,  2) // sdot za.s[w8,5,vgx2],{z0.h-z1.h},z4.h[2]
+FORM(33, sdot_group_b,  0xc1a51406, 6, 4, 32,  8, 1, 1, 0, 4, 1, -1) // sdot za.s[w8,6,vgx4],{z0.b-z3.b},{z4.b-z7.b}
+FORM(34, svdot_vgx4_b,  0xc1548821, 1, 4, 32,  8, 1, 1, 1, 4, 0,  2) // svdot za.s[w8,1,vgx4],{z0.b-z3.b},z4.b[2]
+FORM(35, uvdot_vgx2_h,  0xc1540c30, 0, 2, 32, 16, 0, 0, 1, 4, 0,  3) // uvdot za.s[w8,0,vgx2],{z0.h-z1.h},z4.h[3]
+FORM(36, usvdot_vgx4_b, 0xc154842a, 2, 4, 32,  8, 0, 1, 1, 4, 0,  1) // usvdot za.s[w8,2,vgx4],{z0.b-z3.b},z4.b[1]
