@@ -1,6 +1,8 @@
 """Concrete AArch64 one-step execution through Architectura's public C API."""
 import ctypes as c
 
+FLAGS = (b"n", b"z", b"c", b"v")
+
 
 class Step(c.Structure):
     _fields_ = [("exit", c.c_uint32), ("control", c.c_uint32), ("address", c.c_uint64),
@@ -38,9 +40,12 @@ class Machine:
         self.step = bind("machine_step", [p, p, c.POINTER(Step), pp])
         self.bind_arm64 = bind("machine_bind_arm64", [p, c.c_uint16, c.c_uint16, q, c.c_uint8, pp])
 
-    def enable_fixed_simd(self):
-        # Public header feature bits FP16 and AdvSIMD, permission bit SIMD.
-        check_status(self.bind_arm64(self.machine, 128, 128, (1 << 26) | (1 << 52), 4, None))
+    def enable_fixed_simd(self, *, m5=False):
+        # Public header feature bits BF16, FP16, FHM, AdvSIMD; permission bit SIMD.
+        bits = [16, 26, 51, 52]
+        if m5:
+            bits.extend([22, 23, 55])  # AFP, EBF16, RPRES
+        check_status(self.bind_arm64(self.machine, 128, 128, sum(1 << n for n in bits), 4, None))
         for i in range(3):
             self.set_limbs(f"z{i}".encode(), *([0] * 32))
 
@@ -57,6 +62,18 @@ class Machine:
     def set_limbs(self, name, *values):
         limbs = (c.c_uint64 * len(values))(*values)
         check_status(self.set_reg(self.machine, name, limbs, len(values), None))
+
+    def seed_registers(self, inputs):
+        for i in range(3):
+            self.set_limbs(f"x{i}".encode(), inputs[i])
+            self.set_limbs(f"q{i}".encode(), *inputs[3 + i * 2:5 + i * 2])
+        for i, flag in enumerate(FLAGS):
+            self.set_limbs(flag, (inputs[9] >> (31 - i)) & 1)
+        self.set_limbs(b"fpcr", inputs[10])
+        self.set_limbs(b"fpsr", inputs[11])
+
+    def nzcv(self):
+        return sum(self.reg(flag) << (31 - i) for i, flag in enumerate(FLAGS))
 
     def load_code(self, pc, data):
         check_status(self.write(self.machine, pc, data, len(data), None))

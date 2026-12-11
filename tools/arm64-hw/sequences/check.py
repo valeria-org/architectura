@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from capi_machine import Machine
 
 PC = 0x1000
-FLAGS = (b"n", b"z", b"c", b"v")
 FORM = re.compile(r"^SEQ\((\w+), (\d+), (0x\w+), (0x\w+), (0x\w+)\)", re.M)
 CATALOG = Path(__file__).with_name("forms.def")
 EDGES = (0, 1, 0xffffffffffffffff, 0x8000000000000000, 0x7fffffffffffffff,
@@ -38,13 +37,7 @@ def samples(count):
 
 
 def evaluate(machine, inputs):
-    for i in range(3):
-        machine.set_limbs(f"x{i}".encode(), inputs[i])
-        machine.set_limbs(f"q{i}".encode(), *inputs[3 + i * 2:5 + i * 2])
-    for i, flag in enumerate(FLAGS):
-        machine.set_limbs(flag, (inputs[9] >> (31 - i)) & 1)
-    machine.set_limbs(b"fpcr", inputs[10])
-    machine.set_limbs(b"fpsr", inputs[11])
+    machine.seed_registers(inputs)
     machine.set_pc(machine.machine, PC)
     for i in range(3):
         machine.step_one()
@@ -52,8 +45,7 @@ def evaluate(machine, inputs):
             raise ValueError(f"unexpected control flow at instruction {i + 1}")
     x = tuple(machine.reg(f"x{i}".encode()) for i in range(3))
     q = tuple(limb for i in range(3) for limb in machine.read_limbs(f"q{i}".encode(), 2))
-    flags = sum(machine.reg(flag) << (31 - i) for i, flag in enumerate(FLAGS))
-    return (*x, *q, flags, machine.reg(b"fpsr"))
+    return (*x, *q, machine.nzcv(), machine.reg(b"fpsr"))
 
 
 def main():
