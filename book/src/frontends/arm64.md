@@ -456,7 +456,7 @@ finite and exceptional results in 32 SME BF16 min/max observations.
 | **Guarded exception entry and return** | The optional AArch64 exception PE shares EXLOCK, NZCV, DAIF, SPSR and ELR with the other guest policies. The legacy builder selects EL0/EL1. A resolved per-EL profile adds EL2/EL3 vectors, exception registers, and SP banks, and handles `ERET` and `ERETAA/B` with fine-grained traps and NV3 routing. The embedding supplies effective system controls, routes exception entry, owns AArch32 transitions and external effects, and uses the resulting mode and illegal-state bit for the next fetch. |
 | **Transactional Memory Extension** | `reference::aarch64_flat_tme::FlatTme` owns one Non-secure EL0 PE and flat Normal RAM. It supports flattened nesting, store forwarding, grouped publication on outer commit, and X/SP/NZCV restoration on abort. `aarch64_flat_tme::shared::SharedFlatTme` schedules multiple PEs over shared RAM and checks a fixed byte-level observation witness before publication. Its restricted scalar and branch forms avoid unresolved dependencies. Dynamic translation and asynchronous delivery use the guest binding. |
 | **Virtual SError synchronization** | The optional AArch64 `ESB` guest policy writes `VDISR_EL2` and clears `HCR_EL2.VSE` when deferring a masked virtual SError. Unmasked delivery, physical errors and delegated errors use the guest binding. |
-| **Apple AMX & GXF** | Explicit M1–M4 AMX `X`/`Y`/`Z` (`0x600+n`, `0x608+n`, `0x620+n`) matrix storage and integer/FP kernels (`AMX_ENABLED` `0x660`). Vendor callbacks provide `GENTER` and `GEXIT` transitions and the resulting PC. |
+| **Apple AMX & GXF** | Explicit M1–M5 AMX `X`/`Y`/`Z` (`0x600+n`, `0x608+n`, `0x620+n`) matrix storage and integer/FP kernels (`AMX_ENABLED` `0x660`). Vendor callbacks provide `GENTER` and `GEXIT` transitions and the resulting PC. |
 | **Apple MUL53** | `MUL53LO.2D` and `MUL53HI.2D` multiply unsigned 53-bit values independently in the two 64-bit lanes of the destination and source registers. Each lane receives the selected 53-bit half of its product. Select `apple_mul53` when configuring an explicit decode feature set for the Apple profile. |
 | **Apple scalar FP parent preservation** | The `apple_prsv` decode capability and `REG_APPLE_PRSV_ENABLED` cell select the M2 Pro upper-vector behavior for the measured encodings of FADD, FMUL, FDIV, FMAX, FCSEL, FMADD and scalar FCMEQ. The guest supplies the effective `ACTLR_EL1.EnPRSV` state. |
 | **Apple scalar AFP** | Select `apple_afp` and `apple_afp_fmul` for scalar FMUL.S with live `ACTLR_EL1.EnAFP`. At EL0 the value model applies AFPCR.DAZ to nonnegative finite inputs and AFPCR.FTZ to an exactly representable finite product. Select `apple_afp_minmax` for the published FMAX.S and FMIN.S quiet-NaN and mixed-zero cases. The guest supplies the FPSR and trap decision for the Apple value paths. |
@@ -473,6 +473,15 @@ exception boundaries publish those writes to the guarded operations.
 AMX and GXF use vendor encodings. For example, AMX `EXTRH` and `EXTRV`
 selectors 25 and 26 copy 16-bit fields on M1 and convert FP32 to FP16 or BF16
 on M2 and later in the modeled profiles. [AMX hardware research](https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/extr.c#L60-L70) · [GXF hardware bring-up code](https://github.com/AsahiLinux/m1n1/blob/1c6e5d8914628250709350418546f6bdc426f8cd/src/gxf_asm.S#L6-L7)
+
+On the tested M5 Pro, AMX `GENLUT` index generation (selectors 0–6, including
+BF16) preserved all eight X, eight Y and 64 Z rows. Indexed loads (selectors
+7–15) updated the selected destinations. The measured `VECINT` and `MATINT`
+controls covered Q15 rounding and saturation, mixed signedness, widening,
+shift-and-clamp and XNOR/popcount. The M5 profile inherits M4 semantics on
+operations without a measured difference. The Rust API selects this profile
+with `Generation::M5`, and the C machine binding accepts generation 5.
+[GENLUT control layout](https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/genlut.md)
 
 The MUL53 model follows the original H10 measurements and subsequent M-series
 hardware observations. The published `MUL53HI` inference restricts the
