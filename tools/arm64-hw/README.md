@@ -72,6 +72,18 @@ dot products, capture a selection of those forms with the same command.
 `python3 vector_products.py --manifest native.json --observations native.gz --report lanes.json`
 also checks the destination, NZCV and sticky FPSR.QC with independent integer lane arithmetic.
 
+To check every pair of 8-bit values for 38 AdvSIMD operations, run the following
+in this directory on an Apple Silicon Mac. Eight saturating operations also
+get a separate broadcast case for each pair so each pair's QC flag is observed.
+
+```sh
+clang -O2 -dynamiclib native.c -o libbyte.dylib
+python3 byte_grid.py capture --native ./libbyte.dylib --observations byte-grid.zip
+```
+
+On the model host, run `python3 byte_grid.py replay --library /path/to/libarchsem.dylib --observations byte-grid.zip --report plain.json`.
+Add `--optimized` and choose a second report path to exercise the optimized lifter.
+
 For larger runs, retain hardware block hashes and a raw witness per encoding.
 The [offline replay instructions](oracle-blocks.md) include the two M5 captures
 and commands for checking them after the rental ends.
