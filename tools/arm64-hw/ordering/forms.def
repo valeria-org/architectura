@@ -1,0 +1,8 @@
+/* fn, store, optional barrier and load. Register operands are fixed by litmus.S. */
+PAIR(str_ldr,            0xf9000002,              0xf9400020)
+PAIR(stlr_ldr,           0xc89ffc02,              0xf9400020)
+PAIR(str_ldar,           0xf9000002,              0xc8dffc20)
+PAIR(stlr_ldar,          0xc89ffc02,              0xc8dffc20)
+PAIR(stlr_ldapr,         0xc89ffc02,              0xf8bfc020)
+FENCED(str_dmb_ish_ldr,  0xf9000002, 0xd5033bbf, 0xf9400020)
+FENCED(stlr_dmb_ish_ldar,0xc89ffc02, 0xd5033bbf, 0xc8dffc20)
