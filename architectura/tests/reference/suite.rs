@@ -75,6 +75,8 @@ mod arm64_unprivileged_memory;
 mod arm64_unscaled_memory;
 #[path = "arm64_widen_narrow.rs"]
 mod arm64_widen_narrow;
+#[path = "atomic_minmax.rs"]
+mod atomic_minmax;
 #[path = "behavior_set_comparison.rs"]
 mod behavior_set_comparison;
 #[path = "cross_pipeline_conformance.rs"]
