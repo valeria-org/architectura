@@ -18,9 +18,8 @@ pattern MOVK {
     finish fallthrough;
 }
 
-// MOVI Vd.<T>, #imm -- broadcast the per-element immediate to every lane. The
-// decoder pre-applies LSL, so the element value is `imm_of_operand(1)`; the
-// rarer MSL forms are not expanded.
+// MOVI Vd.<T>, #imm broadcasts the decoded element. LSL shifts the immediate
+// into place. MSL additionally sets each vacated low bit to one.
 pattern MOVI {
     let elem   = const imm_of_operand(1) : bits<elem_bits>;
     let result = vec_broadcast(elem) lanes(elem_bits, lane_count);
