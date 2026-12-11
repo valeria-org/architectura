@@ -1081,6 +1081,84 @@ mod tests {
     }
 
     #[test]
+    fn floating_arithmetic_defaults_nans_and_raw_copies_preserve_the_payload() {
+        for (fma, bytes, payload, default_nan, one) in [
+            (15, 2, 0xfd15, 0x7e00, 0x3c00),
+            (12, 4, 0xff80_0115, 0x7fc0_0000, 0x3f80_0000),
+            (
+                10,
+                8,
+                0xfff0_0000_0000_0115,
+                0x7ff8_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+            ),
+        ] {
+            let sign = 1u64 << (bytes * 8 - 1);
+            for (opcode, skip, expected) in [
+                (fma, 0u64, default_nan),
+                (fma + 1, 0, default_nan),
+                (fma, 1, default_nan),
+                (fma, 2, default_nan),
+                (fma, 3, payload),
+                (fma + 1, 3, payload ^ sign),
+            ] {
+                let mut state = State {
+                    enabled: true,
+                    ..State::default()
+                };
+                write(&mut state.x[0], 0, bytes, payload);
+                write(&mut state.y[0], 0, bytes, one);
+                state
+                    .execute(
+                        Generation::M1,
+                        opcode,
+                        (1 << 63) | (skip << 27),
+                        &mut NoMemory,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    read(&state.z[0], 0, bytes),
+                    expected,
+                    "opcode {opcode}, mode {skip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_float_narrowing_defaults_nan_and_m1_copies_raw_halfwords() {
+        for (generation, expected) in [(Generation::M1, 0x4242), (Generation::M2, 0x7e00)] {
+            let mut state = State {
+                enabled: true,
+                ..State::default()
+            };
+            write(&mut state.z[0], 0, 4, 0xffc1_4242);
+            let control = (1 << 63) | (1 << 26) | (9 << 11);
+            state
+                .execute(generation, 8, control, &mut NoMemory)
+                .unwrap();
+            assert_eq!(read(&state.x[0], 0, 2), expected);
+        }
+    }
+
+    #[test]
+    fn vecfp_minimum_and_matfp_fused_arithmetic_return_default_nan() {
+        let fp32 = 4 << 42;
+        for (opcode, control) in [(19, fp32 | (5 << 47)), (21, fp32)] {
+            let mut state = State {
+                enabled: true,
+                ..State::default()
+            };
+            write(&mut state.x[0], 0, 4, 0xffc0_1122);
+            write(&mut state.y[0], 0, 4, 0x3f80_0000);
+            state
+                .execute(Generation::M2, opcode, control, &mut NoMemory)
+                .unwrap();
+            assert_eq!(read(&state.z[0], 0, 4), 0x7fc0_0000);
+        }
+    }
+
+    #[test]
     fn subtract_mixed_float_modes_negate_widened_nan_before_alu() {
         for (alu_mode, half_flag, from_y) in [(3u64, 1u64 << 61, false), (5, 1 << 60, true)] {
             for (opcode, operand) in [(13, (1 << 63) | half_flag), (16, 1 << 62)] {
@@ -1093,7 +1171,7 @@ mod tests {
                 } else {
                     &mut state.x[0]
                 };
-                row[..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+                row[..2].copy_from_slice(&0xfe15u16.to_le_bytes());
                 state
                     .execute(
                         Generation::M1,
