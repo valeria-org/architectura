@@ -41,3 +41,18 @@ also distinguish the destination alignment. Rounding the offset down to a
 python3 tools/arm64-hw/amx-integer/extract_check.py capture --scratch target/amx-extract --archive target/amx-extract/observed.zip
 python tools/arm64-hw/amx-integer/extract_check.py replay --scratch target/amx-extract-replay --archive path/to/amx-extract.zip
 ```
+
+## Private memory transfers
+
+The load/store suite uses 158 fixed controls and three initial states. Each
+capture retains the full register file and a 768-byte private buffer,
+including the bytes adjacent to each transfer. It exercises LDX/LDY and
+STX/STY, LDZ/STZ, both halves of LDZI/STZI, bank wraparound, unaligned
+single transfers, and aligned consecutive and strided multiple loads. All
+474 observed states matched the M3, M4 and M5 models. The older M1 and M2
+profiles matched 402 and 426 states respectively. [AMX transfer controls](https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/ldst.md)
+
+```sh
+python3 tools/arm64-hw/amx-integer/transfer_check.py capture --scratch target/amx-transfer --archive target/amx-transfer/observed.zip
+python tools/arm64-hw/amx-integer/transfer_check.py replay --scratch target/amx-transfer-replay --archive path/to/amx-transfer.zip
+```
