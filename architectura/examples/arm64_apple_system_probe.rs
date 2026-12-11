@@ -157,6 +157,8 @@ fn assert_register_operand(insn: &FarmInsn, index: usize, selector: u8) {
 
 // Probe responses exercise dispatch and fault propagation. Hardware semantics
 // remain the responsibility of the registered guest.
+// The signature is fixed by `ExtensionService`.
+#[allow(clippy::ptr_arg)]
 fn guest(
     state: &mut Vec<u8>,
     _environment: &mut dyn GuestEnvironment,

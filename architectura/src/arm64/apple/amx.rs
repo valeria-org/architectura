@@ -1048,8 +1048,8 @@ mod tests {
                         ..State::default()
                     };
                     for row in &mut state.z {
-                        for lane in row.chunks_exact_mut(4) {
-                            lane.copy_from_slice(&0x3f80_0001u32.to_le_bytes());
+                        for lane in row.as_chunks_mut::<4>().0 {
+                            *lane = 0x3f80_0001u32.to_le_bytes();
                         }
                     }
                     let to_y = opcode == 9;
@@ -1062,7 +1062,7 @@ mod tests {
                         .execute(generation, opcode, operand, &mut NoMemory)
                         .unwrap();
                     let actual = if to_y { &state.y[0] } else { &state.x[0] };
-                    for (index, lane) in actual.chunks_exact(2).enumerate() {
+                    for (index, lane) in actual.as_chunks::<2>().0.iter().enumerate() {
                         let expected: u16 = match generation {
                             Generation::M1 if !to_y && index % 2 == 1 => 0x3f80,
                             Generation::M1 => 0x0001,

@@ -75,8 +75,8 @@ fn registers() -> Registers {
 
 fn machine(initial: [u64; 2], writable: bool) -> (FlatTme, Vec<u8>) {
     let mut image = vec![0; 65 * 64];
-    for (bytes, word) in image[..16].chunks_exact_mut(8).zip(initial) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+    for (bytes, word) in image[..16].as_chunks_mut::<8>().0.iter_mut().zip(initial) {
+        *bytes = word.to_le_bytes();
     }
     let pe = FlatTme::new(RAM, image.clone(), writable, PC, registers()).unwrap();
     (pe, image)

@@ -473,6 +473,14 @@ fn machine(rng: &mut Rng, setting: Setting) -> ConcreteEnvironment {
             );
         }
     } else {
+        // The x87 unit is available (CR0.EM/TS clear) and reports native #MF
+        // (CR0.NE set).
+        let cr0 = if setting.mode == REAL16 {
+            0x30
+        } else {
+            0x8005_0033
+        };
+        set(&mut env, regmap::system(regmap::CR_BASE, 64), cr0);
         set(&mut env, regmap::system(regmap::FS_BASE, 64), 0);
         set(&mut env, regmap::system(regmap::GS_BASE, 64), 0);
     }

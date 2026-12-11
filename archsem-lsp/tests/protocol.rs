@@ -228,6 +228,8 @@ fn document_symbols_expose_items_and_their_slots() {
 }
 
 /// The pipeline has to hold on real input, not just on a hand-written fixture.
+/// The buffer is opened at its real location, so its `import`s resolve against
+/// the files next to it.
 #[test]
 fn a_checked_in_semantics_source_comes_back_clean() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -238,9 +240,11 @@ fn a_checked_in_semantics_source_comes_back_clean() {
         .join("bmi2_shift.asem");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let uri = lsp_types::Url::from_file_path(&path)
+        .unwrap_or_else(|()| panic!("{} is not an absolute path", path.display()));
 
     let mut session = Session::start();
-    session.open("file:///bmi2_shift.asem", &text);
+    session.open(uri.as_str(), &text);
     assert_eq!(
         session.diagnostics(),
         serde_json::json!([]),

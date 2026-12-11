@@ -296,12 +296,37 @@ fn choices_carry_domain_and_scope() {
     assert_eq!((choice.has_correlation, choice.persistent), (0, 0));
     assert!(text(choice.request.detail).contains("Environment"));
 
-    // and rax, rbx: AF is architecturally unspecified.
+    // and rax, rbx: AF is architecturally unspecified, and a machine-profile
+    // choice (key 8733) decides whether the measured processors' AF clear
+    // applies instead.
     let and = lift(abi::ARCH_X86_64, &[0x48, 0x21, 0xd8]);
     let records = and.records(archsem_fragment_node_choice);
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].1.request.kind, abi::CHOICE_KIND_UNSPECIFIED);
-    assert_eq!(records[0].1.request.bits, 1);
+    let kinds: Vec<_> = records
+        .iter()
+        .map(|(_, choice)| choice.request.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            abi::CHOICE_KIND_UNSPECIFIED,
+            abi::CHOICE_KIND_IMPLEMENTATION_DEFINED
+        ]
+    );
+    let (af, profile) = (records[0].1, records[1].1);
+    assert_eq!(af.request.bits, 1);
+    assert_eq!(af.scope, abi::CHOICE_SCOPE_PRODUCED_VALUE);
+    assert_eq!((af.has_correlation, af.persistent), (0, 0));
+    assert_eq!(profile.request.domain, abi::CHOICE_DOMAIN_ANY);
+    assert_eq!(profile.request.bits, 1);
+    assert_eq!(profile.scope, abi::CHOICE_SCOPE_MACHINE_PROFILE);
+    assert_eq!(
+        (
+            profile.has_correlation,
+            profile.persistent,
+            profile.correlation
+        ),
+        (1, 1, 8733)
+    );
 }
 
 #[test]

@@ -46,6 +46,34 @@ fn reads(effects: &RegisterBitEffects, expected: &[(RegisterDesc, u128)]) {
     }
 }
 
+/// The control bits every legacy SSE form checks before it runs
+/// (`sse_require_state`): CR0.EM and CR4.OSFXSR clear raise #UD, CR0.TS raises
+/// #NM. Those three bits are a real input of each such form, so they are
+/// demanded next to its data, and only those bits.
+fn sse_state() -> [(RegisterDesc, u128); 2] {
+    [
+        (regmap::system(regmap::CR_BASE, 64), 0b1100),
+        (regmap::system(regmap::CR_BASE + 4, 64), 1 << 9),
+    ]
+}
+
+/// [`reads`] for a legacy SSE form: its data reads plus [`sse_state`].
+#[track_caller]
+fn sse_reads(effects: &RegisterBitEffects, expected: &[(RegisterDesc, u128)]) {
+    let mut all = sse_state().to_vec();
+    all.extend_from_slice(expected);
+    reads(effects, &all);
+}
+
+/// Whether the only registers `fragment` still reads are SSE control state.
+fn reads_only_sse_state(fragment: &Fragment) -> bool {
+    let state = sse_state().map(|(register, _)| register);
+    fragment
+        .nodes
+        .iter()
+        .all(|n| !matches!(n, Node::ReadReg { reg, .. } if !state.contains(reg)))
+}
+
 #[track_caller]
 fn write(effects: &RegisterBitEffects, reg: RegisterDesc, zero: u128, one: u128) {
     let facts = &effects
@@ -85,28 +113,28 @@ fn shift_align_and_selector_precision() {
         (&[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x20], xmm(0)), // palignr
     ] {
         both(bytes, |_, e, _| {
-            reads(e, &[]);
+            sse_reads(e, &[]);
             write(e, destination, u128::MAX, 0);
         });
     }
     both(&[0x66, 0x0f, 0x72, 0xe7, 0x40], |_, e, _| {
         // psrad
-        reads(e, &[(xmm(7), SIGNS)]);
+        sse_reads(e, &[(xmm(7), SIGNS)]);
         write(e, xmm(7), 0, 0);
     });
     both(&[0x66, 0x0f, 0x3a, 0x16, 0xf6, 8], |_, e, _| {
         // pextrd
-        reads(e, &[(xmm(6), LOW32)]);
+        sse_reads(e, &[(xmm(6), LOW32)]);
         write(e, gpr(regmap::RSI, 64), LOW64 ^ LOW32, 0);
     });
     both(&[0x66, 0x48, 0x0f, 0x3a, 0x16, 0xc8, 0x40], |_, e, _| {
         // pextrq
-        reads(e, &[(xmm(1), LOW64)]);
+        sse_reads(e, &[(xmm(1), LOW64)]);
         write(e, gpr(regmap::RAX, 64), 0, 0);
     });
     both(&[0x66, 0x0f, 0x3a, 0x22, 0xc0, 8], |_, e, _| {
         // pinsrd
-        reads(e, &[(xmm(0), !LOW32), (gpr(regmap::RAX, 32), LOW32)]);
+        sse_reads(e, &[(xmm(0), !LOW32), (gpr(regmap::RAX, 32), LOW32)]);
         write(e, xmm(0), 0, 0);
     });
     both(&[0x66, 0x0f, 0x3a, 0x42, 0xc1, 0x2d], |_, e, simplified| {
@@ -126,17 +154,17 @@ fn shift_align_and_selector_precision() {
 fn move_and_shuffle_precision() {
     both(&[0x66, 0x49, 0x0f, 0x6e, 0xfb], |_, e, _| {
         // movq
-        reads(e, &[(gpr(regmap::R11, 64), LOW64)]);
+        sse_reads(e, &[(gpr(regmap::R11, 64), LOW64)]);
         write(e, xmm(7), !LOW64, 0);
     });
     both(&[0xf3, 0x0f, 0x70, 0xf7, 0x40], |_, e, _| {
         // pshufhw
-        reads(e, &[(xmm(7), (1 << 96) - 1)]);
+        sse_reads(e, &[(xmm(7), (1 << 96) - 1)]);
         write(e, xmm(6), 0, 0);
     });
     both(&[0x0f, 0x50, 0xc6], |_, e, _| {
         // movmskps
-        reads(e, &[(xmm(6), SIGNS)]);
+        sse_reads(e, &[(xmm(6), SIGNS)]);
         write(e, gpr(regmap::RAX, 64), LOW64 ^ 0xf, 0);
     });
     both(&[0x8b, 0xc0], |_, e, _| {
@@ -199,19 +227,16 @@ fn packed_same_operand_precision() {
         (&[0x66, 0x0f, 0x76, 0xff], xmm(7), u128::MAX), // pcmpeqd
     ] {
         both(bytes, |fragment, e, simplified| {
-            reads(e, &[]);
+            sse_reads(e, &[]);
             write(e, dest, !one, one);
             if simplified {
-                assert!(!fragment
-                    .nodes
-                    .iter()
-                    .any(|n| matches!(n, Node::ReadReg { .. })));
+                assert!(reads_only_sse_state(fragment));
             }
         });
     }
     both(&[0x66, 0x0f, 0x38, 0x17, 0xf6], |_, e, _| {
         // ptest
-        reads(e, &[(xmm(6), u128::MAX)]);
+        sse_reads(e, &[(xmm(6), u128::MAX)]);
         write(e, flag(regmap::CF), 0, 1);
         write(e, flag(regmap::ZF), 0, 0);
     });
@@ -219,12 +244,16 @@ fn packed_same_operand_precision() {
 
 #[test]
 fn idempotent_writes_reuse_the_register_read() {
-    for (bytes, reg, demand) in [
-        (&[0x66, 0x0f, 0xea, 0xf6][..], xmm(6), u128::MAX), // pminsw
-        (&[0x48, 0x21, 0xc0], gpr(regmap::RAX, 64), LOW64), // and
+    for (bytes, reg, demand, sse) in [
+        (&[0x66, 0x0f, 0xea, 0xf6][..], xmm(6), u128::MAX, true), // pminsw
+        (&[0x48, 0x21, 0xc0], gpr(regmap::RAX, 64), LOW64, false), // and
     ] {
         both(bytes, |fragment, e, simplified| {
-            reads(e, &[(reg, demand)]);
+            if sse {
+                sse_reads(e, &[(reg, demand)]);
+            } else {
+                reads(e, &[(reg, demand)]);
+            }
             write(e, reg, 0, 0);
             if simplified {
                 let value = reference::written_values(fragment)

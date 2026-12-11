@@ -207,6 +207,11 @@ fn denied_mnemonic(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Rdrand
             | Mnemonic::Rdseed
             | Mnemonic::Rdpid
+            | Mnemonic::Rdpkru
+            | Mnemonic::Wrpkru
+            // Without UINTR, F3-prefixed CLUI/STUI execute as RDPKRU/WRPKRU.
+            | Mnemonic::Clui
+            | Mnemonic::Stui
             | Mnemonic::Wrfsbase
             | Mnemonic::Wrgsbase
             | Mnemonic::Swapgs
@@ -1305,6 +1310,36 @@ impl FloatingPointEnvironment for HostFpEnv {
     ) -> Result<(BitVector, u32), EnvironmentError> {
         let fail =
             |detail: &str| EnvironmentError::unsupported("floating point", detail.to_string());
+        // The Rust operators below round to nearest. A directed binary
+        // operation runs on the host under that MXCSR.RC; negation is exact.
+        if let Some(rc) = request.rounding().and_then(host_profile::directed_rc) {
+            match request {
+                FloatingPointRequest::Binary {
+                    op,
+                    left,
+                    right,
+                    bits,
+                    ..
+                } => {
+                    let value = host_profile::directed_binop(
+                        *op,
+                        *bits,
+                        left.low_u64(),
+                        right.low_u64(),
+                        rc,
+                    )
+                    .ok_or_else(|| fail("unsupported directed binop"))?;
+                    let value = BitVector::from_u64(value, *bits).map_err(|error| {
+                        EnvironmentError::failure("floating point", error.to_string())
+                    })?;
+                    return Ok((value, 0));
+                }
+                FloatingPointRequest::Unary {
+                    op: FpUnOp::Neg, ..
+                } => {}
+                _ => return Err(fail("directed rounding outside the host IEEE oracle")),
+            }
+        }
         let value = match request {
             FloatingPointRequest::Binary {
                 op,
@@ -1764,6 +1799,37 @@ fn compare_x87(instr: &Instruction, host: &HostState, asem: &HostState) -> Vec<S
     diffs
 }
 
+/// Linux user-mode execution enables x87 and SSE, and FSGSBASE when the
+/// kernel reports it in AT_HWCAP2. Rust's AVX feature probes also require the
+/// corresponding OS-managed XCR0 state. RDFSBASE/RDGSBASE read this thread's
+/// bases.
+fn seed_host_control_registers(environment: &mut HostFpEnv) {
+    const HWCAP2_FSGSBASE: u64 = 1 << 1;
+    const ARCH_GET_FS: i64 = 0x1003;
+    const ARCH_GET_GS: i64 = 0x1004;
+    let avx = u64::from(std::is_x86_feature_detected!("avx"));
+    let avx512 = u64::from(std::is_x86_feature_detected!("avx512f"));
+    let fsgsbase = u64::from(unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_FSGSBASE != 0);
+    let base = |code: i64| {
+        let mut base = 0u64;
+        let status = unsafe { libc::syscall(libc::SYS_arch_prctl, code, &raw mut base) };
+        assert_eq!(status, 0, "arch_prctl({code:#x})");
+        base
+    };
+    for (cid, value) in [
+        (regmap::CR_BASE, 0x8005_0033),
+        (regmap::CR_BASE + 4, 0x600 | (fsgsbase << 16) | (avx << 18)),
+        (regmap::XCR0, 3 | (avx << 2) | (avx512 * 0xe0)),
+        (regmap::FS_BASE, base(ARCH_GET_FS)),
+        (regmap::GS_BASE, base(ARCH_GET_GS)),
+    ] {
+        environment.set_register(
+            regmap::system(cid, 64),
+            BitVector::from_u64(value, 64).unwrap(),
+        );
+    }
+}
+
 fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, String> {
     let decoded = host_profile::decoder()
         .decode(bytes, VA, &decode_context())
@@ -1788,20 +1854,7 @@ fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, St
     }
 
     let mut environment = HostFpEnv::new();
-    // Linux user-mode execution enables SSE. Rust's AVX feature probes also
-    // require the corresponding OS-managed XCR0 state.
-    let avx = u64::from(std::is_x86_feature_detected!("avx"));
-    let avx512 = u64::from(std::is_x86_feature_detected!("avx512f"));
-    for (cid, value) in [
-        (regmap::CR_BASE, 0x8005_0033),
-        (regmap::CR_BASE + 4, 0x600 | (avx << 18)),
-        (regmap::XCR0, 3 | (avx << 2) | (avx512 * 0xe0)),
-    ] {
-        environment.set_register(
-            regmap::system(cid, 64),
-            BitVector::from_u64(value, 64).unwrap(),
-        );
-    }
+    seed_host_control_registers(&mut environment);
     for cid in 0..16u32 {
         if cid == regmap::RSP && start.gpr[regmap::RSP as usize] == 0 {
             continue;
@@ -4710,6 +4763,7 @@ fn gs_fx_archsem(
     let index = sem_index(instruction.instruction()).ok_or("no semantic index")?;
     let entry = lookup(X86_SEMANTICS, index).ok_or("semantic index out of range")?;
     let mut environment = HostFpEnv::new();
+    seed_host_control_registers(&mut environment);
     environment.set_register(regmap::gpr(regmap::RSI, 64), bv(offset, 64));
     environment.set_register(regmap::system(regmap::GS_BASE, 64), bv(gs_base, 64));
     seed_fx_environment(&mut environment, seed, mxcsr_mask);
@@ -5061,6 +5115,7 @@ fn rep_pf_archsem(
     let index = sem_index(instruction.instruction()).ok_or("no semantic index")?;
     let entry = lookup(X86_SEMANTICS, index).ok_or("semantic index out of range")?;
     let mut environment = HostFpEnv::new();
+    seed_host_control_registers(&mut environment);
     for (cid, value) in [
         (regmap::RAX, rax),
         (regmap::RCX, start.rcx),
@@ -5475,6 +5530,7 @@ fn write_probe_archsem(
     let index = sem_index(instruction.instruction()).ok_or("no semantic index")?;
     let entry = lookup(X86_SEMANTICS, index).ok_or("semantic index out of range")?;
     let mut environment = HostFpEnv::new();
+    seed_host_control_registers(&mut environment);
     environment.set_register(regmap::gpr(regmap::RDI, 64), bv(rdi, 64));
     if let Some(stack) = stack {
         environment.set_register(regmap::gpr(regmap::RSP, 64), bv(stack, 64));

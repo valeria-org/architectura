@@ -4944,9 +4944,9 @@ mod tests {
             ),
             (
                 "arm64",
-                1_730,
-                3_010,
-                11_361,
+                1_737,
+                3_017,
+                11_388,
                 // #47: exact Code/shape routes for scalable and optional public
                 // extensions. The original 388 row indices remain stable.
                 // 1,482 rows: 396 faithful, 1,071 partial, 12 opaque, 3 absent.
@@ -4997,11 +4997,22 @@ mod tests {
                 // The new SVE COMPACT witnesses add two semantic records. Only
                 // COMPACT and PRFM change representative operand contracts or
                 // form ordinals. All earlier representative keys remain present.
-                "378b8055cd4d5912",
-                "326de242fc3cb16d",
+                // The 0.3.0 AArch64 guest and Apple profile wave (6dc5018), diff
+                // reviewed against the v0.2.0 coverage JSON: seven Apple rows
+                // (MUL53LO/HI, WKDMC/D, AT_AS1ELX, SDSB, DC_INCPA4K) add seven
+                // catalog entries, seven encoding identities and 27 records.
+                // CHKFEAT (GCS-enabled query) and RPRFM (explicit range
+                // prefetch) narrow their opaque facets. The 26 PAC/AUT/XPAC
+                // routes make the destination a conditional write (NOP for an
+                // absent-feature hint). 791 records move only in
+                // `semantic_definition` (re-authored bodies, scalar NEP via
+                // IsMerging(FPCR())).
+                "250e3a820dd7312b",
+                "fbf0972d580267c9",
                 // Ordinary writeback no longer requires guarded-register support.
                 // Only the definitions of 35 ordered and RCpc transfer records change.
-                "b07eecd4f13f84c2",
+                // Then the 0.3.0 record changes listed with the label fingerprint.
+                "4274b7e6439748dd",
             ),
         ];
         for (

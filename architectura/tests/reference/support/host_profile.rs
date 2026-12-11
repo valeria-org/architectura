@@ -1,6 +1,7 @@
 use architectura::x86::x87_policy::{
     intel_core_policy, FDP_RESTORE_CANONICAL_KEY, FXSAVE_ZERO_IDLE_POINTERS_KEY,
 };
+use architectura_core::{FpOp, RoundMode};
 use std::sync::LazyLock;
 
 #[repr(align(16))]
@@ -187,12 +188,116 @@ pub static CMPS: LazyLock<CompareProfile> = LazyLock::new(|| unsafe {
     }
 });
 
+/// What this host leaves in EXTRQ/INSERTQ's undefined results.
+pub struct Sse4aProfile {
+    /// `SSE4A_HIGH_QWORD_POLICY`: 1 preserves XMM[127:64], 2 clears it.
+    high_qword_policy: u64,
+    /// An out-of-range field is clipped at bit 63.
+    truncates_invalid_fields: bool,
+}
+
+/// `None` on a host without SSE4a, where EXTRQ/INSERTQ are `#UD`.
+pub static SSE4A: LazyLock<Option<Sse4aProfile>> = LazyLock::new(|| {
+    use core::arch::x86_64::__m128i;
+    if !std::is_x86_feature_detected!("sse4a") {
+        return None;
+    }
+    const LOW: u64 = 0xf123_4567_89ab_cdef;
+    const HIGH: u64 = 0x0fed_cba9_8765_4321;
+    let extrq = |in_range: bool| -> [u64; 2] {
+        unsafe {
+            let mut value = core::mem::transmute::<[u64; 2], __m128i>([LOW, HIGH]);
+            if in_range {
+                // extrq xmm0, 8, 4
+                core::arch::asm!(
+                    ".byte 0x66, 0x0f, 0x78, 0xc0, 8, 4",
+                    inout("xmm0") value,
+                    options(nomem, nostack, preserves_flags),
+                );
+            } else {
+                // extrq xmm0, 8, 60: the field extends past bit 63.
+                core::arch::asm!(
+                    ".byte 0x66, 0x0f, 0x78, 0xc0, 8, 60",
+                    inout("xmm0") value,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            core::mem::transmute::<__m128i, [u64; 2]>(value)
+        }
+    };
+    let [field, high] = extrq(true);
+    assert_eq!(field, (LOW >> 4) & 0xff, "EXTRQ field");
+    let high_qword_policy = match high {
+        HIGH => 1,
+        0 => 2,
+        other => panic!("unexpected EXTRQ XMM[127:64] {other:#018x}"),
+    };
+    let [clipped, _] = extrq(false);
+    Some(Sse4aProfile {
+        high_qword_policy,
+        truncates_invalid_fields: clipped == LOW >> 60,
+    })
+});
+
+/// MXCSR.RC of a directed rounding mode. `None` for round-to-nearest and for
+/// the dynamic mode, which follows the harnesses' round-to-nearest MXCSR, as
+/// the Rust operators do.
+pub fn directed_rc(round: RoundMode) -> Option<u32> {
+    match round {
+        RoundMode::Down => Some(1),
+        RoundMode::Up => Some(2),
+        RoundMode::Zero => Some(3),
+        _ => None,
+    }
+}
+
+/// Scalar SSE add, subtract, multiply or divide of binary32 (`bits` = 32) or
+/// binary64 operands, run on this host under MXCSR.RC = `rc` with every
+/// exception masked.
+pub fn directed_binop(op: FpOp, bits: u16, left: u64, right: u64, rc: u32) -> Option<u64> {
+    let mxcsr = 0x1f80_u32 | (rc << 13);
+    let mut saved = 0_u32;
+    macro_rules! run {
+        ($insn:literal, $float:ident) => {{
+            let mut value = $float::from_bits(left as _);
+            let right = $float::from_bits(right as _);
+            unsafe {
+                core::arch::asm!(
+                    "stmxcsr [{saved}]",
+                    "ldmxcsr [{mxcsr}]",
+                    concat!($insn, " {value}, {right}"),
+                    "ldmxcsr [{saved}]",
+                    saved = in(reg) &raw mut saved,
+                    mxcsr = in(reg) &raw const mxcsr,
+                    value = inout(xmm_reg) value,
+                    right = in(xmm_reg) right,
+                    options(nostack, preserves_flags),
+                );
+            }
+            Some(u64::from(value.to_bits()))
+        }};
+    }
+    match (op, bits) {
+        (FpOp::Add, 32) => run!("addss", f32),
+        (FpOp::Sub, 32) => run!("subss", f32),
+        (FpOp::Mul, 32) => run!("mulss", f32),
+        (FpOp::Div, 32) => run!("divss", f32),
+        (FpOp::Add, 64) => run!("addsd", f64),
+        (FpOp::Sub, 64) => run!("subsd", f64),
+        (FpOp::Mul, 64) => run!("mulsd", f64),
+        (FpOp::Div, 64) => run!("divsd", f64),
+        _ => None,
+    }
+}
+
 // Machine-profile keys declared in semantics/x86/choices.asem.
 const ENTER_PROBES_STACK_TOP: u64 = 8850;
 const CMPS_ES_BEFORE_DS: u64 = 8851;
 const REP_COMPARE_PROGRESS_FLAGS: u64 = 8852;
 const REP_CMPSB_REVERSE_ORDER: u64 = 8853;
 const CLZERO_LINE_CODE: u64 = 9250;
+const SSE4A_HIGH_QWORD_POLICY: u64 = 9248;
+const SSE4A_TRUNCATES_INVALID_FIELDS: u64 = 9249;
 
 pub fn choice(key: u64) -> Option<u64> {
     match key {
@@ -205,6 +310,10 @@ pub fn choice(key: u64) -> Option<u64> {
             assert!(units.is_power_of_two());
             Some(u64::from(units.ilog2()))
         }
+        SSE4A_HIGH_QWORD_POLICY => SSE4A.as_ref().map(|sse4a| sse4a.high_qword_policy),
+        SSE4A_TRUNCATES_INVALID_FIELDS => SSE4A
+            .as_ref()
+            .map(|sse4a| u64::from(sse4a.truncates_invalid_fields)),
         FXSAVE_ZERO_IDLE_POINTERS_KEY => Some(u64::from(FX.zero_idle_pointers)),
         FDP_RESTORE_CANONICAL_KEY => Some(u64::from(FX.canonical_fdp)),
         _ => intel_core_policy(key),

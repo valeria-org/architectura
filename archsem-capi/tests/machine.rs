@@ -315,6 +315,7 @@ fn x86_subregisters_alias_their_parent() {
 #[test]
 fn x86_vector_writes_respect_their_policy() {
     let machine = Machine::new(abi::ARCH_X86_64, 0);
+    enable_simd(&machine);
     let name = |n: &str| CString::new(n).unwrap();
     let set_wide = |reg: &str, limbs: &[u64]| {
         let reg = name(reg);
@@ -866,6 +867,7 @@ unsafe extern "C" fn host_f64(
 #[test]
 fn floating_point_runs_through_the_callers_handler() {
     let machine = Machine::new(abi::ARCH_X86_64, 0);
+    enable_simd(&machine);
     let set_xmm = |name: &str, value: f64| {
         let name = CString::new(name).unwrap();
         let limbs = [value.to_bits(), 0];
@@ -1849,7 +1851,7 @@ fn aarch64_fnmul_resolves_fpcr_rounding_and_writes_full_parent() {
                         );
                         archsem_machine_set_opaque_handler(
                             machine.raw,
-                            Some(fake_cpuid),
+                            Some(afp_guest),
                             (&mut opaque as *mut Vec<_>).cast(),
                         );
                     }
@@ -1868,7 +1870,10 @@ fn aarch64_fnmul_resolves_fpcr_rounding_and_writes_full_parent() {
                     assert_eq!(full[1], if nep != 0 { parent[1] } else { 0 });
                     assert_eq!(seen[0], (abi::FP_BINARY, expected_round, bits));
                     assert_eq!(seen[1].0, abi::FP_UNARY);
-                    assert_eq!(opaque, ["aarch64.fnmul.effects"]);
+                    assert_eq!(
+                        opaque,
+                        ["aarch64.fp.round.controls", "aarch64.fnmul.effects"]
+                    );
                 }
             }
         }
@@ -2126,7 +2131,7 @@ fn aarch64_scalar_fcvtxn_rounds_odd_and_merges_destination_parent() {
                     unsafe {
                         archsem_machine_set_opaque_handler(
                             machine.raw,
-                            Some(fake_cpuid),
+                            Some(afp_guest),
                             (&mut opaque as *mut Vec<_>).cast(),
                         );
                     }
@@ -2153,7 +2158,10 @@ fn aarch64_scalar_fcvtxn_rounds_odd_and_merges_destination_parent() {
                         assert_eq!(machine.get(flag), value);
                     }
                     assert_eq!(conversion.calls, 2);
-                    assert_eq!(opaque, ["aarch64.fcvtxn.scalar.effects"]);
+                    assert_eq!(
+                        opaque,
+                        ["aarch64.fp.round.controls", "aarch64.fcvtxn.scalar.effects"]
+                    );
                 }
             }
         }
@@ -2209,6 +2217,22 @@ unsafe extern "C" fn fake_cpuid(
         unsafe { **outputs.add(i) = 0x4141_0000 + i as u64 };
     }
     1
+}
+/// `fake_cpuid` for a guest with FEAT_AFP outside Streaming SVE mode: the
+/// effective FPCR controls (AH, IsMerging, FIZ) are the raw AH, NEP and FIZ.
+unsafe extern "C" fn afp_guest(
+    context: *mut std::ffi::c_void,
+    call: *const abi::OpaqueCall,
+    outputs: *const *mut u64,
+) -> std::ffi::c_int {
+    let result = unsafe { fake_cpuid(context, call, outputs) };
+    let call = unsafe { &*call };
+    if unsafe { CStr::from_ptr(call.name) }.to_bytes() == b"aarch64.fp.round.controls" {
+        assert_eq!((call.argument_count, call.output_count), (1, 1));
+        let fpcr = unsafe { **call.arguments };
+        unsafe { **outputs = ((fpcr >> 1) & 3) | ((fpcr & 1) << 2) };
+    }
+    result
 }
 
 #[test]
@@ -3166,11 +3190,17 @@ fn architectural_far_call_through_a_call_gate_switches_to_the_inner_stack() {
         assert_eq!(machine.read(0x8ff0, 4), 0x3007u32.to_le_bytes());
     }
 
-    // With CR4.CET set the far-transfer model's requirement is false: the
-    // machine stops at ARCHSEM_EXIT_REQUIREMENT, naming it, with no effect.
+    // With CR4.CET set the CET-less far-transfer route's requirement is
+    // false: the machine stops at ARCHSEM_EXIT_REQUIREMENT, naming it, with no
+    // effect.
     for (outcome, machine) in both_ways(ring3(1 << 23), &call_far, 0x3000) {
         assert_eq!(outcome.exit, abi::EXIT_REQUIREMENT, "{outcome:?}");
-        assert!(outcome.detail.contains("CR4.CET"), "{outcome:?}");
+        assert!(
+            outcome
+                .detail
+                .contains("architectural transfers with CET require a CET route"),
+            "{outcome:?}"
+        );
         assert_eq!(outcome.error_code, None);
         assert_eq!(outcome.address, 0x3000);
         assert_eq!(machine.pc(), 0x3000);
@@ -3766,13 +3796,38 @@ fn x86_bit_string_offsets_are_formed_at_the_operand_width() {
 
 /// SDM-undefined integer flags are unspecified choices, so a choice handler
 /// returning ones observes them where a fixed formula used to answer.
+///
+/// The handler declines implementation-defined requests, keeping the generic
+/// machine profile: a measured profile (e.g. the 386EX bit-test profile, which
+/// derives OF from the rotated operand) may define a flag the SDM leaves
+/// undefined, and that would answer for it instead of the choice.
 #[test]
 fn x86_undefined_bit_test_shift_and_rotate_flags_are_choices() {
+    unsafe extern "C" fn choose_unspecified_ones(
+        context: *mut std::ffi::c_void,
+        request: *const abi::ChoiceRequest,
+        value: *mut u64,
+    ) -> std::ffi::c_int {
+        if unsafe { (*request).kind } != abi::CHOICE_KIND_UNSPECIFIED {
+            return 0;
+        }
+        unsafe { choose_ones(context, request, value) }
+    }
+
     let run = |code: &[u8], setup: &dyn Fn(&Machine), flag: &str| {
         let mut values = Vec::new();
         for ones in [false, true] {
             let mut log = Vec::new();
-            let machine = known_machine(abi::ARCH_X86_64, ones, &mut log);
+            let machine = known_machine(abi::ARCH_X86_64, false, &mut log);
+            if ones {
+                unsafe {
+                    archsem_machine_set_choice_handler(
+                        machine.raw,
+                        Some(choose_unspecified_ones),
+                        &mut log as *mut _ as *mut _,
+                    )
+                };
+            }
             machine.write(0x4000, &[0; 8]);
             setup(&machine);
             machine.load(0x1000, code);
@@ -3819,16 +3874,41 @@ fn x86_effective_zero_carry_rotates_preserve_the_operand_and_flags() {
 /// BSF/BSR with a zero source leave the destination's operand-size bits
 /// unchanged. For r32 in 64-bit mode, implementation-defined key 8710 decides
 /// whether RAX[63:32] is preserved (1, AMD) or cleared (0, Intel).
+///
+/// All ones is outside the domain of the enumerated status-flag profile
+/// (key 8720, values 0..=5), so the `ones` handler declines enumerated
+/// choices, leaving them at their least value.
 #[test]
 fn x86_bit_scan_zero_source_leaves_the_destination() {
+    unsafe extern "C" fn choose_free_ones(
+        context: *mut std::ffi::c_void,
+        request: *const abi::ChoiceRequest,
+        value: *mut u64,
+    ) -> std::ffi::c_int {
+        if unsafe { (*request).domain } == abi::CHOICE_DOMAIN_FINITE {
+            return 0;
+        }
+        unsafe { choose_ones(context, request, value) }
+    }
+
     const OLD: u64 = 0x1b5a_71dd_f52b_2409;
     let scan = |code: &[u8], ones: bool| {
         let mut log = Vec::new();
-        let machine = known_machine(abi::ARCH_X86_64, ones, &mut log);
+        let machine = known_machine(abi::ARCH_X86_64, false, &mut log);
+        if ones {
+            unsafe {
+                archsem_machine_set_choice_handler(
+                    machine.raw,
+                    Some(choose_free_ones),
+                    &mut log as *mut _ as *mut _,
+                )
+            };
+        }
         machine.set("rax", OLD);
         machine.set("rbx", 0xa909_118b_0000_0000);
         machine.load(0x1000, code);
-        assert_eq!(machine.step().exit, abi::EXIT_NEXT, "{code:02x?}");
+        let outcome = machine.step();
+        assert_eq!(outcome.exit, abi::EXIT_NEXT, "{code:02x?}: {outcome:?}");
         assert_eq!(machine.get("zf"), 1, "{code:02x?}");
         machine.get("rax")
     };
@@ -3929,6 +4009,15 @@ fn set_vector(machine: &Machine, name: &str, limbs: &[u64]) {
     assert_eq!(status, abi::STATUS_OK);
 }
 
+/// Enable SSE and AVX the way an operating system does: CR0.EM and CR0.TS
+/// clear; CR4.OSFXSR, CR4.OSXMMEXCPT and CR4.OSXSAVE set; and XCR0 enabling
+/// the x87, SSE and AVX state components.
+fn enable_simd(machine: &Machine) {
+    machine.set("cr0:64", 0);
+    machine.set("cr4:64", (1 << 9) | (1 << 10) | (1 << 18));
+    set_system(machine, architectura::x86::regmap::XCR0, 7);
+}
+
 /// MXCSR.DAZ reads a denormal COMISS/UCOMISS source as zero, so comparing the
 /// smallest binary32 denormal with +0 reports equal and raises no DE. Without
 /// DAZ the denormal compares greater and DE is set.
@@ -3951,7 +4040,7 @@ fn x86_comiss_reads_a_denormal_as_zero_under_daz() {
                     ptr::null_mut(),
                 )
             };
-            machine.set("cr4:64", 1 << 10); // CR4.OSXMMEXCPT
+            enable_simd(&machine);
             set_vector(&machine, "xmm0", &[0x0000_0001, 0]);
             set_vector(&machine, "xmm1", &[0, 0]);
             machine.set("mxcsr", mxcsr);
@@ -3982,6 +4071,7 @@ fn x86_vcmpps_imm8_bit_4_selects_the_signalling_form() {
     const ONE: u64 = 0x3f80_0000_3f80_0000;
     let run = |code: &[u8]| {
         let machine = Machine::new(abi::ARCH_X86_64, 0);
+        enable_simd(&machine);
         unsafe {
             archsem_machine_set_fp_handler(
                 machine.raw,
@@ -4145,7 +4235,7 @@ fn x86_min_max_select_the_rhs_and_accumulate_invalid_for_either_nan() {
                 set_vector(&machine, "xmm0", &vector(lhs));
                 set_vector(&machine, "xmm1", &vector(rhs));
                 machine.set("mxcsr", 0x1f84); // All exceptions masked, ZE already sticky.
-                machine.set("cr4:64", 1 << 10);
+                enable_simd(&machine);
                 machine.load(0x1000, &code);
                 assert_eq!(machine.step().exit, abi::EXIT_NEXT, "{code:02x?}");
                 assert_eq!(
@@ -4183,6 +4273,7 @@ fn x86_minps_selects_flushed_denormal_lanes_under_daz() {
         ),
     ] {
         let machine = Machine::new(abi::ARCH_X86_64, 0);
+        enable_simd(&machine);
         unsafe {
             archsem_machine_set_fp_handler(
                 machine.raw,
@@ -4237,7 +4328,7 @@ fn x86_cvttps2dq_flushes_denormal_lanes_under_daz() {
             &[0x8000_0001_0000_0001, 0x4020_0000_3fc0_0000],
         );
         machine.set("mxcsr", mxcsr);
-        machine.set("cr4:64", 1 << 10); // CR4.OSXMMEXCPT
+        enable_simd(&machine);
         machine.load(0x1000, &[0xf3, 0x0f, 0x5b, 0xc1]);
         let outcome = machine.step();
         assert_eq!(

@@ -1,14 +1,18 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use architectura::ir::{BasicBlock, BlockId, Function, Terminator};
 use architectura::lifter::{Lifter, TargetArch};
 use architectura::symex::{
     build_symbolic_program, check_obligation_equivalence, execute, export_equivalence_smtlib2,
-    ExecutionConfig, ObligationEquivConfig, ObligationEquivMismatchKind, ObligationEquivOutcome,
-    PathExit, ProofObligation, ProofObligationBuilder, ProofObligationLimits, ProofOutputKind,
-    SmtLibConfig, SmtLibEquivConfig,
+    ExecutionConfig, ExprId, ObligationEquivConfig, ObligationEquivMismatchKind,
+    ObligationEquivOutcome, PathExit, ProofObligation, ProofObligationBuilder,
+    ProofObligationLimits, ProofOutputKind, SmtLibConfig, SmtLibEquivConfig, SymbolicProgram,
 };
-use architectura_core::{ArchManifest, RegisterId, RegisterRole};
+use architectura_core::{
+    ArchManifest, ChoiceDomainRef, ChoiceId, ChoiceScope, RegisterId, RegisterRole,
+};
 
 const DEFAULT_ADDRESS: u64 = 0x1000;
 
@@ -313,11 +317,8 @@ fn lift_sequence_obligation(
     let manifest: &ArchManifest = lifter.manifest();
     let mut program = build_symbolic_program(&function, manifest)
         .map_err(|error| format!("symbolic program build failed: {error}"))?;
-    let report = execute(
-        &mut program,
-        &ExecutionConfig::default(),
-        &Default::default(),
-    );
+    let profile = default_machine_profile(&mut program)?;
+    let report = execute(&mut program, &ExecutionConfig::default(), &profile);
     let returning: Vec<_> = report
         .paths
         .iter()
@@ -365,6 +366,71 @@ fn lift_sequence_obligation(
         disassembly,
         obligation,
     })
+}
+
+/// Machine-profile choices select one implementation's behavior (for example
+/// the values a measured CPU gives an architecturally undefined flag), and
+/// symbolic execution requires each to be bound. Both sides are checked on the
+/// default profile: the least value each key's domain permits, which is what
+/// the reference `ConcreteEnvironment` and the C API machine select when no
+/// profile is supplied. That is the generic architectural model, whose
+/// undefined values stay free choices.
+fn default_machine_profile(
+    program: &mut SymbolicProgram,
+) -> Result<HashMap<ExprId, ExprId>, String> {
+    let failed =
+        |error: architectura::symex::ExprError| format!("machine-profile binding failed: {error}");
+    let arena = program.arena();
+    let mut sites = Vec::new();
+    for index in 0..arena.choice_count() {
+        let Some(site) = u32::try_from(index)
+            .ok()
+            .and_then(|index| arena.choice_expr(ChoiceId(index)))
+        else {
+            continue;
+        };
+        if let Some(spec) = arena.choice_spec(site).map_err(failed)?
+            && spec.request.scope == ChoiceScope::MachineProfile
+        {
+            sites.push((site, spec.request));
+        }
+    }
+
+    let arena = program.arena_mut();
+    let mut bindings = HashMap::with_capacity(sites.len());
+    for (site, request) in sites {
+        let least = match request.domain {
+            ChoiceDomainRef::Any => &[0][..],
+            ChoiceDomainRef::Masked { known_one, .. } => known_one,
+            ChoiceDomainRef::UnsignedRange { min, .. } => min,
+            ChoiceDomainRef::Finite(values) => values
+                .iter()
+                .map(|value| value.limbs)
+                .min_by(|a, b| compare_limbs(a, b))
+                .ok_or("a machine-profile choice has an empty domain")?,
+            _ => {
+                return Err(format!(
+                    "machine profile {:?} has a choice domain without a known default",
+                    request.correlation
+                ))
+            }
+        };
+        let value = arena.constant(least, request.bits).map_err(failed)?;
+        bindings.insert(site, value);
+    }
+    Ok(bindings)
+}
+
+/// Unsigned order of two little-endian limb lists; omitted high limbs are zero.
+fn compare_limbs(a: &[u64], b: &[u64]) -> Ordering {
+    (0..a.len().max(b.len()))
+        .rev()
+        .map(|index| {
+            let limb = |limbs: &[u64]| limbs.get(index).copied().unwrap_or(0);
+            limb(a).cmp(&limb(b))
+        })
+        .find(|order| order.is_ne())
+        .unwrap_or(Ordering::Equal)
 }
 
 fn parse_target_arch(name: &str) -> Result<TargetArch, String> {

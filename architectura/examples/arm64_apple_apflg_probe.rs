@@ -99,7 +99,7 @@ fn environment(a: u64, b: u64, carry: u64, zero: u64, mode: Option<bool>) -> Con
 }
 
 fn parity_and_adjust(result: u64, adjust: bool) -> u64 {
-    u64::from((result as u8).count_ones() % 2 == 0) | (u64::from(adjust) << 1)
+    u64::from((result as u8).count_ones().is_multiple_of(2)) | (u64::from(adjust) << 1)
 }
 
 fn addition(a: u64, b: u64, carry: u64) -> u64 {

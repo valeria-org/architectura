@@ -874,6 +874,7 @@ pub(crate) fn architectural_segmentation_program(route: &str) -> Option<&'static
         .or_else(|| generated_system_misc_remaining_programs::program_for(route))
         .or_else(|| generated_timestamp_programs::program_for(route))
         .or_else(|| generated_x87_exact_programs::program_for(route))
+        .or_else(|| generated_secure_enclaves_programs::program_for(route))
 }
 
 // Near JMP and the Jcc condition family are generated from `semantics/x86/near_branch.asem`.

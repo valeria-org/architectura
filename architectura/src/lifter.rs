@@ -385,9 +385,10 @@ pub struct LifterBuilder {
 }
 
 impl LifterBuilder {
-    /// Create a builder for `arch` with all manifest extensions enabled, flat
-    /// segmentation, full flag demand, standard resource limits, and no
-    /// automatic post-lift rewrites.
+    /// Create a builder for `arch` with the default manifest extensions
+    /// enabled (all except opt-in profiles such as
+    /// `arm64::ARM64_OPT_IN_FEATURES`), flat segmentation, full flag demand,
+    /// standard resource limits, and no automatic post-lift rewrites.
     pub fn new(arch: TargetArch) -> Self {
         Self {
             arch,
@@ -415,7 +416,7 @@ impl LifterBuilder {
 
     /// Restrict enabled decoder extensions to the given manifest extension
     /// names. By default every extension declared by the architecture manifest
-    /// is enabled.
+    /// is enabled except the opt-in ones, which only an explicit list selects.
     pub fn extensions<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -593,13 +594,17 @@ impl LifterBuilder {
             self.x86_suppress_empty_mask_alignment,
         )?;
         let feature_ids = match &self.extensions {
-            None => (0..manifest.extensions.len())
-                .map(|index| {
-                    u16::try_from(index).map(DecodeFeature).map_err(|_| {
-                        LifterError::InvalidOption("extension catalog exceeds u16".to_owned())
+            None => {
+                let mut features = (0..manifest.extensions.len())
+                    .map(|index| {
+                        u16::try_from(index).map(DecodeFeature).map_err(|_| {
+                            LifterError::InvalidOption("extension catalog exceeds u16".to_owned())
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+                    .collect::<Result<Vec<_>, _>>()?;
+                features.retain(|feature| !backend.opt_in_features().contains(feature));
+                features
+            }
             Some(names) => names
                 .iter()
                 .map(|name| {
@@ -663,6 +668,18 @@ enum Backend {
     #[cfg(not(any(feature = "x86", feature = "arm64")))]
     #[allow(dead_code)]
     Uninhabited(std::convert::Infallible),
+}
+
+impl Backend {
+    /// Decode features a default lifter leaves disabled.
+    fn opt_in_features(&self) -> &'static [DecodeFeature] {
+        match self {
+            #[cfg(feature = "arm64")]
+            Backend::AArch64 => crate::arm64::ARM64_OPT_IN_FEATURES,
+            #[allow(unreachable_patterns)]
+            _ => &[],
+        }
+    }
 }
 
 fn resolve_backend(

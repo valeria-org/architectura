@@ -159,8 +159,11 @@ typedef struct archsem_optimize_options archsem_optimize_options;
 typedef struct archsem_lifter_options {
     uint32_t struct_size;
     uint32_t flags; /* ARCHSEM_LIFTER_* */
-    /* Decoder extensions to enable, by name; NULL enables all of them. An
-     * instruction needing a disabled extension fails to decode. */
+    /* Decoder extensions to enable, by name; NULL enables all of them except
+     * the opt-in AArch64 profiles ("gcs", "apple_apflg", "apple_prsv",
+     * "apple_afp", "apple_afp_fmul", "apple_afp_minmax"), which change
+     * existing instructions and need guest state; name them to enable them.
+     * An instruction needing a disabled extension fails to decode. */
     const char *const *extensions;
     size_t extension_count;
     uint32_t segmentation; /* ARCHSEM_SEGMENTATION_*; any other value is rejected */
@@ -171,7 +174,7 @@ typedef struct archsem_lifter_options {
     const archsem_optimize_options *optimize;
 } archsem_lifter_options;
 
-/* `options` may be NULL (all extensions, no flags, flat segmentation). */
+/* `options` may be NULL (default extensions, no flags, flat segmentation). */
 archsem_status archsem_lifter_new_with_options(archsem_arch arch,
                                                const archsem_lifter_options *options,
                                                archsem_lifter **out, archsem_error **error);

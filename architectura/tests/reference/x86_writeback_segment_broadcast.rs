@@ -88,6 +88,12 @@ impl Env {
     fn peek_u32(&self, address: u64) -> u32 {
         u32::from_le_bytes(std::array::from_fn(|i| self.peek(address + i as u64)))
     }
+    /// EVEX needs CR4.OSXSAVE and the AVX-512 XCR0 components.
+    fn enable_avx512(&mut self) {
+        self.set(regmap::system(regmap::CR_BASE, 64), 0);
+        self.set(regmap::system(regmap::CR_BASE + 4, 64), 1 << 18);
+        self.set(regmap::system(regmap::XCR0, 64), 0xe7);
+    }
 }
 
 impl RegisterEnvironment for Env {
@@ -493,6 +499,7 @@ fn valignd_broadcast_splats_the_memory_element() {
     assert_eq!(entry.mnemonic, "VALIGND");
     assert!(instruction.is_broadcast());
     let mut env = Env::default();
+    env.enable_avx512();
     env.set_gpr(regmap::RAX, SLOT);
     env.poke(SLOT, &0xC0DE_0001u32.to_le_bytes());
     let src1: [u64; 8] = std::array::from_fn(|i| {
@@ -526,6 +533,7 @@ fn valignq_broadcast_splats_the_memory_element() {
     assert_eq!(entry.mnemonic, "VALIGNQ");
     assert!(instruction.is_broadcast());
     let mut env = Env::default();
+    env.enable_avx512();
     env.set_gpr(regmap::RAX, SLOT);
     env.poke(SLOT, &0x5EED_0000_C0DE_0002u64.to_le_bytes());
     let src1: [u64; 8] = std::array::from_fn(|i| 0x2000 + i as u64);

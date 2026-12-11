@@ -2120,6 +2120,33 @@ impl FloatingPointEnvironment for HostEnv {
         self.fp_requests += 1;
         let fail =
             |detail: &str| EnvironmentError::unsupported("floating point", detail.to_string());
+        // The Rust operators below round to nearest. A directed binary
+        // operation runs on the host under that MXCSR.RC; negation is exact.
+        if let Some(rc) = request.rounding().and_then(host_profile::directed_rc) {
+            match request {
+                FloatingPointRequest::Binary {
+                    op,
+                    left,
+                    right,
+                    bits,
+                    ..
+                } => {
+                    let value = host_profile::directed_binop(
+                        *op,
+                        *bits,
+                        left.low_u64(),
+                        right.low_u64(),
+                        rc,
+                    )
+                    .ok_or_else(|| fail("unsupported directed binop"))?;
+                    return Ok((fp_bits(value, *bits)?, 0));
+                }
+                FloatingPointRequest::Unary {
+                    op: FpUnOp::Neg, ..
+                } => {}
+                _ => return Err(fail("directed rounding outside the host IEEE oracle")),
+            }
+        }
         let value = match request {
             FloatingPointRequest::Binary {
                 op,

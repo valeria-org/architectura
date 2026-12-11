@@ -229,6 +229,20 @@ fn execute(case: MaskCase, bytes: &[u8]) -> u64 {
 
     let destination = regmap::gpr(regmap::RAX, case.destination_bits);
     let mut environment = ConcreteEnvironment::new();
+    // MMX needs CR0.EM/TS clear, legacy SSE CR4.OSFXSR, and VEX CR4.OSXSAVE
+    // with the SSE and AVX XCR0 components.
+    for (cid, value) in [
+        (regmap::CR_BASE, 0),
+        (regmap::CR_BASE + 4, (1 << 9) | (1 << 18)),
+        (regmap::XCR0, 7),
+    ] {
+        environment
+            .set_register(
+                regmap::system(cid, 64),
+                BitVector::from_u64(value, 64).unwrap(),
+            )
+            .unwrap();
+    }
     environment
         .set_register(
             destination,
