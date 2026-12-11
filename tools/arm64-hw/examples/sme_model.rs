@@ -26,11 +26,17 @@ fn set(env: &mut ConcreteEnvironment, reg: RegisterDesc, data: &[u8]) {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    std::io::stdout()
+        .write_all(&execute(&args, &input))
+        .unwrap();
+}
+
+fn execute(args: &[String], input: &[u8]) -> Vec<u8> {
     let word = u32::from_str_radix(&args[0], 16).unwrap();
     let n: usize = args[1].parse().unwrap();
     assert!((16..=256).contains(&n) && n.is_multiple_of(16));
-    let mut input = Vec::new();
-    std::io::stdin().read_to_end(&mut input).unwrap();
     assert_eq!(input.len(), n * n + 2 * n + n / 4);
     let limits = ResourceLimits::STANDARD;
     let enabled = EnabledFeatures::try_from_iter(
@@ -247,5 +253,27 @@ fn main() {
             output.extend(word.to_le_bytes());
         }
     }
-    std::io::stdout().write_all(&output).unwrap();
+    output
+}
+
+#[test]
+fn smlall_broadcasts_the_indexed_byte_in_each_128_bit_segment() {
+    let n = 32;
+    let mut input = vec![0; n * n + 2 * n + n / 4];
+    input[..n * n + n].fill(0xff); // All accumulator words and signed Z2 bytes are -1.
+    let z3 = n * n + n;
+    input[z3 + 15] = 0xff;
+    input[z3 + 31] = 0x80;
+    // SMLALL ZA.S[W8,12:15], Z2.B, Z3.B[15], W8=61. All four selected rows
+    // use -1 from the first segment and -128 from the second segment.
+    let args = ["c1039c43".into(), "32".into()];
+    let output = execute(&args, &input);
+    let mut expected = input[..n * n].to_vec();
+    for row in 8..12 {
+        expected[row * n..row * n + 16].fill(0);
+        for word in expected[row * n + 16..(row + 1) * n].chunks_exact_mut(4) {
+            word.copy_from_slice(&127_u32.to_le_bytes());
+        }
+    }
+    assert_eq!(output, expected);
 }

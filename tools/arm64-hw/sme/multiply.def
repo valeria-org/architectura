@@ -1,0 +1,14 @@
+// ID, name, word, operation, accumulator/source bits, VG count, row offset,
+// signed A/B, subtract, grouped RHS, and RHS index (-1 = unindexed).
+FORM(219, smlal_h_single, 0xc1630c42, longmul, 32, 16, 1, 4, 1, 1, 0, 0, -1) // smlal za.s[w8,4:5],z2.h,z3.h
+FORM(220, smlsl_h_index,  0xc1d41c0d, longmul, 32, 16, 2, 2, 1, 1, 1, 0,  7) // smlsl za.s[w8,2:3,vgx2],{z0.h-z1.h},z4.h[7]
+FORM(221, umlal_h_groups, 0xc1e50813, longmul, 32, 16, 4, 6, 0, 0, 0, 1, -1) // umlal za.s[w8,6:7,vgx4],{z0.h-z3.h},{z4.h-z7.h}
+FORM(222, umlsl_h_single, 0xc164081a, longmul, 32, 16, 2, 4, 0, 0, 1, 0, -1) // umlsl za.s[w8,4:5,vgx2],{z0.h-z1.h},z4.h
+FORM(223, smlall_b_index, 0xc1039c43, longmul, 32,  8, 1,12, 1, 1, 0, 0, 15) // smlall za.s[w8,12:15],z2.b,z3.b[15]
+FORM(224, smlsll_b_single,0xc1240009, longmul, 32,  8, 2, 4, 1, 1, 1, 0, -1) // smlsll za.s[w8,4:7,vgx2],{z0.b-z1.b},z4.b
+FORM(225, umlall_b_groups,0xc1a50010, longmul, 32,  8, 4, 0, 0, 0, 0, 1, -1) // umlall za.s[w8,0:3,vgx4],{z0.b-z3.b},{z4.b-z7.b}
+FORM(226, umlsll_h_index, 0xc194841f, longmul, 64, 16, 4, 4, 0, 0, 1, 0,  7) // umlsll za.d[w8,4:7,vgx4],{z0.h-z3.h},z4.h[7]
+FORM(227, sumlall_b_index,0xc1148837, longmul, 32,  8, 4, 4, 1, 0, 0, 0, 11) // sumlall za.s[w8,4:7,vgx4],{z0.b-z3.b},z4.b[11]
+FORM(228, usmlall_b_group,0xc1a40005, longmul, 32,  8, 2, 4, 0, 1, 0, 1, -1) // usmlall za.s[w8,4:7,vgx2],{z0.b-z1.b},{z4.b-z5.b}
+FORM(229, smlall_h_single,0xc1630443, longmul, 64, 16, 1,12, 1, 1, 0, 0, -1) // smlall za.d[w8,12:15],z2.h,z3.h
+FORM(230, umlsll_h_group, 0xc1e40018, longmul, 64, 16, 2, 0, 0, 0, 1, 1, -1) // umlsll za.d[w8,0:3,vgx2],{z0.h-z1.h},{z4.h-z5.h}

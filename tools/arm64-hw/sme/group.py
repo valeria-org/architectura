@@ -1,4 +1,4 @@
-"""Verify SME tile moves, clears, grouped integer/permute operations and ZT0 lookups.
+"""Verify SME tile moves, grouped integer operations, widening multiplies and ZT0 lookups.
 
 The native response contains the complete active ZA, Z0 through Z7, and ZT0.
 """
@@ -14,8 +14,8 @@ import zlib
 import check
 
 
-def forms():
-    text = Path(__file__).with_name("group.def").read_text()
+def forms(filename="group.def"):
+    text = Path(__file__).with_name(filename).read_text()
     for fields in re.findall(r"^FORM\(([^)]+)\)", text, re.M):
         id_, name, word, kind, *args = (s.strip() for s in fields.split(","))
         yield int(id_), name, int(word, 16), (kind, *map(int, args))
@@ -107,6 +107,46 @@ def lookup(n, args, z, table):
             z[4+r][lane*c:(lane+1)*c] = table[index*4:index*4+c]
 
 
+def long_multiply(n, args, za, z):
+    bits, src_bits, groups, offset, signed_a, signed_b, subtract, grouped_rhs, index = args
+    acc_bytes, src_bytes = bits // 8, src_bits // 8
+    span, stride = acc_bytes // src_bytes, n // groups
+    first = ((61 + offset) % stride) // span * span
+    for member in range(groups):
+        a = z[2 if groups == 1 else member]
+        b = z[3 if groups == 1 else 4 + (member if grouped_rhs else 0)]
+        for lane in range(n // src_bytes):
+            # Adjacent source lanes update separate rows at the same column.
+            row = first + member * stride + lane % span
+            col = lane // span
+            i = lane * src_bytes
+            j = i if index < 0 else (i // 16) * 16 + index * src_bytes
+            lhs = int.from_bytes(a[i:i + src_bytes], "little", signed=bool(signed_a))
+            rhs = int.from_bytes(b[j:j + src_bytes], "little", signed=bool(signed_b))
+            dest = row * n + col * acc_bytes
+            old = int.from_bytes(za[dest:dest + acc_bytes], "little")
+            product = lhs * rhs
+            total = (old - product if subtract else old + product) % (1 << bits)
+            za[dest:dest + acc_bytes] = total.to_bytes(acc_bytes, "little")
+
+
+MULTIPLY_CASES = ((11, "random"), (73, "random"), (113, "signed_edges"), (127, "wrap"))
+
+
+def multiply_frame(n, seed, mode):
+    za, a, b, pa, pb = check.frame(n, seed, "random")
+    if mode == "wrap":
+        return bytes([255])*(n*n), bytes([255])*n, bytes([255])*n, pa, pb
+    if mode == "signed_edges":
+        pattern = bytes.fromhex("0080ff7fff00817f0100fffe0101fe80")
+        deck = bytearray(za)
+        for row in range(n):
+            shift = row%len(pattern)
+            deck[row*n:(row+1)*n] = (pattern[shift:] + pattern[:shift])*(n//16)
+        return bytes(deck), pattern*(n//16), pattern[::-1]*(n//16), pa, pb
+    return za, a, b, pa, pb
+
+
 def expected(n, config, parts):
     kind, *args = config
     za = bytearray(parts[0])
@@ -127,6 +167,8 @@ def expected(n, config, parts):
         permute(n, kind, args, z)
     elif kind == "lookup":
         lookup(n, args, z, table)
+    elif kind == "longmul":
+        long_multiply(n, args, za, z)
     elif kind in ("add", "smin", "umin", "smax", "umax"):
         integer(n, kind, args, z)
     else:
@@ -134,7 +176,10 @@ def expected(n, config, parts):
     return bytes(za) + b"".join(z) + bytes(table)
 
 
-def checked(native_call, model):
+def checked(native_call, model, suite="moves"):
+    if suite == "multiply":
+        return check.checked_state(native_call, model, lambda: forms("multiply.def"), expected,
+                                   "group", MULTIPLY_CASES, multiply_frame)
     return check.checked_state(native_call, model, forms, expected, "group")
 
 
@@ -176,6 +221,7 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--native", type=Path)
     source.add_argument("--capture", type=Path, help="replay archived native outputs")
+    parser.add_argument("--suite", choices=["moves", "multiply"], default="moves")
     for flag in ("model", "report"):
         parser.add_argument("--"+flag, required=True, type=Path)
     args = parser.parse_args()
@@ -184,6 +230,6 @@ if __name__ == "__main__":
         return subprocess.run([str(args.native.resolve()), *extra], input=data, capture_output=True,
                               check=True, timeout=30).stdout
 
-    report = checked(replay_capture(args.capture) if args.capture else native_call, args.model)
+    report = checked(replay_capture(args.capture) if args.capture else native_call, args.model, args.suite)
     args.report.write_text(json.dumps(report, indent=2)+"\n")
     raise SystemExit(int(any(not row.get("pass") for rows in report["forms"].values() for row in rows)))

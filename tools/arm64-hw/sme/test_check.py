@@ -65,6 +65,20 @@ class MatrixOracleTest(unittest.TestCase):
         self.assertEqual(z[4], bytes([0,4,8,12])*4)
         self.assertEqual(z[5], z[4])
 
+    def test_long_multiply_broadcasts_one_byte_per_segment_to_four_rows(self):
+        n = 32
+        za = bytearray([255]) * (n*n)
+        z = [bytearray(n) for _ in range(8)]
+        z[2][:] = bytes([255]) * n
+        z[3][15], z[3][31] = 0xff, 0x80
+        want = bytearray(za)
+        # W8=61 plus offset 12 selects four rows starting at row 8.
+        # (-1)*(-1) and (-1)*(-128) wrap the all-ones accumulator to 0 and 127.
+        for row in range(8,12):
+            want[row*n:(row+1)*n] = bytes(16) + (127).to_bytes(4,"little")*4
+        group.long_multiply(n, (32,8,1,12,1,1,0,0,15), za, z)
+        self.assertEqual(za, want)
+
     def test_predicate_flags_use_first_and_last_governing_elements(self):
         self.assertEqual(predicate.pred_test(0,0xff,1,16), 0x60000000)
         self.assertEqual(predicate.pred_test(0x50,0x10,1,16), 0xa0000000)
@@ -88,7 +102,7 @@ class MatrixOracleTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("llvm-mc"), "requires llvm-mc")
     def test_fixed_words_match_assembler(self):
         lines = []
-        for filename in ("outer.def", "dot.def", "fp.def", "slice.def", "group.def", "predicate.def"):
+        for filename in ("outer.def", "dot.def", "fp.def", "slice.def", "group.def", "predicate.def", "multiply.def"):
             lines.extend(line for line in Path(__file__).with_name(filename).read_text().splitlines()
                          if line.startswith("FORM("))
         source = "\n".join(line.split("//", 1)[1] for line in lines)
@@ -97,7 +111,7 @@ class MatrixOracleTest(unittest.TestCase):
                                "-show-encoding"], input=source, text=True, capture_output=True, check=True)
         enc = re.findall(r"encoding: \[([^\]]+)\]", proc.stdout)
         assembled = [int.from_bytes(bytes(int(b, 16) for b in e.split(",")), "little") for e in enc]
-        catalog = (*check.forms(), *fp.forms(), *slice.forms(), *group.forms(), *predicate.forms())
+        catalog = (*check.forms(), *fp.forms(), *slice.forms(), *group.forms(), *predicate.forms(), *group.forms("multiply.def"))
         self.assertEqual(assembled, [word for _, _, word, *_ in catalog])
         self.assertEqual(len({id_ for id_, *_ in catalog}), len(catalog))
 
