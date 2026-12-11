@@ -32,7 +32,7 @@ def materialize(work, forms):
     inc, rust = [], []
     for i, case in enumerate(forms):
         steps = [(0x201000 + (op << 5), v) for op, v in case.steps]
-        assert all(op in (8, 9, 18, 20, 22) for op, _ in case.steps)
+        assert all(op in (8, 9, 18, 19, 20, 21, 22) for op, _ in case.steps)
         params = ",".join(f"0x{word:08x},0x{v:016x}ULL" for word, v in steps)
         inc.append(f"{'ONE' if len(steps)==1 else 'TWO'}({i},{params})")
         rust.append("&[" + ",".join(f"(0x{word:08x},0x{v:016x})" for word, v in steps) + "]")
