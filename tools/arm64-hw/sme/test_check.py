@@ -6,6 +6,7 @@ from pathlib import Path
 
 import check
 import fp
+import group
 import slice
 
 
@@ -56,10 +57,25 @@ class MatrixOracleTest(unittest.TestCase):
         stored = slice.expected(n, (2, 0, 32, 1, 1), parts)
         self.assertEqual(stored, za + mem[:4] + za[108:112] + mem[8:])
 
+    def test_group_lookup_uses_word_spaced_table_and_packed_indices(self):
+        z = [bytearray(16) for _ in range(8)]
+        z[2][:] = bytes([0xe4])*16  # 2-bit indices 0,1,2,3 in little-endian order.
+        group.lookup(16, (2, 8, 2, 1), z, bytes(range(64)))
+        self.assertEqual(z[4], bytes([0,4,8,12])*4)
+        self.assertEqual(z[5], z[4])
+
+    def test_group_permute_preserves_overlapping_sources(self):
+        z = [bytearray([i]*16) for i in range(8)]
+        group.permute(16, "zip", (32,4,4,4), z)
+        interleaved = bytes([4])*4+bytes([5])*4+bytes([6])*4+bytes([7])*4
+        self.assertEqual(z[4:], [interleaved]*4)
+        group.permute(16, "uzp", (32,4,4,4), z)
+        self.assertEqual(z, [bytearray([i]*16) for i in range(8)])
+
     @unittest.skipUnless(shutil.which("llvm-mc"), "requires llvm-mc")
     def test_fixed_words_match_assembler(self):
         lines = []
-        for filename in ("outer.def", "dot.def", "fp.def", "slice.def"):
+        for filename in ("outer.def", "dot.def", "fp.def", "slice.def", "group.def"):
             lines.extend(line for line in Path(__file__).with_name(filename).read_text().splitlines()
                          if line.startswith("FORM("))
         source = "\n".join(line.split("//", 1)[1] for line in lines)
@@ -68,7 +84,9 @@ class MatrixOracleTest(unittest.TestCase):
                                "-show-encoding"], input=source, text=True, capture_output=True, check=True)
         enc = re.findall(r"encoding: \[([^\]]+)\]", proc.stdout)
         assembled = [int.from_bytes(bytes(int(b, 16) for b in e.split(",")), "little") for e in enc]
-        self.assertEqual(assembled, [word for _, _, word, *_ in (*check.forms(), *fp.forms(), *slice.forms())])
+        catalog = (*check.forms(), *fp.forms(), *slice.forms(), *group.forms())
+        self.assertEqual(assembled, [word for _, _, word, *_ in catalog])
+        self.assertEqual(len({id_ for id_, *_ in catalog}), len(catalog))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,8 @@
 """Verify predicated SME tile-slice loads and stores in a private buffer."""
 import argparse
-from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 import re
-import struct
 import subprocess
 
 import check
@@ -38,37 +35,7 @@ def expected(n, config, parts):
 
 
 def checked(native_call, model):
-    initial, n = struct.unpack("<2Q", native_call(["info"], b""))
-    assert initial == 0 and n in range(16, 257, 16)
-    report = {"utc": datetime.now(timezone.utc).isoformat(), "svl_bytes": n, "forms": {}}
-    for id_, name, word, config in forms():
-        rows = report["forms"][name] = []
-        for seed, mode in ((11, "all"), (29, "inactive"), (37, "alternating"), (73, "random")):
-            parts = check.frame(n, seed, mode)
-            data = b"".join(parts)
-            want = expected(n, config, parts)
-            row = {"seed": seed, "predicate": mode, "word": f"{word:08x}",
-                   "oracle_sha256": hashlib.sha256(want).hexdigest()}
-            rows.append(row)
-            hw = native_call(["mem"], struct.pack("<Q", id_) + data)
-            flags = list(struct.unpack("<5Q", hw[:40]))
-            hw = hw[40:]
-            assert len(hw) == n*n+n
-            row["svcr_rdsvl_cntb_active_restored"] = flags
-            row["hardware_sha256"] = hashlib.sha256(hw).hexdigest()
-            vm = subprocess.run([str(model.resolve()), f"{word:x}", str(n), "mem"],
-                                input=data, capture_output=True, timeout=60)
-            if vm.returncode or len(vm.stdout) != n*n+n:
-                row["model_error"] = f"{vm.returncode}: {vm.stderr.decode(errors='replace')[-350:]}"
-                break
-            row["model_sha256"] = hashlib.sha256(vm.stdout).hexdigest()
-            row["pass"] = flags == [0,n,n,3,0] and hw == vm.stdout == want
-            if not row["pass"]:
-                for i, (h, v, s) in enumerate(zip(hw, vm.stdout, want, strict=True)):
-                    if not h == v == s:
-                        row["first_byte"] = [i, h, v, s]
-                        break
-    return report
+    return check.checked_state(native_call, model, forms, expected, "mem")
 
 
 if __name__ == "__main__":

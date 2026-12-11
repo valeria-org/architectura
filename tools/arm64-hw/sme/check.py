@@ -142,6 +142,44 @@ def checked(native_call, model, selected=None, cases=None):
             "forms": results}
 
 
+def checked_state(native_call, model, forms, expected, capture):
+    initial, n = struct.unpack("<2Q", native_call(["info"], b""))
+    assert initial == 0 and n in range(16, 257, 16)
+    report = {"utc": datetime.now(timezone.utc).isoformat(), "svl_bytes": n, "forms": {}}
+    for id_, name, word, config in forms():
+        rows = report["forms"][name] = []
+        for seed, mode in ((11, "all"), (29, "inactive"), (37, "alternating"), (73, "random")):
+            parts = frame(n, seed, mode)
+            data = b"".join(parts)
+            row = {"seed": seed, "predicate": mode, "word": f"{word:08x}"}
+            rows.append(row)
+            try:
+                hw = native_call([capture], struct.pack("<Q", id_) + data)
+            except subprocess.CalledProcessError as e:
+                row["native_exit"] = e.returncode
+                break
+            want = expected(n, config, parts)
+            row["oracle_sha256"] = hashlib.sha256(want).hexdigest()
+            flags = list(struct.unpack("<5Q", hw[:40]))
+            hw = hw[40:]
+            assert len(hw) == len(want)
+            row["svcr_rdsvl_cntb_active_restored"] = flags
+            row["hardware_sha256"] = hashlib.sha256(hw).hexdigest()
+            vm = subprocess.run([str(model.resolve()), f"{word:x}", str(n), capture],
+                                input=data, capture_output=True, timeout=60)
+            if vm.returncode or len(vm.stdout) != len(want):
+                row["model_error"] = f"{vm.returncode}: {vm.stderr.decode(errors='replace')[-350:]}"
+                break
+            row["model_sha256"] = hashlib.sha256(vm.stdout).hexdigest()
+            row["pass"] = flags == [0,n,n,3,0] and hw == vm.stdout == want
+            if not row["pass"]:
+                for i, (h, v, s) in enumerate(zip(hw, vm.stdout, want, strict=True)):
+                    if not h == v == s:
+                        row["first_byte"] = [i, h, v, s]
+                        break
+    return report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("native", "model", "report"):

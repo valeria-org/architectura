@@ -1,0 +1,68 @@
+// Fixed words with their Arm assembly and shape-dependent scalar-oracle arguments.
+FORM(69, zero_all, 0xc00800ff, mask, 255) // zero {za}
+FORM(70, zero_even, 0xc0080055, mask, 85) // zero {za0.s,za2.s}
+FORM(71, zero_odd, 0xc00800aa, mask, 170) // zero {za1.h}
+FORM(72, zero_mixed, 0xc0080089, mask, 137) // zero {za0.d,za3.d,za7.d}
+FORM(73, zero_edge, 0xc0080081, mask, 129) // zero {za0.d,za7.d}
+FORM(74, zero_table, 0xc0480001, ztzero) // zero {zt0}
+FORM(75, zero_g1_span4, 0xc00e8001, rowzero, 1, 4, 4) // zero za.d[w8,4:7]
+FORM(76, zero_g2_span2, 0xc00d0001, rowzero, 2, 2, 2) // zero za.d[w8,2:3,vgx2]
+FORM(77, zero_g4_span1, 0xc00e0007, rowzero, 4, 1, 7) // zero za.d[w8,7,vgx4]
+FORM(78, zero_g4_span4, 0xc00f8001, rowzero, 4, 4, 4) // zero za.d[w8,4:7,vgx4]
+FORM(79, tileout_b_h, 0xc00201a4, tileout, 8, 0, 13, 1, 0, 4) // mov z4.b,p0/m,za0h.b[w12,13]
+FORM(80, tileclear_b_h, 0xc00203a4, tileclear, 8, 0, 13, 1, 0, 4) // movaz z4.b,za0h.b[w12,13]
+FORM(81, tilein_b_v, 0xc000806d, tilein, 8, 0, 13, 1, 1, 3) // mov za0v.b[w12,13],p0/m,z3.b
+FORM(82, tileout_h_v, 0xc04281e4, tileout, 16, 1, 7, 1, 1, 4) // mov z4.h,p0/m,za1v.h[w12,7]
+FORM(83, tileclear_h_v, 0xc04283e4, tileclear, 16, 1, 7, 1, 1, 4) // movaz z4.h,za1v.h[w12,7]
+FORM(84, tilein_h_h, 0xc040006f, tilein, 16, 1, 7, 1, 0, 3) // mov za1h.h[w12,7],p0/m,z3.h
+FORM(85, tileout_s_h, 0xc08201c4, tileout, 32, 3, 2, 1, 0, 4) // mov z4.s,p0/m,za3h.s[w12,2]
+FORM(86, tileclear_s_h, 0xc08203c4, tileclear, 32, 3, 2, 1, 0, 4) // movaz z4.s,za3h.s[w12,2]
+FORM(87, tilein_s_v, 0xc080806e, tilein, 32, 3, 2, 1, 1, 3) // mov za3v.s[w12,2],p0/m,z3.s
+FORM(88, tileout_d_v, 0xc0c28164, tileout, 64, 5, 1, 1, 1, 4) // mov z4.d,p0/m,za5v.d[w12,1]
+FORM(89, tileclear_d_v, 0xc0c28364, tileclear, 64, 5, 1, 1, 1, 4) // movaz z4.d,za5v.d[w12,1]
+FORM(90, tilein_d_h, 0xc0c0006b, tilein, 64, 5, 1, 1, 0, 3) // mov za5h.d[w12,1],p0/m,z3.d
+FORM(91, tileout_q_h, 0xc0c30184, tileout, 128, 12, 0, 1, 0, 4) // mov z4.q,p0/m,za12h.q[w12,0]
+FORM(92, tileclear_q_h, 0xc0c30384, tileclear, 128, 12, 0, 1, 0, 4) // movaz z4.q,za12h.q[w12,0]
+FORM(93, tilein_q_v, 0xc0c1806c, tilein, 128, 12, 0, 1, 1, 3) // mov za12v.q[w12,0],p0/m,z3.q
+FORM(94, tileout_g2_b_h, 0xc00600e0, tileout, 8, 0, 14, 2, 0, 0) // mov {z0.b-z1.b},za0h.b[w12,14:15]
+FORM(95, tileclear_g2_b_h, 0xc00602e0, tileclear, 8, 0, 14, 2, 0, 0) // movaz {z0.b-z1.b},za0h.b[w12,14:15]
+FORM(96, tilein_g2_b_h, 0xc0040087, tilein, 8, 0, 14, 2, 0, 4) // mov za0h.b[w12,14:15],{z4.b-z5.b}
+FORM(97, tileout_g2_s_v, 0xc08680e0, tileout, 32, 3, 2, 2, 1, 0) // mov {z0.s-z1.s},za3v.s[w12,2:3]
+FORM(98, tileclear_g2_s_v, 0xc08682e0, tileclear, 32, 3, 2, 2, 1, 0) // movaz {z0.s-z1.s},za3v.s[w12,2:3]
+FORM(99, tilein_g2_s_v, 0xc0848087, tilein, 32, 3, 2, 2, 1, 4) // mov za3v.s[w12,2:3],{z4.s-z5.s}
+FORM(100, tileout_g4_h_v, 0xc0468460, tileout, 16, 1, 4, 4, 1, 0) // mov {z0.h-z3.h},za1v.h[w12,4:7]
+FORM(101, tileclear_g4_h_v, 0xc0468660, tileclear, 16, 1, 4, 4, 1, 0) // movaz {z0.h-z3.h},za1v.h[w12,4:7]
+FORM(102, tilein_g4_h_v, 0xc0448483, tilein, 16, 1, 4, 4, 1, 4) // mov za1v.h[w12,4:7],{z4.h-z7.h}
+FORM(103, tileout_g4_d_h, 0xc0c604a0, tileout, 64, 5, 0, 4, 0, 0) // mov {z0.d-z3.d},za5h.d[w12,0:3]
+FORM(104, tileclear_g4_d_h, 0xc0c606a0, tileclear, 64, 5, 0, 4, 0, 0) // movaz {z0.d-z3.d},za5h.d[w12,0:3]
+FORM(105, tilein_g4_d_h, 0xc0c40485, tilein, 64, 5, 0, 4, 0, 4) // mov za5h.d[w12,0:3],{z4.d-z7.d}
+FORM(106, rowout_g2, 0xc0060884, rowout, 2, 4, 4) // mov {z4.d-z5.d},za.d[w8,4,vgx2]
+FORM(107, rowclear_g2, 0xc0060a84, rowclear, 2, 4, 4) // movaz {z4.d-z5.d},za.d[w8,4,vgx2]
+FORM(108, rowin_g2, 0xc0040884, rowin, 2, 4, 4) // mov za.d[w8,4,vgx2],{z4.d-z5.d}
+FORM(109, rowout_g4, 0xc0060ce4, rowout, 4, 7, 4) // mov {z4.d-z7.d},za.d[w8,7,vgx4]
+FORM(110, rowclear_g4, 0xc0060ee4, rowclear, 4, 7, 4) // movaz {z4.d-z7.d},za.d[w8,7,vgx4]
+FORM(111, rowin_g4, 0xc0040c87, rowin, 4, 7, 4) // mov za.d[w8,7,vgx4],{z4.d-z7.d}
+FORM(112, zip_g2_b, 0xc123d040, zip, 8, 2, 0, 2) // zip {z0.b-z1.b},z2.b,z3.b
+FORM(113, uzp_g2_b, 0xc123d041, uzp, 8, 2, 0, 2) // uzp {z0.b-z1.b},z2.b,z3.b
+FORM(114, zip_g2_s, 0xc1a3d040, zip, 32, 2, 0, 2) // zip {z0.s-z1.s},z2.s,z3.s
+FORM(115, uzp_g2_s, 0xc1a3d041, uzp, 32, 2, 0, 2) // uzp {z0.s-z1.s},z2.s,z3.s
+FORM(116, zip_g2_q, 0xc123d440, zip, 128, 2, 0, 2) // zip {z0.q-z1.q},z2.q,z3.q
+FORM(117, uzp_g2_q, 0xc123d441, uzp, 128, 2, 0, 2) // uzp {z0.q-z1.q},z2.q,z3.q
+FORM(118, zip_g4_b, 0xc136e084, zip, 8, 4, 4, 4) // zip {z4.b-z7.b},{z4.b-z7.b}
+FORM(119, uzp_g4_b, 0xc136e086, uzp, 8, 4, 4, 4) // uzp {z4.b-z7.b},{z4.b-z7.b}
+FORM(120, zip_g4_s, 0xc1b6e084, zip, 32, 4, 4, 4) // zip {z4.s-z7.s},{z4.s-z7.s}
+FORM(121, uzp_g4_s, 0xc1b6e086, uzp, 32, 4, 4, 4) // uzp {z4.s-z7.s},{z4.s-z7.s}
+FORM(122, zip_g4_q, 0xc137e084, zip, 128, 4, 4, 4) // zip {z4.q-z7.q},{z4.q-z7.q}
+FORM(123, uzp_g4_q, 0xc137e086, uzp, 128, 4, 4, 4) // uzp {z4.q-z7.q},{z4.q-z7.q}
+FORM(124, add_g2_b, 0xc124a300, add, 8, 2, 0) // add {z0.b-z1.b},{z0.b-z1.b},z4.b
+FORM(125, add_g4_s, 0xc1a4ab00, add, 32, 4, 0) // add {z0.s-z3.s},{z0.s-z3.s},z4.s
+FORM(126, smax_g4_d, 0xc1e4b800, smax, 64, 4, 1) // smax {z0.d-z3.d},{z0.d-z3.d},{z4.d-z7.d}
+FORM(127, umax_g2_b, 0xc124b001, umax, 8, 2, 1) // umax {z0.b-z1.b},{z0.b-z1.b},{z4.b-z5.b}
+FORM(128, smin_g2_h, 0xc164a020, smin, 16, 2, 0) // smin {z0.h-z1.h},{z0.h-z1.h},z4.h
+FORM(129, umin_g4_s, 0xc1a4a821, umin, 32, 4, 0) // umin {z0.s-z3.s},{z0.s-z3.s},z4.s
+FORM(130, luti2_g1_b, 0xc0cfc044, lookup, 2, 8, 1, 15) // luti2 z4.b,zt0,z2[15]
+FORM(131, luti2_g2_h, 0xc08dd044, lookup, 2, 16, 2, 3) // luti2 {z4.h-z5.h},zt0,z2[3]
+FORM(132, luti2_g4_s, 0xc08da044, lookup, 2, 32, 4, 1) // luti2 {z4.s-z7.s},zt0,z2[1]
+FORM(133, luti4_g1_b, 0xc0cbc044, lookup, 4, 8, 1, 7) // luti4 z4.b,zt0,z2[7]
+FORM(134, luti4_g2_h, 0xc08bd044, lookup, 4, 16, 2, 3) // luti4 {z4.h-z5.h},zt0,z2[3]
+FORM(135, luti4_g4_s, 0xc08ba044, lookup, 4, 32, 4, 1) // luti4 {z4.s-z7.s},zt0,z2[1]

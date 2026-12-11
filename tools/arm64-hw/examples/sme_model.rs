@@ -67,13 +67,16 @@ fn main() {
                 .position(|f| f == feature)
                 .unwrap())
     });
-    let bindings = guest::Bindings::configured(128, (n * 8) as u16, feature_mask, 2, None).unwrap();
+    let group = matches!(&args[2..], [mode] if mode == "group");
+    let permissions = if group { 2 | 16 } else { 2 }; // SME; group probes also access ZT0.
+    let bindings =
+        guest::Bindings::configured(128, (n * 8) as u16, feature_mask, permissions, None).unwrap();
     let mut env = ConcreteEnvironment::new().with_arm64_bindings(bindings);
     let memory = matches!(&args[2..], [mode] if mode == "mem");
     const BASE: u64 = 0x8000;
     let fp = match &args[2..] {
         [] => false,
-        [_] if memory => false,
+        [_] if memory || group => false,
         [fpcr, fpsr] => {
             for (reg, value) in [(regmap::REG_FPCR, fpcr), (regmap::REG_FPSR, fpsr)] {
                 let value = u32::from_str_radix(value, 16).unwrap();
@@ -94,6 +97,10 @@ fn main() {
         set(&mut env, regmap::za_row(r as u32), data);
     }
     let offset = n * n;
+    if group {
+        set(&mut env, regmap::REG_ZT0, &input[..64]);
+        set(&mut env, regmap::gpr(12, 32), &59_u32.to_le_bytes());
+    }
     if memory {
         env = env
             .with_arm64_memory(MemoryPolicy {
@@ -176,6 +183,17 @@ fn main() {
         for i in 0..n {
             let address = BitVector::from_u64(BASE + i as u64, 64).unwrap();
             output.push(env.memory_byte(AddrSpace::Data, &address).unwrap());
+        }
+    }
+    if group {
+        for i in 0..8 {
+            let z = env.register(regmap::scalable_vector(i)).unwrap();
+            for &limb in &z.limbs()[..n / 8] {
+                output.extend(limb.to_le_bytes());
+            }
+        }
+        for &limb in env.register(regmap::REG_ZT0).unwrap().limbs() {
+            output.extend(limb.to_le_bytes());
         }
     }
     std::io::stdout().write_all(&output).unwrap();

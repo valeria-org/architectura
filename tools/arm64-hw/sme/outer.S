@@ -28,6 +28,10 @@ _sme_outer:
     stp x10, x11, [x7, #16]
     cmp x10, x9
     b.ne 7f
+    ldr x11, [x7, #96]
+    cbz x11, 9f
+    ldr zt0, [x1]
+9:
     // Independent register contents for SME2 groups and indexed vectors.
     ldr z0, [x1]
     ldr z1, [x1, #1, mul vl]
@@ -70,6 +74,7 @@ _sme_outer:
 #include "dot.def"
 #include "fp.def"
 #include "slice.def"
+#include "group.def"
 #undef FORM
     b 7f
 3:  mrs x10, fpcr
@@ -81,6 +86,19 @@ _sme_outer:
     add w12, w12, #1
     cmp w12, w9
     b.lo 4b
+    ldr x11, [x7, #96]
+    cbz x11, 5f
+    str z0, [x6]
+    str z1, [x6, #1, mul vl]
+    str z2, [x6, #2, mul vl]
+    str z3, [x6, #3, mul vl]
+    str z4, [x6, #4, mul vl]
+    str z5, [x6, #5, mul vl]
+    str z6, [x6, #6, mul vl]
+    str z7, [x6, #7, mul vl]
+    addvl x6, x6, #8
+    str zt0, [x6]
+5:
     mov x0, #0
     b 6f
 7:  mov x0, #2
