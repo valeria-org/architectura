@@ -1559,7 +1559,10 @@ pub fn ieee_sign(bits: u16, fpcr: u32, negate: bool, raw: u64) -> Option<(u64, u
 }
 pub(crate) fn vendor_alu(mode: u8, bits: u16, bf: bool, mut x: u64, y: u64, z: u64) -> u64 {
     let f = vendor_format(bits, bf);
-    let fpcr = if bf { 1 << 25 } else { 0 };
+    // The AMX arithmetic datapath returns a default NaN. The upstream
+    // M1–M4 oracle sets FPCR.DN on its scalar reference instructions.
+    // https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/test.c#L152-L157
+    let fpcr = 1 << 25;
     match mode {
         0 | 1 => {
             if mode == 1 {
@@ -1593,16 +1596,7 @@ pub(crate) fn vendor_convert(raw: u64, from: u16, to: u16, from_bf: bool, to_bf:
     let output = vendor_format(to, to_bf);
     let n = decode(raw, input);
     if n.nan {
-        if from_bf || to_bf {
-            return output.nan(false);
-        }
-        let payload = raw & ((1 << input.fraction) - 1);
-        let payload = if output.fraction > input.fraction {
-            payload << (output.fraction - input.fraction)
-        } else {
-            payload >> (input.fraction - output.fraction)
-        };
-        return output.infinity(n.negative) | payload | 1 << (output.fraction - 1);
+        return output.nan(false);
     }
     if n.infinity {
         return output.infinity(n.negative);
