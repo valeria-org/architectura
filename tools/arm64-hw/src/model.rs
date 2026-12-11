@@ -206,7 +206,20 @@ impl Model {
                 }
             }
         }
-        let mut output = [input[0], input[3], input[4], input[9], input[11]];
+        // The native adapter writes the requested NZCV before executing the word.
+        // A/P read as zero unless the effective Apple flag mode exposes them.
+        let nzcv_mask = if self.apflg == Some(true) {
+            0xfc00_0000
+        } else {
+            0xf000_0000
+        };
+        let mut output = [
+            input[0],
+            input[3],
+            input[4],
+            input[9] & nzcv_mask,
+            input[11],
+        ];
         for write in execution.outcome.state_delta.registers {
             let id = write.register.id;
             let lo = write.value.low_u64();
@@ -441,6 +454,29 @@ fn amx_mac16(input: &[u64; 12], word: u32) -> Result<[u64; 5], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nzcv_readback_obeys_effective_apple_flag_mode() {
+        let mut input = [0; 12];
+        input[1] = 15;
+        input[2] = 1;
+        input[9] = 0xbc00_0000;
+        for enabled in [None, Some(false), Some(true)] {
+            let flags = |word| {
+                Model::configured(word, None, enabled)
+                    .unwrap()
+                    .run(&input)
+                    .unwrap()[3]
+            };
+            // FCSEL leaves flags alone. ADDS computes adjust=1 and parity=0.
+            let expected = if enabled == Some(true) {
+                [0xbc00_0000, 0x0800_0000]
+            } else {
+                [0xb000_0000, 0]
+            };
+            assert_eq!([flags(0x1e22_0c20), flags(0xab02_0020)], expected);
+        }
+    }
 
     #[test]
     fn catalog_executes_in_reference_environment() {
