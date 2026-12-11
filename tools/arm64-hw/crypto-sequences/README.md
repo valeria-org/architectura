@@ -26,3 +26,15 @@ python tools/arm64-hw/crypto-sequences/verify.py --library target/debug/archsem.
 ```
 
 For a new native capture, append `--save-observations path/to/observed.json.gz` to the native-run command. The output path must be new.
+
+## SHA-512 and SHA3-256
+
+Select `--suite wide` for five SHA-512 and six SHA3-256 messages. The SHA-512 kernel runs all 80 compression rounds, computes the message schedule with SHA512SU0/SU1, and uses SHA512H/H2 for the round updates. The scalar oracle checks the eight working hash words and the 16-word schedule window every 16 rounds. The native runner and both lifters carry the computed state into the next group and block. The test also checks 15 complete intermediate states from the NIST one- and two-block examples. [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) and [NIST SHA-512 intermediate states](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/SHA512.pdf)
+
+The Keccak-f[1600] kernel runs two independent messages in parallel with EOR3, RAX1, XAR and BCAX. The runner captures all 25 lanes of both states after every round. A second rate block is XORed into the preceding observed state. Inputs include 135, 136 and 137 bytes to cross the SHA3-256 rate boundary. Each digest is checked with `hashlib`, and the empty-message permutation is checked against all 24 NIST intermediate states. [FIPS 202](https://doi.org/10.6028/NIST.FIPS.202) and [NIST SHA3-256 empty-message trace](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/SHA3-256_Msg0.pdf)
+
+The M5 Pro capture contains 138 register files. Its gzip is 61,260 bytes with SHA-256 `d296b2a06db162e358470b4f001ba2abf38aba465c1bd3f87fe85b89dc393ae6`. Replay the stored hardware outputs from HORS with the following command.
+
+```powershell
+python tools/arm64-hw/crypto-sequences/verify.py --suite wide --library target/debug/archsem.dll --observations D:/binsnake/hardware-results/macduty-28382d/crypto-sequences/wide-observed.json.gz
+```

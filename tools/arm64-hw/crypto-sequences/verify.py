@@ -130,6 +130,8 @@ class Case:
     label: str
     registers: list
     expected: dict
+    carry: int = 0
+    xor_carry: bool = False
 
 
 def cases(random_keys):
@@ -182,25 +184,26 @@ def cases(random_keys):
 
 
 def kernels():
-    text = (HERE / "kernels.def").read_text()
+    text = "\n".join((HERE / name).read_text() for name in ("kernels.def", "wide.def"))
     result = {}
     for name, tag, body in re.findall(r"KERNEL\((\w+), (\d+)\)\n(.*?)END_KERNEL", text, re.S):
         words = re.findall(r"^WORD\((0x[0-9a-f]{8})\)", body, re.M)
         result[name] = (int(tag), b"".join(struct.pack("<I",int(w,16)) for w in words))
-    assert len(result)==3
+    assert len({tag for tag, _ in result.values()}) == len(result)
     return result
 
 
 def inputs(rows):
     programs = kernels()
-    return b"".join(struct.pack("<Q", programs[r.kernel][0])+b"".join(r.registers) for r in rows)
+    return b"".join(struct.pack("<Q", programs[r.kernel][0] | (r.carry << 8) | (r.xor_carry << 16))
+                    + b"".join(r.registers) for r in rows)
 
 
 def observation_manifest(rows):
     return {"format": "arm64-hw-crypto-observations-v1", "cases": len(rows),
             "input_sha256": hashlib.sha256(inputs(rows)).hexdigest(),
             "kernel_sha256": {name: hashlib.sha256(code).hexdigest()
-                              for name, (_, code) in kernels().items()}}
+                              for name, (_, code) in kernels().items() if any(r.kernel == name for r in rows)}}
 
 
 def pack_observations(rows, data, source):
@@ -227,7 +230,7 @@ def test_model(library, rows, observed, optimize):
     programs = kernels()
     machine = Machine(library, optimize=optimize)
     result = {n: dict(cases=0, compared_q_registers=0, mismatches=0, errors=0)
-              for n in programs}
+              for n in programs if any(row.kernel == n for row in rows)}
     try:
         machine.enable_fixed_simd()
         for i in range(32):
@@ -239,6 +242,10 @@ def test_model(library, rows, observed, optimize):
             try:
                 machine.load_code(PC, code)
                 for j, q in enumerate(row.registers):
+                    if j < row.carry:
+                        if not row.xor_carry:
+                            continue
+                        q = xor(q, LIMBS.pack(*machine.read_limbs(f"q{j}".encode(), 2)))
                     machine.set_limbs(f"q{j}".encode(), *LIMBS.unpack(q))
                 machine.set_pc(machine.machine, PC)
                 for step in range(len(code)//4):
@@ -263,7 +270,7 @@ def test_model(library, rows, observed, optimize):
 
 def verify(library, rows, observation):
     assert len(observation) == 512*len(rows)
-    golden = {name:dict(cases=0, mismatches=0) for name in kernels()}
+    golden = {row.kernel:dict(cases=0, mismatches=0) for row in rows}
     for i, row in enumerate(rows):
         result = golden[row.kernel]
         result["cases"] += 1
@@ -274,12 +281,16 @@ def verify(library, rows, observation):
                 result.setdefault("first",dict(label=row.label,register=reg,actual=got.hex(),expected=expected.hex()))
     with library.open("rb") as stream:
         library_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-    return dict(cases=len(rows), native_known_answers=golden,
+    report = dict(cases=len(rows), native_known_answers=golden,
                 input_sha256=hashlib.sha256(inputs(rows)).hexdigest(),
                 hardware_sha256=hashlib.sha256(observation).hexdigest(),
                 library_sha256=library_hash,
                 plain=test_model(library,rows,observation,False),
                 optimized=test_model(library,rows,observation,True))
+    if "keccak_round" in golden:
+        from wide_hashes import published_traces
+        report["published_traces"] = published_traces(rows, observation)
+    return report
 
 
 def main():
@@ -290,12 +301,17 @@ def main():
     parser.add_argument("--save-observations",type=Path)
     parser.add_argument("--library",type=Path,required=True)
     parser.add_argument("--random-keys",type=int,default=8)
+    parser.add_argument("--suite",choices=("classic","wide"),default="classic")
     args=parser.parse_args()
     if not 0 <= args.random_keys <= 128:
         parser.error("use 0–128 random AES keys")
     if args.save_observations and not args.native:
         parser.error("--save-observations requires --native")
-    rows=list(cases(args.random_keys))
+    if args.suite == "wide":
+        from wide_hashes import wide_cases
+        rows = list(wide_cases(Case, cube_root))
+    else:
+        rows = list(cases(args.random_keys))
     if args.native:
         data=subprocess.run([args.native.resolve()],input=inputs(rows),capture_output=True,check=True).stdout
         if args.save_observations:
@@ -309,7 +325,7 @@ def main():
     report=verify(args.library.resolve(),rows,data)
     print(json.dumps(report,indent=2))
     if any(v["mismatches"] or v.get("errors",0) for k in ("native_known_answers","plain","optimized")
-           for v in report[k].values()):
+           for v in report[k].values()) or any(not v["matches"] for v in report.get("published_traces", {}).values()):
         raise SystemExit(1)
 
 

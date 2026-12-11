@@ -31,6 +31,7 @@ ENTRY:
 #define WORD(word)
 #define END_KERNEL
 #include "kernels.def"
+#include "wide.def"
 #undef END_KERNEL
 #undef WORD
 #undef KERNEL
@@ -40,6 +41,7 @@ ENTRY:
 #define WORD(word) .long word
 #define END_KERNEL b Lcapture
 #include "kernels.def"
+#include "wide.def"
 #undef END_KERNEL
 #undef WORD
 #undef KERNEL
