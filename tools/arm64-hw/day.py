@@ -7,6 +7,8 @@ import platform
 import subprocess
 import sys
 
+import campaign
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -37,6 +39,9 @@ def main():
     if "--replay" in options:
         parser.error("replay one saved CPU report with campaign.py")
     worker = args.worker.resolve(strict=True)
+    env = None
+    if platform.system() == "Darwin":
+        env = {**os.environ, campaign.AMX_GENERATION: campaign.macos_amx_generation(args.output)}
     children = []
     try:
         for label, cpu in cpu_classes():
@@ -45,7 +50,7 @@ def main():
             command = [sys.executable, str(HERE / "campaign.py"), "--worker", str(worker),
                        "--output", str(path), *options]
             pin = None if cpu is None else lambda c=cpu: os.sched_setaffinity(0, {c})
-            children.append(subprocess.Popen(command, preexec_fn=pin))
+            children.append(subprocess.Popen(command, preexec_fn=pin, env=env))
         codes = [child.wait() for child in children]
     finally:
         for child in children:

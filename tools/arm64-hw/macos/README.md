@@ -23,6 +23,8 @@ To replay a recorded failure from the full run, replace the example form name as
   --output "$HOME/m5-pro-results/os-scheduled" --replay fcsel_eq_s
 ```
 
-The AMX expectations use the M2 generation and the AFPCR access probe assumes the modeled M2 user-space policy. An M5 Pro disagreement on either probe is a result to compare across chips and OS settings. The report's hardware identity and profile fields travel with each finding.
+On a fresh run, the launcher reads the Apple CPU brand and selects the corresponding M1 through M5 AMX model. An M5 Pro selects generation 5. To override the selection, set `ARM64_HW_AMX_GENERATION` to a number from 1 through 5 before launching. An unrecognized brand requires an explicit selection. The effective generation is recorded in `identity.profile_environment`. Checkpoint resumes and failure replays use the saved generation. Older reports and direct worker invocations without a setting use generation 2.
+
+The AFPCR access probe uses the modeled M2 user-space access policy. The report records whether macOS permits that register access during the run.
 
 Before the rental ends, download `m5-pro-results` and `m5-pro-campaign.log` from the account's home directory. Retain the matching bundle to replay findings.

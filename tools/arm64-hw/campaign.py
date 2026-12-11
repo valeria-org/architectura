@@ -9,6 +9,7 @@ import json
 import math
 import os
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -16,6 +17,50 @@ import time
 from pathlib import Path
 
 UINT64_LIMIT = 1 << 64
+AMX_GENERATION = "ARM64_HW_AMX_GENERATION"
+
+
+def amx_generation(value):
+    """Missing generation in historical artifacts and raw worker invocations means M2."""
+    if value is None:
+        return "2"
+    if value not in ("1", "2", "3", "4", "5"):
+        raise ValueError(f"{AMX_GENERATION} must be a generation from 1 through 5")
+    return value
+
+
+def normalized_identity(identity):
+    controls = identity["profile_environment"]
+    return {**identity, "profile_environment": {
+        **controls, AMX_GENERATION: amx_generation(controls.get(AMX_GENERATION))}}
+
+
+def macos_amx_generation(output):
+    if AMX_GENERATION in os.environ:
+        return amx_generation(os.environ[AMX_GENERATION])
+    # Resume with the effective generation that produced the saved observations.
+    for path in (output / "os-scheduled" / "report.json", output / "fcsel-seed-0.json"):
+        if path.exists():
+            saved = json.loads(path.read_text(encoding="utf-8"))["identity"]["profile_environment"]
+            return amx_generation(saved.get(AMX_GENERATION))
+    result = invoke(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], 2)
+    match = re.match(r"^Apple M([1-5])(?:\s|$)", result.stdout.strip())
+    if result.returncode == 0 and match:
+        return match.group(1)
+    raise ValueError(f"unrecognized Apple CPU brand {result.stdout.strip()!r}; set {AMX_GENERATION} explicitly")
+
+
+@contextlib.contextmanager
+def amx_profile(generation):
+    previous = os.environ.get(AMX_GENERATION)
+    os.environ[AMX_GENERATION] = amx_generation(generation)
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[AMX_GENERATION]
+        else:
+            os.environ[AMX_GENERATION] = previous
 
 
 def positive_int(value):
@@ -97,6 +142,7 @@ def signature(worker):
                 continue
             if result.returncode == 0:
                 identity[key] = result.stdout.strip()
+    identity["profile_environment"][AMX_GENERATION] = amx_generation(os.environ.get(AMX_GENERATION))
     return identity
 
 
@@ -294,15 +340,18 @@ def main():
     command = [str(args.worker.resolve(strict=True))]
     with exclusive_run(args.output):
         state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-        identity = signature(args.worker)
         if args.replay:
             if state is None:
                 raise ValueError("no report to replay")
-            different = sorted(key for key in state["identity"].keys() | identity.keys()
-                               if state["identity"].get(key) != identity.get(key))
-            if different:
-                print("Replay differs from the original run in " + ", ".join(different), file=sys.stderr)
-            return replay(command, state, args.replay, args.timeout)
+            saved = normalized_identity(state["identity"])
+            with amx_profile(os.getenv(AMX_GENERATION, saved["profile_environment"][AMX_GENERATION])):
+                identity = signature(args.worker)
+                different = sorted(key for key in saved.keys() | identity.keys()
+                                   if saved.get(key) != identity.get(key))
+                if different:
+                    print("Replay differs from the original run in " + ", ".join(different), file=sys.stderr)
+                return replay(command, state, args.replay, args.timeout)
+        identity = signature(args.worker)
         started = time.time()
         config = {key: getattr(args, key) for key in ("seed", "hours", "min_cases", "cases_per_form")}
         if args.forms_file:
@@ -312,7 +361,7 @@ def main():
             config["selected_forms"] = selected
         if state is not None:
             saved = {key: value for key, value in state["config"].items() if key != "batch_size"}
-            if state.get("version") != 1 or state["identity"] != identity or saved != config:
+            if state.get("version") != 1 or normalized_identity(state["identity"]) != identity or saved != config:
                 raise ValueError("worker, host, or campaign settings changed; use a fresh output directory")
         else:
             config["batch_size"] = args.batch_size or 256

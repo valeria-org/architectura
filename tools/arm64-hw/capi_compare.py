@@ -20,7 +20,7 @@ def catalog():
     forms = {}
     for path in sorted(HERE.glob("*.def")):
         for name, word in re.findall(r"^OP\((\w+),\s*(0x[0-9a-f]+)\)", path.read_text(), re.M):
-            if not path.name.startswith("memory") and name not in ("amx_mac16", "apple_afpcr_roundtrip"):
+            if not path.name.startswith("memory") and not name.startswith("amx_") and name != "apple_afpcr_roundtrip":
                 forms[name] = int(word, 16)
     return forms
 
@@ -73,6 +73,8 @@ def state(machine, registers):
 def compare(args):
     from capi_machine import Machine
     manifest = json.loads(args.manifest.read_bytes())
+    if any(name.startswith("amx_") for name in manifest["forms"]):
+        raise ValueError("composite AMX probes require the worker replay")
     if manifest["observations_sha256"] != file_hash(args.observations):
         raise ValueError("observations differ from the capture manifest")
     profile = manifest["identity"]["profile_environment"]

@@ -21,7 +21,8 @@ import tempfile
 FORMAT = "arm64-hw-block-oracle-v1"
 RECORD = struct.Struct("<I18Q")
 PREFIX = struct.calcsize("<I13Q")
-CONTROLS = ("ARM64_HW_FP_PROFILE", "ARM64_HW_PRSV", "ARM64_HW_APFLG")
+AMX_GENERATION = "ARM64_HW_AMX_GENERATION"
+CONTROLS = ("ARM64_HW_FP_PROFILE", "ARM64_HW_PRSV", "ARM64_HW_APFLG", AMX_GENERATION)
 
 
 def sha(data):
@@ -40,7 +41,9 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
-def environment(profile):
+def environment(profile, generation="2"):
+    if generation not in ("1", "2", "3", "4", "5"):
+        raise ValueError(f"{AMX_GENERATION} must be a generation from 1 through 5")
     env = os.environ.copy()
     for key in CONTROLS:
         env.pop(key, None)
@@ -48,6 +51,7 @@ def environment(profile):
         env["ARM64_HW_FP_PROFILE"] = profile
     elif profile != "default":
         raise ValueError(f"unknown profile {profile}")
+    env[AMX_GENERATION] = generation
     return env
 
 
@@ -128,7 +132,7 @@ def capture(args):
     check_limits(args.first, args.block_size, args.blocks, args.jobs)
     worker = args.worker.resolve(strict=True)
     source = provenance(worker)
-    env = environment(args.profile)
+    env = environment(args.profile, args.amx_generation or os.getenv(AMX_GENERATION, "2"))
 
     def run(name):
         return observe(worker, "capture", name, args.first, args.block_size, args.blocks, env)
@@ -152,8 +156,10 @@ def load_oracle(path):
     if data["format"] != FORMAT:
         raise ValueError(f"{path}: unsupported oracle format")
     check_limits(data["first"], data["block_size"], data["block_count"], 1)
-    env = environment(data["profile"])
-    if data["environment"] != {key: env.get(key) for key in CONTROLS}:
+    # V1 oracles predating AMX generation profiles used the M2 model.
+    saved = {AMX_GENERATION: "2", **data["environment"]}
+    env = environment(data["profile"], saved[AMX_GENERATION])
+    if saved != {key: env.get(key) for key in CONTROLS}:
         raise ValueError("oracle uses an unsupported combination of profile controls")
     names = [entry["name"] for entry in data["forms"]]
     names_from(("\n".join(names) + "\n").encode("ascii"))
@@ -178,10 +184,11 @@ def replay(args):
     check_limits(first, size, blocks, args.jobs)
     worker = args.worker.resolve(strict=True)
     source = provenance(worker)
-    env = environment(data["profile"])
+    env = environment(data["profile"], data["environment"].get(AMX_GENERATION, "2"))
     report = {"format": "arm64-hw-block-replay-v1", "oracle_sha256": file_hash(args.oracle),
               "catalog_sha256": data["catalog_sha256"], "hardware": data["source"],
-              "model": source, "profile": data["profile"], "first": first, "block_size": size,
+              "model": source, "profile": data["profile"], "environment": {k: env.get(k) for k in CONTROLS},
+              "first": first, "block_size": size,
               "block_count_per_form": blocks, "forms": len(data["forms"]),
               "matched_blocks": 0, "input_drift_blocks": 0, "output_mismatch_blocks": 0,
               "unavailable_blocks": 0, "witnesses_matched": 0, "differences": []}
@@ -240,6 +247,8 @@ def main():
     native = commands.add_parser("capture")
     native.add_argument("--forms", type=Path, required=True)
     native.add_argument("--profile", choices=["default", "m5-pro"], required=True)
+    native.add_argument("--amx-generation", choices=("1", "2", "3", "4", "5"),
+                        help=f"AMX model used for replay (default: {AMX_GENERATION} or 2)")
     native.add_argument("--first", type=lambda n: int(n, 0), required=True)
     native.add_argument("--block-size", type=int, default=1024)
     native.add_argument("--blocks", type=int, default=4)

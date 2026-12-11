@@ -12,6 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import campaign
+import capi_compare
+import oracle_blocks
+from macos import start
 
 
 class CampaignTests(unittest.TestCase):
@@ -40,7 +43,8 @@ class CampaignTests(unittest.TestCase):
         argv = ["campaign.py", "--worker", sys.executable, "--output", str(self.path.parent),
                 "--forms-file", str(selected)]
         with (patch.object(sys, "argv", argv),
-              patch.object(campaign, "signature", return_value={"worker_sha256": "test"}),
+              patch.object(campaign, "signature", return_value={
+                  "worker_sha256": "test", "profile_environment": {campaign.AMX_GENERATION: "2"}}),
               patch.object(campaign, "list_forms", return_value=["add", "mul", "sub"]),
               patch.object(campaign, "schedule", return_value=0)):
             for invalid in ("", "sub\nsub\n", "unknown\n"):
@@ -135,6 +139,100 @@ class CampaignTests(unittest.TestCase):
                 with patch.object(sys, "argv", args + ["--replay", "add"]), contextlib.redirect_stderr(warning):
                     self.assertEqual(campaign.main(), 2)
                 self.assertIn("profile_environment", warning.getvalue())
+
+    def test_amx_brand_selection_override_and_legacy_resume(self):
+        key = campaign.AMX_GENERATION
+        out = self.path.parent
+        with patch.dict(campaign.os.environ):
+            campaign.os.environ.pop(key, None)
+            for n, suffix in enumerate(("", " Pro", " Max", " Ultra", " Pro"), start=1):
+                result = subprocess.CompletedProcess("sysctl", 0, f"Apple M{n}{suffix}\n", "")
+                with patch.object(campaign, "invoke", return_value=result):
+                    self.assertEqual(campaign.macos_amx_generation(out), str(n))
+            with patch.object(campaign, "invoke", return_value=subprocess.CompletedProcess("sysctl", 0, "Apple M12", "")):
+                with self.assertRaisesRegex(ValueError, "unrecognized"):
+                    campaign.macos_amx_generation(out)
+                with campaign.amx_profile("4"):
+                    self.assertEqual(campaign.macos_amx_generation(out), "4")
+            for bad in ("", "0", "6", "M5"):
+                with patch.dict(campaign.os.environ, {key: bad}), self.assertRaisesRegex(ValueError, key):
+                    campaign.macos_amx_generation(out)
+            worker = out / "fixture"
+            worker.touch()
+            identity = campaign.signature(worker)
+            del identity["profile_environment"][key]
+            campaign.save(out / "fcsel-seed-0.json", {"identity": identity, "forms": {}})
+            self.assertEqual(campaign.macos_amx_generation(out), "2")
+            with patch.object(campaign, "run_batch", side_effect=AssertionError):
+                start.record_fcsel(out, worker)
+
+    def test_amx_failure_replay_uses_checkpoint_generation(self):
+        key = campaign.AMX_GENERATION
+        worker = self.path.with_name("worker")
+        worker.touch()
+        args = ["campaign.py", "--worker", str(worker), "--output", self.directory.name]
+        with patch.dict(campaign.os.environ), patch.object(campaign, "list_forms", return_value=["amx_probe"]), \
+                patch.object(campaign, "run_batch", return_value={"status": "unsupported", "tested": 0}):
+            campaign.os.environ[key] = "5"
+            with patch.object(sys, "argv", args):
+                self.assertEqual(campaign.main(), 2)
+            del campaign.os.environ[key]
+            with patch.object(sys, "argv", args), self.assertRaisesRegex(ValueError, "changed"):
+                campaign.main()
+            observed = []
+            with patch.object(sys, "argv", args + ["--replay", "amx_probe"]), \
+                    patch.object(campaign, "replay", side_effect=lambda *unused: observed.append(campaign.os.environ[key])):
+                campaign.main()
+                self.assertNotIn(key, campaign.os.environ)
+                with campaign.amx_profile("4"):
+                    campaign.main()
+            self.assertEqual(observed, ["5", "4"])
+
+    def test_launcher_sets_generation_before_any_worker_or_day_process(self):
+        key = campaign.AMX_GENERATION
+        seen = []
+        def capture_stage(*args, **kwargs):
+            seen.append(campaign.os.environ[key])
+            return {"status": "pass"}
+        with patch.dict(campaign.os.environ), patch.object(sys, "argv", ["start.py", "--output", self.directory.name]), \
+                patch.object(start.platform, "system", return_value="Darwin"), \
+                patch.object(start.platform, "machine", return_value="arm64"), \
+                patch.object(campaign, "invoke", return_value=subprocess.CompletedProcess("sysctl", 0, "Apple M5 Pro", "")), \
+                patch.object(campaign, "run_batch", side_effect=capture_stage), \
+                patch.object(start, "record_fcsel", side_effect=capture_stage), \
+                patch.object(start.subprocess, "call", side_effect=lambda *unused: seen.append(campaign.os.environ[key]) or 0):
+            campaign.os.environ.pop(key, None)
+            self.assertEqual(start.main(), 0)
+            self.assertEqual(seen, ["5", "5", "5"])
+            self.assertNotIn(key, campaign.os.environ)
+
+    def test_block_oracle_replay_restores_saved_and_historical_amx_generation(self):
+        key = campaign.AMX_GENERATION
+        entry = {"name": "amx_test", "word": "00000001", "blocks": [["a"*64, "b"*64]],
+                 "witness": oracle_blocks.base64.b64encode(oracle_blocks.RECORD.pack(1, *([0]*18))).decode()}
+        oracle = {"format": oracle_blocks.FORMAT, "first": 0, "block_size": 1, "block_count": 1,
+                  "profile": "m5-pro", "environment": {"ARM64_HW_FP_PROFILE": "m5-pro",
+                  "ARM64_HW_PRSV": None, "ARM64_HW_APFLG": None}, "forms": [entry],
+                  "catalog_sha256": "0"*64, "source": {}}
+        path = self.path.with_suffix(".gz")
+        with patch.dict(campaign.os.environ, {key: "1"}), \
+                patch.object(oracle_blocks, "observe", return_value=entry) as observed:
+            for gen in (None, "5"):
+                if gen:
+                    oracle["environment"][key] = gen
+                oracle_blocks.write_document(path, oracle)
+                args = oracle_blocks.argparse.Namespace(oracle=path, worker=Path(sys.executable), jobs=1,
+                                                         output=self.path.with_name("replay.gz"))
+                self.assertEqual(oracle_blocks.replay(args), 0)
+                self.assertEqual(observed.call_args.args[-1][key], gen or "2")
+            oracle["environment"][key] = "6"
+            oracle_blocks.write_document(path, oracle)
+            with self.assertRaisesRegex(ValueError, key):
+                oracle_blocks.load_oracle(path)
+
+    def test_capi_catalog_excludes_composite_amx_sequences(self):
+        self.assertIn("add_x", capi_compare.catalog())
+        self.assertFalse(any(name.startswith("amx_") for name in capi_compare.catalog()))
 
     def test_parallel_resume_refills_slots_and_preserves_legacy_checkpoint(self):
         worker = self.path.with_name("worker")

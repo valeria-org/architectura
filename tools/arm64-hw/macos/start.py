@@ -19,7 +19,8 @@ def record_fcsel(output, worker):
     path = output / "fcsel-seed-0.json"
     identity = campaign.signature(worker)
     if path.exists():
-        if json.loads(path.read_text(encoding="utf-8"))["identity"] != identity:
+        saved = json.loads(path.read_text(encoding="utf-8"))["identity"]
+        if campaign.normalized_identity(saved) != identity:
             raise ValueError(f"{path} belongs to a different host, profile or worker; use a fresh --output directory")
         return
     results = {}
@@ -56,7 +57,8 @@ def main():
         parser.error("this bundle requires Apple Silicon macOS")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    with campaign.exclusive_run(output):
+    with campaign.exclusive_run(output), campaign.amx_profile(campaign.macos_amx_generation(output)):
+        print(f"Apple AMX generation M{os.environ[campaign.AMX_GENERATION]}", flush=True)
         baseline = campaign.run_batch([str(WORKER)], "add_x", 0, 1, 90, probe=True)
         if baseline["status"] != "pass":
             raise ValueError(f"add_x hardware sanity comparison failed: {baseline}")
