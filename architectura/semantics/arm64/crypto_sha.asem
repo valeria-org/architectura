@@ -294,7 +294,8 @@ pattern SHA1H {
     let sn = read operand 1 : bits<32>;
     let r30 = const 30 : bits<32>;
     let result = binop rol(sn, r30) : bits<32>;
-    write operand 0 <- result;
+    let full = zext(result) : bits<128>;
+    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
     finish fallthrough;
 }
 
