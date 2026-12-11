@@ -1,6 +1,8 @@
 """Known-answer AES-128 and SHA-256 sequences shared by hardware and the public lifter."""
 import argparse
+import base64
 from dataclasses import dataclass
+import gzip
 import hashlib
 import math
 from pathlib import Path
@@ -194,6 +196,33 @@ def inputs(rows):
     return b"".join(struct.pack("<Q", programs[r.kernel][0])+b"".join(r.registers) for r in rows)
 
 
+def observation_manifest(rows):
+    return {"format": "arm64-hw-crypto-observations-v1", "cases": len(rows),
+            "input_sha256": hashlib.sha256(inputs(rows)).hexdigest(),
+            "kernel_sha256": {name: hashlib.sha256(code).hexdigest()
+                              for name, (_, code) in kernels().items()}}
+
+
+def pack_observations(rows, data, source):
+    if len(data) != 512 * len(rows):
+        raise ValueError("unexpected native register-file length")
+    packed = dict(observation_manifest(rows), source=source,
+                  hardware_sha256=hashlib.sha256(data).hexdigest(),
+                  registers=base64.b64encode(data).decode("ascii"))
+    return gzip.compress(json.dumps(packed, separators=(",", ":")).encode(), mtime=0)
+
+
+def load_observations(path, rows):
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        packed = json.load(stream)
+    if any(packed[key] != value for key, value in observation_manifest(rows).items()):
+        raise ValueError("saved observations belong to different inputs or instruction sequences")
+    data = base64.b64decode(packed["registers"], validate=True)
+    if len(data) != 512 * len(rows) or hashlib.sha256(data).hexdigest() != packed["hardware_sha256"]:
+        raise ValueError("invalid saved hardware register file")
+    return data
+
+
 def test_model(library, rows, observed, optimize):
     programs = kernels()
     machine = Machine(library, optimize=optimize)
@@ -255,14 +284,28 @@ def verify(library, rows, observation):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--native",type=Path,required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--native",type=Path)
+    source.add_argument("--observations",type=Path)
+    parser.add_argument("--save-observations",type=Path)
     parser.add_argument("--library",type=Path,required=True)
     parser.add_argument("--random-keys",type=int,default=8)
     args=parser.parse_args()
     if not 0 <= args.random_keys <= 128:
         parser.error("use 0–128 random AES keys")
+    if args.save_observations and not args.native:
+        parser.error("--save-observations requires --native")
     rows=list(cases(args.random_keys))
-    data=subprocess.run([args.native.resolve()],input=inputs(rows),capture_output=True,check=True).stdout
+    if args.native:
+        data=subprocess.run([args.native.resolve()],input=inputs(rows),capture_output=True,check=True).stdout
+        if args.save_observations:
+            with args.native.open("rb") as stream:
+                native_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+            packed = pack_observations(rows, data, {"native_sha256": native_hash})
+            with args.save_observations.open("xb") as stream:
+                stream.write(packed)
+    else:
+        data = load_observations(args.observations, rows)
     report=verify(args.library.resolve(),rows,data)
     print(json.dumps(report,indent=2))
     if any(v["mismatches"] or v.get("errors",0) for k in ("native_known_answers","plain","optimized")
