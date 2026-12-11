@@ -9,7 +9,7 @@ _sme_info:
     ret
 
 // x0 = form, x1 = ZA bytes, x2/x3 = Z bytes, x4/x5 = packed P bytes,
-// x6 = output ZA bytes, x7 = five uint64_t mode/vector measurements.
+// x6 = output ZA bytes, x7 = uint64_t mode/vector and FP measurements.
 .globl _sme_outer
 _sme_outer:
     mrs x8, svcr
@@ -56,6 +56,8 @@ _sme_outer:
     mrs x10, fpcr
     mrs x11, fpsr
     stp x10, x11, [x7, #72]
+    mov x16, x2
+    mov w12, #59
     .macro TRY_FORM id, word
     cmp x0, #\id
     b.ne 2f
@@ -67,6 +69,7 @@ _sme_outer:
 #include "outer.def"
 #include "dot.def"
 #include "fp.def"
+#include "slice.def"
 #undef FORM
     b 7f
 3:  mrs x10, fpcr

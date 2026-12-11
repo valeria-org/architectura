@@ -6,6 +6,7 @@ from pathlib import Path
 
 import check
 import fp
+import slice
 
 
 class MatrixOracleTest(unittest.TestCase):
@@ -40,10 +41,25 @@ class MatrixOracleTest(unittest.TestCase):
         self.assertEqual(data[:256], expected)
         self.assertEqual(int.from_bytes(data[16:18], "little"), 0x7fc9)
 
+    def test_vertical_slice_zeroes_inactive_load_and_preserves_inactive_store(self):
+        n = 16
+        za = bytes(range(256))
+        mem = bytes(range(240,256))
+        # W12=59 plus 0 wraps to word column 3. Only word lane 1 is active.
+        parts = (za, mem, b"", b"\x10\x00", b"")
+        loaded = slice.expected(n, (2, 0, 32, 1, 0), parts)
+        want = bytearray(za)
+        for i in range(4):
+            pos = (4*i+2)*16+12
+            want[pos:pos+4] = mem[4:8] if i == 1 else bytes(4)
+        self.assertEqual(loaded, want+mem)
+        stored = slice.expected(n, (2, 0, 32, 1, 1), parts)
+        self.assertEqual(stored, za + mem[:4] + za[108:112] + mem[8:])
+
     @unittest.skipUnless(shutil.which("llvm-mc"), "requires llvm-mc")
     def test_fixed_words_match_assembler(self):
         lines = []
-        for filename in ("outer.def", "dot.def", "fp.def"):
+        for filename in ("outer.def", "dot.def", "fp.def", "slice.def"):
             lines.extend(line for line in Path(__file__).with_name(filename).read_text().splitlines()
                          if line.startswith("FORM("))
         source = "\n".join(line.split("//", 1)[1] for line in lines)
@@ -52,7 +68,7 @@ class MatrixOracleTest(unittest.TestCase):
                                "-show-encoding"], input=source, text=True, capture_output=True, check=True)
         enc = re.findall(r"encoding: \[([^\]]+)\]", proc.stdout)
         assembled = [int.from_bytes(bytes(int(b, 16) for b in e.split(",")), "little") for e in enc]
-        self.assertEqual(assembled, [word for _, _, word, *_ in (*check.forms(), *fp.forms())])
+        self.assertEqual(assembled, [word for _, _, word, *_ in (*check.forms(), *fp.forms(), *slice.forms())])
 
 
 if __name__ == "__main__":

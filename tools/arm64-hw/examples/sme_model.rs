@@ -1,11 +1,13 @@
 //! Compare SME integer arithmetic through the production A64 decoder and checked lift.
 use architectura::arm64::{self, decode, guest, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS};
 use architectura::core::{
-    BinaryMode, ControlTransferKind, DecodeContext, DecodeFeature, Decoder, EnabledFeatures,
-    InsnView, LiftCtx, NoDecodeState, NoState, RegisterDesc, ResourceLimits,
+    AddrSpace, BinaryMode, ControlTransferKind, DecodeContext, DecodeFeature, Decoder,
+    EnabledFeatures, InsnView, LiftCtx, MemoryEndian, NoDecodeState, NoState, RegisterDesc,
+    ResourceLimits,
 };
 use architectura::reference::{
-    BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter, ReferenceEmitterConfig,
+    aarch64_guest::MemoryPolicy, BitVector, ConcreteEnvironment, ReferenceCompletion,
+    ReferenceEmitter, ReferenceEmitterConfig,
 };
 use std::io::{Read, Write};
 
@@ -67,8 +69,11 @@ fn main() {
     });
     let bindings = guest::Bindings::configured(128, (n * 8) as u16, feature_mask, 2, None).unwrap();
     let mut env = ConcreteEnvironment::new().with_arm64_bindings(bindings);
+    let memory = matches!(&args[2..], [mode] if mode == "mem");
+    const BASE: u64 = 0x8000;
     let fp = match &args[2..] {
         [] => false,
+        [_] if memory => false,
         [fpcr, fpsr] => {
             for (reg, value) in [(regmap::REG_FPCR, fpcr), (regmap::REG_FPSR, fpsr)] {
                 let value = u32::from_str_radix(value, 16).unwrap();
@@ -89,6 +94,22 @@ fn main() {
         set(&mut env, regmap::za_row(r as u32), data);
     }
     let offset = n * n;
+    if memory {
+        env = env
+            .with_arm64_memory(MemoryPolicy {
+                endian: MemoryEndian::Little,
+                enforce_sp_alignment: true,
+                enforce_zt_alignment: false,
+                address_mask: u64::MAX,
+                mops: None,
+            })
+            .unwrap();
+        let address = BitVector::from_u64(BASE, 64).unwrap();
+        env.initialize_memory_bytes(AddrSpace::Data, &address, &input[offset..offset + n])
+            .unwrap();
+        set(&mut env, regmap::gpr(16, 64), &BASE.to_le_bytes());
+        set(&mut env, regmap::gpr(12, 32), &59_u32.to_le_bytes());
+    }
     for (row, z) in [0, 1, 4, 5, 6, 7].into_iter().enumerate() {
         set(
             &mut env,
@@ -149,6 +170,12 @@ fn main() {
         for reg in [regmap::REG_FPCR, regmap::REG_FPSR] {
             let value = env.register(reg).unwrap().limbs()[0] as u32;
             output.extend(value.to_le_bytes());
+        }
+    }
+    if memory {
+        for i in 0..n {
+            let address = BitVector::from_u64(BASE + i as u64, 64).unwrap();
+            output.push(env.memory_byte(AddrSpace::Data, &address).unwrap());
         }
     }
     std::io::stdout().write_all(&output).unwrap();

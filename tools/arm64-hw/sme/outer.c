@@ -1,5 +1,7 @@
 /* Input: uint64_t form; full active ZA, Zn, Zm, Pn and Pm bytes.
- * Output: five uint64_t measurements followed by the full active ZA.
+ * Output: five mode/SVL measurements followed by the full active ZA.
+ * 'fp' appends FPCR/FPSR to the input and inserts measured controls before ZA.
+ * 'mem' appends the guarded private data buffer to the output.
  * Call with 'info' to read initial SVCR and streaming vector bytes.
  */
 #include <stdint.h>
@@ -8,7 +10,7 @@ extern long write(int, const void *, unsigned long);
 extern void sme_info(uint64_t [2]);
 extern int sme_outer(uint64_t, const void *, const void *, const void *, const void *,
                      const void *, void *, uint64_t [12]);
-static uint8_t before[256*256], after[256*256], a[256], b[256], pa[32], pb[32];
+static uint8_t before[256*256], after[256*256], arena[32+256+32], b[256], pa[32], pb[32];
 
 static int transfer(int output, void *data, unsigned long n) {
     uint8_t *p = data;
@@ -34,8 +36,16 @@ int main(int argc, char **argv) {
     sme_info(mode);
     if (argc == 2 && argv[1][0] == 'i') return !transfer(1, mode, 16);
     int measure_fp = argc == 2 && argv[1][0] == 'f';
+    int measure_memory = argc == 2 && argv[1][0] == 'm';
+    uint8_t *a = arena + 32;
+    // macOS may expose SVE only in streaming mode. Check each sentinel byte
+    // in the ordinary C caller without allowing auto-vectorized SVE accesses.
+    volatile uint8_t *guard = arena;
     unsigned long n = mode[1];
-    if ((!measure_fp && argc != 1) || mode[0] != 0 || n < 16 || n > 256 || n % 16) return 2;
+    if ((!measure_fp && !measure_memory && argc != 1) || mode[0] != 0 || n < 16 || n > 256 || n % 16) return 2;
+    if (measure_memory) {
+        for (unsigned long i = 0; i < sizeof(arena); ++i) guard[i] = 0xa5;
+    }
     if (!transfer(0, &form, 8) || !transfer(0, before, n*n) ||
         !transfer(0, a, n) || !transfer(0, b, n) ||
         !transfer(0, pa, n/8) || !transfer(0, pb, n/8)) return 3;
@@ -55,7 +65,12 @@ int main(int argc, char **argv) {
     fp_state(&fp[6]);
     if (fp[6] != fp[0] || fp[7] != fp[1]) return 6;
     if (rc) return 4;
+    if (measure_memory) {
+        for (unsigned long i = 0; i < sizeof(arena); ++i) {
+            if ((i < 32 || i >= 32+n) && guard[i] != 0xa5) return 7;
+        }
+    }
     if (mode[0] || mode[1] != n || mode[2] != n || mode[3] != 3 || mode[4]) return 5;
     return !(transfer(1, mode, 5*sizeof(uint64_t)) && (!measure_fp || transfer(1, fp, sizeof(fp)))
-             && transfer(1, after, n*n));
+             && transfer(1, after, n*n) && (!measure_memory || transfer(1, a, n)));
 }

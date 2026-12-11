@@ -32,7 +32,8 @@ def value(name, bits, bf):
             "three": one+(3<<(frac-1)), "four": one+(2<<frac),
             "ten": one+(3<<frac)+(1<<(frac-2)), "minus_two": sign | (one+(1<<frac)),
             "sixteen": one+(4<<frac), "minus_eight": sign | (one+(3<<frac)),
-            "snan": inf+1, "qnan": inf+(1<<(frac-1))+9, "inf": inf, "neginf": sign|inf,
+            "snan": inf+1, "qnan": inf+(1<<(frac-1))+9, "default_nan": inf+(1<<(frac-1)),
+            "inf": inf, "neginf": sign|inf,
             "min_sub": 1, "neg_sub": sign|1, "max_finite": inf-1,
             "min_norm": 1<<frac, "half_ulp": (bias-frac-1)<<frac}[name]
 
@@ -45,6 +46,7 @@ CASES = (
     ("edges", 0, 0), ("edges", 1<<22, 0x80), ("edges", 2<<22, 0x10),
     ("edges", (1<<24)|(1<<19), 0x08000000), ("edges", 3, 0x80),
     ("edges", (1<<13)|3, 1),
+    ("partial_pair", 0, 0), ("disjoint_pairs", 0, 0x80),
 )
 
 
@@ -56,7 +58,9 @@ def frame(n, conf, case):
         "zero_inf": ("zero", "inf", "one"), "infinity": ("inf", "one", "four"),
         "inactive": ("snan", "inf", "qnan"),
     }
-    if case == "edges":
+    if case in ("partial_pair", "disjoint_pairs"):
+        shapes = [("two", "inf"), ("three", "inf"), ("qnan",) if case == "disjoint_pairs" else ("one",)]
+    elif case == "edges":
         shapes = [
             ("one", "negzero", "zero", "inf", "snan", "neg_sub", "max_finite",
              "min_norm", "qnan", "minus_two", "min_sub", "half_ulp"),
@@ -80,15 +84,23 @@ def frame(n, conf, case):
     b = packed(shapes[1], n//s, src, bf)
     pa = bytes(n//8) if case == "inactive" else bytes([255])*(n//8)
     pb = bytes([255])*(n//8)
+    if case in ("partial_pair", "disjoint_pairs"):
+        # Halfword sources. The first pair is fully active only in partial_pair.
+        pa = bytes([0x11])*(n//8)
+        if case == "disjoint_pairs":
+            pb = bytes([0x44])*(n//8)
 
     # Exact controls, infinities and masked cells have a direct arithmetic oracle.
     # Mixed exception inputs retain hardware and lift results independently.
     expected = None
-    if case == "inactive":
+    if case in ("inactive", "disjoint_pairs"):
         expected = bytes(za)
-    if case in ("exact", "infinity"):
+    if case in ("exact", "infinity", "partial_pair"):
         want = bytearray(za)
-        if case == "infinity":
+        if case == "partial_pair":
+            # The inactive second A becomes +0, and its active B is infinity.
+            word = "default_nan"
+        elif case == "infinity":
             word = "neginf" if sub else "inf"
         elif bits == src:
             word = "minus_two" if sub else "ten"
@@ -111,6 +123,8 @@ def checked(native_call, model, selected=None, cases=CASES):
             continue
         rows = report["forms"][name] = []
         for case, fpcr, fpsr in cases:
+            if case in ("partial_pair", "disjoint_pairs") and conf[1:3] != (32,16):
+                continue
             data, exact = frame(n, conf, case)
             row = {"case": case, "word": f"{word:08x}", "fpcr": fpcr, "fpsr": fpsr}
             rows.append(row)
