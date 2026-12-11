@@ -9,40 +9,35 @@ module arm64.neon_int_reduce;
 pattern ADDV {
     let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
     let result = vec_reduce add(vn) lanes(elem_bits, lane_count);
-    let full = zext(result) : bits<128>;
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    write operand 0 <- result;
     finish fallthrough;
 }
 
 pattern SMAXV {
     let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
     let result = vec_reduce smax(vn) lanes(elem_bits, lane_count);
-    let full = zext(result) : bits<128>;
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    write operand 0 <- result;
     finish fallthrough;
 }
 
 pattern UMAXV {
     let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
     let result = vec_reduce umax(vn) lanes(elem_bits, lane_count);
-    let full = zext(result) : bits<128>;
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    write operand 0 <- result;
     finish fallthrough;
 }
 
 pattern SMINV {
     let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
     let result = vec_reduce smin(vn) lanes(elem_bits, lane_count);
-    let full = zext(result) : bits<128>;
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    write operand 0 <- result;
     finish fallthrough;
 }
 
 pattern UMINV {
     let vn     = read operand 1 : bits<mul(elem_bits, lane_count)>;
     let result = vec_reduce umin(vn) lanes(elem_bits, lane_count);
-    let full = zext(result) : bits<128>;
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    write operand 0 <- result;
     finish fallthrough;
 }
 
@@ -59,8 +54,7 @@ template add_long_across(signed: width) {
         }
         let acc = binop add(acc, widened) : bits<shl(elem_bits, 1)>;
     }
-    let full = zext(acc) : bits<128>;
-    write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    write operand 0 <- acc;
     finish fallthrough;
 }
 
