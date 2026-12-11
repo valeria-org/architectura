@@ -1,0 +1,24 @@
+FORM(mov_x_sp, 0x910003e4) // mov x4, sp
+FORM(mov_w_wsp, 0x110003e4) // mov w4, wsp
+FORM(add_x_sp_imm, 0x917fffe4) // add x4, sp, #4095, lsl #12
+FORM(sub_w_wsp_imm, 0x513fffe4) // sub w4, wsp, #4095
+FORM(adds_w_wsp_imm, 0x317fffe4) // adds w4, wsp, #4095, lsl #12
+FORM(subs_x_sp_imm, 0xf10007e4) // subs x4, sp, #1
+FORM(cmp_x_sp_imm, 0xf17fffff) // cmp sp, #4095, lsl #12
+FORM(cmn_w_wsp_imm, 0x313fffff) // cmn wsp, #4095
+FORM(add_x_sp_sxtw, 0x8b25cfe4) // add x4, sp, w5, sxtw #3
+FORM(sub_w_wsp_uxth, 0x4b252be4) // sub w4, wsp, w5, uxth #2
+FORM(adds_x_sp_sxtx, 0xab25e3e4) // adds x4, sp, x5, sxtx
+FORM(subs_w_wsp_uxtw, 0x6b2543e4) // subs w4, wsp, w5, uxtw
+FORM(cmp_x_sp_uxtx, 0xeb2563ff) // cmp sp, x5, uxtx
+FORM(cmn_w_wsp_uxtw, 0x2b2543ff) // cmn wsp, w5, uxtw
+FORM(subs_x_sp_xzr, 0xeb3febe4) // subs x4, sp, xzr, sxtx #2
+FORM(adds_w_wsp_wzr, 0x2b3f8fe4) // adds w4, wsp, wzr, sxtb #3
+FORM(add_x_zr_lsr, 0x8b4537e4) // add x4, xzr, x5, lsr #13
+FORM(sub_w_zr_asr, 0x4b851fe4) // sub w4, wzr, w5, asr #7
+FORM(subs_x_zr_lsl, 0xeb0507e4) // subs x4, xzr, x5, lsl #1
+FORM(adds_w_zr_lsl, 0x2b0507e4) // adds w4, wzr, w5, lsl #1
+FORM(cmp_w_zr_asr, 0x6b8513ff) // cmp wzr, w5, asr #4
+FORM(cmn_x_zr_lsr, 0xab4513ff) // cmn xzr, x5, lsr #4
+FORM(sub_x_x5_zr, 0xcb1f08a4) // sub x4, x5, xzr, lsl #2
+FORM(adds_w_w5_wzr, 0x2b9f7ca4) // adds w4, w5, wzr, asr #31
