@@ -1874,6 +1874,23 @@ fn seed_host_control_registers(environment: &mut HostFpEnv) {
 }
 
 fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, String> {
+    execute_archsem_in(bytes, start, false)
+}
+
+/// When the host lacks an instruction, the software oracle models a CPU that
+/// implements it, whose operating system has enabled the x87, SSE, AVX and
+/// AVX-512 state components (CR4.OSXSAVE, XCR0 = 0xe7). The host's own XCR0
+/// may lack them, which would make archsem raise #UD for an EVEX form the
+/// oracle executes.
+fn execute_archsem_for_oracle(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, String> {
+    execute_archsem_in(bytes, start, true)
+}
+
+fn execute_archsem_in(
+    bytes: &[u8],
+    start: &HostState,
+    oracle_cpu: bool,
+) -> Result<ArchsemOutcome, String> {
     let decoded = host_profile::decoder()
         .decode(bytes, VA, &decode_context())
         .map_err(|error| format!("decode: {error}"))?;
@@ -1898,6 +1915,22 @@ fn execute_archsem(bytes: &[u8], start: &HostState) -> Result<ArchsemOutcome, St
 
     let mut environment = HostFpEnv::new();
     seed_host_control_registers(&mut environment);
+    if oracle_cpu {
+        const CR4_OSXSAVE: u64 = 1 << 18;
+        const XCR0_X87_SSE_AVX_AVX512: u64 = 0xe7;
+        for (cid, bits) in [
+            (regmap::CR_BASE + 4, CR4_OSXSAVE),
+            (regmap::XCR0, XCR0_X87_SSE_AVX_AVX512),
+        ] {
+            let id = regmap::system(cid, 64);
+            let value = environment
+                .read_register(id)
+                .expect("control register is seeded")
+                .low_u64()
+                | bits;
+            environment.set_register(id, BitVector::from_u64(value, 64).unwrap());
+        }
+    }
     for cid in 0..16u32 {
         if cid == regmap::RSP && start.gpr[regmap::RSP as usize] == 0 {
             continue;
@@ -3580,7 +3613,7 @@ fn run_case(instr: &Instruction, bytes: &[u8], mismatches: &mut Vec<Mismatch>, s
             Ok(state) => state,
             Err(HostFault::Ill) => {
                 if let Some(expected) = remaining_crypto_oracle(instr, start) {
-                    match execute_archsem(bytes, start) {
+                    match execute_archsem_for_oracle(bytes, start) {
                         Ok(asem) => {
                             if asem.fault.is_some() {
                                 stats.mismatches += 1;
