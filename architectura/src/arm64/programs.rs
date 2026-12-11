@@ -2910,6 +2910,62 @@ mod vm_tests {
         rec.actions.iter().filter(|a| f(a)).count()
     }
 
+    #[cfg(feature = "arm64")]
+    #[test]
+    fn narrow_simd_loads_define_each_complete_vector_destination() {
+        use crate::arm64::decode::{sem_index, FarmInsn};
+
+        for (word, destinations) in [
+            (0x3d40_0c20_u32, &[0][..]), // LDR B0, [X1, #3]
+            (0x7d40_0822, &[2][..]),     // LDR H2, [X1, #4]
+            (0xbc63_5820, &[0][..]),     // LDR S0, [X1, W3, UXTW #2]
+            (0xfc63_f822, &[2][..]),     // LDR D2, [X1, X3, SXTX #3]
+            (0x3c5f_9020, &[0][..]),     // LDUR B0, [X1, #-7]
+            (0x7c5f_b022, &[2][..]),     // LDUR H2, [X1, #-5]
+            (0xbc5f_d020, &[0][..]),     // LDUR S0, [X1, #-3]
+            (0xfc40_3022, &[2][..]),     // LDUR D2, [X1, #3]
+            (0x2cc1_0820, &[0, 2][..]),  // LDP S0, S2, [X1], #8
+            (0x6cff_0820, &[0, 2][..]),  // LDP D0, D2, [X1], #-16
+            (0x2c41_0820, &[0, 2][..]),  // LDNP S0, S2, [X1, #8]
+            (0x6c41_0820, &[0, 2][..]),  // LDNP D0, D2, [X1, #16]
+        ] {
+            let bytes = word.to_le_bytes();
+            let instruction = farm64::Decoder::new(&bytes, 0, farm64::DecoderOptions::NONE).decode();
+            let decoded = FarmInsn::try_from(instruction).unwrap();
+            let entry =
+                &ARM64_SEMANTICS[usize::from(sem_index(decoded.instruction()).unwrap().get())];
+            let recording = record_dyn(&decoded, entry);
+            let zero_extended_values: Vec<_> = recording
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    SemanticAction::Convert {
+                        dst,
+                        kind: ConvertKind::Zext,
+                        to_bits: 128,
+                        ..
+                    } => Some(ValueRef::Temp(*dst)),
+                    _ => None,
+                })
+                .collect();
+            for dest in destinations {
+                let writes: Vec<_> = recording
+                    .actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        SemanticAction::WriteReg { reg, value, .. }
+                            if reg.id.cid == regmap::VEC_BASE + dest =>
+                        {
+                            Some((reg.bits, zero_extended_values.contains(value)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(writes, [(128, true)], "{word:08x}, V{dest}");
+            }
+        }
+    }
+
     /// The load/store-exclusive and acquire/release forms lower to the dedicated
     /// atomic/ordered micro-ops (not plain loads), and pair loads/stores issue two
     /// accesses one register-width apart.
