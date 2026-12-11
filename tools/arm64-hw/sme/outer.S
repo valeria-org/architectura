@@ -29,9 +29,19 @@ _sme_outer:
     cmp x10, x9
     b.ne 7f
     ldr x11, [x7, #96]
-    cbz x11, 9f
+    cmp x11, #1
+    b.ne 9f
     ldr zt0, [x1]
 9:
+    cmp x11, #2
+    b.ne 10f
+    .irp r, 8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr z\r, [x1, #(\r % 16), mul vl]
+    .endr
+    .irp r, 2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    ldr p\r, [x1, #\r, mul vl]
+    .endr
+10:
     // Independent register contents for SME2 groups and indexed vectors.
     ldr z0, [x1]
     ldr z1, [x1, #1, mul vl]
@@ -62,6 +72,9 @@ _sme_outer:
     stp x10, x11, [x7, #72]
     mov x16, x2
     mov w12, #59
+    ldr x14, [x2]
+    ldr x15, [x3]
+    ldr w13, [x2, #8]
     .macro TRY_FORM id, word
     cmp x0, #\id
     b.ne 2f
@@ -76,8 +89,20 @@ _sme_outer:
 #include "slice.def"
 #include "group.def"
 #undef FORM
+    .macro TRY_PREDICATE id, word
+    cmp x0, #\id
+    b.ne 11f
+    msr nzcv, x13
+    .inst \word
+    b 3f
+11:
+    .endm
+#define FORM(id, name, word, ...) TRY_PREDICATE id, word
+#include "predicate.def"
+#undef FORM
     b 7f
-3:  mrs x10, fpcr
+3:  mrs x17, nzcv
+    mrs x10, fpcr
     mrs x11, fpsr
     stp x10, x11, [x7, #40]
     mov w12, #0
@@ -96,8 +121,24 @@ _sme_outer:
     str z5, [x6, #5, mul vl]
     str z6, [x6, #6, mul vl]
     str z7, [x6, #7, mul vl]
+    cmp x11, #2
+    b.eq 12f
     addvl x6, x6, #8
     str zt0, [x6]
+    b 5f
+12:
+    .irp r, 8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str z\r, [x6, #\r, mul vl]
+    .endr
+    addvl x6, x6, #16
+    addvl x6, x6, #16
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    str p\r, [x6, #\r, mul vl]
+    .endr
+    addvl x6, x6, #2
+    stp x14, x17, [x6]
+    ldr x11, [x7, #48]
+    str x11, [x6, #16]
 5:
     mov x0, #0
     b 6f

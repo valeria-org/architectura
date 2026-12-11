@@ -1,0 +1,84 @@
+// Fixed streaming register arithmetic and predicate encodings.
+FORM(136, logic_and, 0x25034022, and) // and p2.b,p0/z,p1.b,p3.b
+FORM(137, logic_ands, 0x25434022, ands) // ands p2.b,p0/z,p1.b,p3.b
+FORM(138, logic_bic, 0x25034032, bic) // bic p2.b,p0/z,p1.b,p3.b
+FORM(139, logic_eor, 0x25034222, predicate_eor) // eor p2.b,p0/z,p1.b,p3.b
+FORM(140, logic_orrs, 0x25c34022, orrs) // orrs p2.b,p0/z,p1.b,p3.b
+FORM(141, logic_nand, 0x25834232, nand) // nand p2.b,p0/z,p1.b,p3.b
+FORM(142, logic_nors, 0x25c34222, nors) // nors p2.b,p0/z,p1.b,p3.b
+FORM(143, logic_orn, 0x25834032, orn) // orn p2.b,p0/z,p1.b,p3.b
+FORM(144, pfirst, 0x2558c002, pfirst) // pfirst p2.b,p0,p2.b
+FORM(145, brka, 0x25104022, brka) // brka p2.b,p0/z,p1.b
+FORM(146, brkas, 0x25504022, brkas) // brkas p2.b,p0/z,p1.b
+FORM(147, brkb, 0x25904022, brkb) // brkb p2.b,p0/z,p1.b
+FORM(148, brkbs, 0x25d04022, brkbs) // brkbs p2.b,p0/z,p1.b
+FORM(149, brkns, 0x25584022, brkns) // brkns p2.b,p0/z,p1.b,p2.b
+FORM(150, ptest, 0x2550c020, ptest) // ptest p0,p1.b
+FORM(151, punpklo, 0x05304022, punpklo) // punpklo p2.h,p1.b
+FORM(152, punpkhi, 0x05314022, punpkhi) // punpkhi p2.h,p1.b
+FORM(153, pnext_b, 0x2519c402, pnext, 8) // pnext p2.b,p0,p2.b
+FORM(154, cntp_b, 0x2520802e, cntp, 8) // cntp x14,p0,p1.b
+FORM(155, incp_b, 0x252c882e, incp, 8) // incp x14,p1.b
+FORM(156, ptrue_vl7_b, 0x2518e0e2, ptrue, 8, vl7) // ptrue p2.b,vl7
+FORM(157, ptrue_mul3_b, 0x2518e3c2, ptrue, 8, mul3) // ptrue p2.b,mul3
+FORM(158, pnext_h, 0x2559c402, pnext, 16) // pnext p2.h,p0,p2.h
+FORM(159, cntp_h, 0x2560802e, cntp, 16) // cntp x14,p0,p1.h
+FORM(160, incp_h, 0x256c882e, incp, 16) // incp x14,p1.h
+FORM(161, ptrue_vl7_h, 0x2558e0e2, ptrue, 16, vl7) // ptrue p2.h,vl7
+FORM(162, ptrue_mul3_h, 0x2558e3c2, ptrue, 16, mul3) // ptrue p2.h,mul3
+FORM(163, pnext_s, 0x2599c402, pnext, 32) // pnext p2.s,p0,p2.s
+FORM(164, cntp_s, 0x25a0802e, cntp, 32) // cntp x14,p0,p1.s
+FORM(165, incp_s, 0x25ac882e, incp, 32) // incp x14,p1.s
+FORM(166, ptrue_vl7_s, 0x2598e0e2, ptrue, 32, vl7) // ptrue p2.s,vl7
+FORM(167, ptrue_mul3_s, 0x2598e3c2, ptrue, 32, mul3) // ptrue p2.s,mul3
+FORM(168, pnext_d, 0x25d9c402, pnext, 64) // pnext p2.d,p0,p2.d
+FORM(169, cntp_d, 0x25e0802e, cntp, 64) // cntp x14,p0,p1.d
+FORM(170, incp_d, 0x25ec882e, incp, 64) // incp x14,p1.d
+FORM(171, ptrue_vl7_d, 0x25d8e0e2, ptrue, 64, vl7) // ptrue p2.d,vl7
+FORM(172, ptrue_mul3_d, 0x25d8e3c2, ptrue, 64, mul3) // ptrue p2.d,mul3
+FORM(173, lasta_x, 0x05e0a04e, lasta, 64, scalar) // lasta x14,p0,z2.d
+FORM(174, lastb_x, 0x05e1a04e, lastb, 64, scalar) // lastb x14,p0,z2.d
+FORM(175, clasta_x, 0x05f0a04e, clasta, 64, scalar) // clasta x14,p0,x14,z2.d
+FORM(176, clastb_x, 0x05f1a04e, clastb, 64, scalar) // clastb x14,p0,x14,z2.d
+FORM(177, clasta_z_b, 0x05288062, clasta, 8, vector) // clasta z2.b,p0,z2.b,z3.b
+FORM(178, clastb_z_b, 0x05298062, clastb, 8, vector) // clastb z2.b,p0,z2.b,z3.b
+FORM(179, clasta_z_s, 0x05a88062, clasta, 32, vector) // clasta z2.s,p0,z2.s,z3.s
+FORM(180, clastb_z_s, 0x05a98062, clastb, 32, vector) // clastb z2.s,p0,z2.s,z3.s
+FORM(181, whilelo, 0x252f1dc2, whilelo, 8, 64) // whilelo p2.b,x14,x15
+FORM(182, whilelt, 0x256f15c2, whilelt, 16, 64) // whilelt p2.h,x14,x15
+FORM(183, whilele, 0x25af05d2, whilele, 32, 32) // whilele p2.s,w14,w15
+FORM(184, whilels, 0x25ef0dd2, whilels, 64, 32) // whilels p2.d,w14,w15
+FORM(185, cmpeq, 0x2403a042, cmpeq, 8) // cmpeq p2.b,p0/z,z2.b,z3.b
+FORM(186, cmpgt, 0x24438052, cmpgt, 16) // cmpgt p2.h,p0/z,z2.h,z3.h
+FORM(187, cmphi, 0x24830052, cmphi, 32) // cmphi p2.s,p0/z,z2.s,z3.s
+FORM(188, select_b, 0x0523c044, sel, 8) // sel z4.b,p0,z2.b,z3.b
+FORM(189, cpy_m_b, 0x05105f24, cpy, 8, m) // cpy z4.b,p0/m,#-7
+FORM(190, cpy_z_b, 0x05101f24, cpy, 8, z) // cpy z4.b,p0/z,#-7
+FORM(191, select_h, 0x0563c044, sel, 16) // sel z4.h,p0,z2.h,z3.h
+FORM(192, cpy_m_h, 0x05505f24, cpy, 16, m) // cpy z4.h,p0/m,#-7
+FORM(193, cpy_z_h, 0x05501f24, cpy, 16, z) // cpy z4.h,p0/z,#-7
+FORM(194, select_s, 0x05a3c044, sel, 32) // sel z4.s,p0,z2.s,z3.s
+FORM(195, cpy_m_s, 0x05905f24, cpy, 32, m) // cpy z4.s,p0/m,#-7
+FORM(196, cpy_z_s, 0x05901f24, cpy, 32, z) // cpy z4.s,p0/z,#-7
+FORM(197, select_d, 0x05e3c044, sel, 64) // sel z4.d,p0,z2.d,z3.d
+FORM(198, cpy_m_d, 0x05d05f24, cpy, 64, m) // cpy z4.d,p0/m,#-7
+FORM(199, cpy_z_d, 0x05d01f24, cpy, 64, z) // cpy z4.d,p0/z,#-7
+FORM(200, merge_add, 0x04000064, add, 8) // add z4.b,p0/m,z4.b,z3.b
+FORM(201, merge_sub, 0x04410064, sub, 16) // sub z4.h,p0/m,z4.h,z3.h
+FORM(202, merge_eor, 0x04990064, eor, 32) // eor z4.s,p0/m,z4.s,z3.s
+FORM(203, merge_smax, 0x04c80064, smax, 64) // smax z4.d,p0/m,z4.d,z3.d
+FORM(204, merge_umin, 0x048b0064, umin, 32) // umin z4.s,p0/m,z4.s,z3.s
+FORM(205, saddlb, 0x45430044, saddlb, 16) // saddlb z4.h,z2.b,z3.b
+FORM(206, saddlt, 0x45430444, saddlt, 16) // saddlt z4.h,z2.b,z3.b
+FORM(207, usublb, 0x45831844, usublb, 32) // usublb z4.s,z2.h,z3.h
+FORM(208, usublt, 0x45831c44, usublt, 32) // usublt z4.s,z2.h,z3.h
+FORM(209, saddwb, 0x45c34044, saddwb, 64) // saddwb z4.d,z2.d,z3.s
+FORM(210, saddwt, 0x45c34444, saddwt, 64) // saddwt z4.d,z2.d,z3.s
+FORM(211, sqxtnb, 0x45284044, sqxtnb, 8) // sqxtnb z4.b,z2.h
+FORM(212, sqxtnt, 0x45284444, sqxtnt, 8) // sqxtnt z4.b,z2.h
+FORM(213, uqxtnb, 0x45304844, uqxtnb, 16) // uqxtnb z4.h,z2.s
+FORM(214, uqxtnt, 0x45304c44, uqxtnt, 16) // uqxtnt z4.h,z2.s
+FORM(215, sqxtunb, 0x45605044, sqxtunb, 32) // sqxtunb z4.s,z2.d
+FORM(216, sqxtunt, 0x45605444, sqxtunt, 32) // sqxtunt z4.s,z2.d
+FORM(217, rshrnb, 0x452d1844, rshrnb, 8) // rshrnb z4.b,z2.h,#3
+FORM(218, rshrnt, 0x452d1c44, rshrnt, 8) // rshrnt z4.b,z2.h,#3

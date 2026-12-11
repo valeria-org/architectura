@@ -138,12 +138,13 @@ def checked(native_call, model):
     return check.checked_state(native_call, model, forms, expected, "group")
 
 
-def replay_capture(path):
+def replay_capture(path, operation="group"):
     """Open a zlib-compressed M5 capture keyed by the SHA-256 of each native input."""
     data = zlib.decompress(path.read_bytes())
     header = struct.Struct("<8sQQI")
     magic, svcr, n, count = header.unpack_from(data)
-    if magic != b"SMEGRP1\0" or svcr or n not in range(16, 257, 16):
+    expected_magic = {"group": b"SMEGRP1\0", "pred": b"SVEPRED1"}[operation]
+    if magic != expected_magic or svcr or n not in range(16, 257, 16):
         raise ValueError("invalid SME capture header")
     item = struct.Struct("<32siI")
     pos = header.size
@@ -161,7 +162,7 @@ def replay_capture(path):
     def call(extra, frame):
         if extra == ["info"]:
             return struct.pack("<2Q", svcr, n)
-        if extra != ["group"]:
+        if extra != [operation]:
             raise ValueError(f"unknown capture operation {extra}")
         status, output = records[hashlib.sha256(frame).digest()]
         if status:

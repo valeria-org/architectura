@@ -142,14 +142,16 @@ def checked(native_call, model, selected=None, cases=None):
             "forms": results}
 
 
-def checked_state(native_call, model, forms, expected, capture):
+def checked_state(native_call, model, forms, expected, capture,
+                  cases=((11, "all"), (29, "inactive"), (37, "alternating"), (73, "random")),
+                  make_frame=frame):
     initial, n = struct.unpack("<2Q", native_call(["info"], b""))
     assert initial == 0 and n in range(16, 257, 16)
     report = {"utc": datetime.now(timezone.utc).isoformat(), "svl_bytes": n, "forms": {}}
     for id_, name, word, config in forms():
         rows = report["forms"][name] = []
-        for seed, mode in ((11, "all"), (29, "inactive"), (37, "alternating"), (73, "random")):
-            parts = frame(n, seed, mode)
+        for seed, mode in cases:
+            parts = make_frame(n, seed, mode)
             data = b"".join(parts)
             row = {"seed": seed, "predicate": mode, "word": f"{word:08x}"}
             rows.append(row)

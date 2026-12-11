@@ -68,6 +68,7 @@ fn main() {
                 .unwrap())
     });
     let group = matches!(&args[2..], [mode] if mode == "group");
+    let pred = matches!(&args[2..], [mode] if mode == "pred");
     let permissions = if group { 2 | 16 } else { 2 }; // SME; group probes also access ZT0.
     let bindings =
         guest::Bindings::configured(128, (n * 8) as u16, feature_mask, permissions, None).unwrap();
@@ -76,7 +77,7 @@ fn main() {
     const BASE: u64 = 0x8000;
     let fp = match &args[2..] {
         [] => false,
-        [_] if memory || group => false,
+        [_] if memory || group || pred => false,
         [fpcr, fpsr] => {
             for (reg, value) in [(regmap::REG_FPCR, fpcr), (regmap::REG_FPSR, fpsr)] {
                 let value = u32::from_str_radix(value, 16).unwrap();
@@ -97,6 +98,34 @@ fn main() {
         set(&mut env, regmap::za_row(r as u32), data);
     }
     let offset = n * n;
+    let flags = [regmap::N, regmap::Z, regmap::C, regmap::V];
+    if pred {
+        for i in 8..32 {
+            let row = i as usize % 16;
+            set(
+                &mut env,
+                regmap::scalable_vector(i),
+                &input[row * n..(row + 1) * n],
+            );
+        }
+        for i in 2..16 {
+            let start = i as usize * (n / 8);
+            set(&mut env, regmap::predicate(i), &input[start..start + n / 8]);
+        }
+        for (reg, start) in [(14, offset), (15, offset + n)] {
+            set(&mut env, regmap::gpr(reg, 64), &input[start..start + 8]);
+            set(&mut env, regmap::gpr(reg, 32), &input[start..start + 4]);
+        }
+        let nzcv = u32::from_le_bytes(input[offset + 8..offset + 12].try_into().unwrap());
+        for (i, flag) in flags.iter().enumerate() {
+            set(
+                &mut env,
+                regmap::flag(*flag),
+                &[((nzcv >> (31 - i)) & 1) as u8],
+            );
+        }
+        set(&mut env, regmap::REG_FPSR, &[0]);
+    }
     if group {
         set(&mut env, regmap::REG_ZT0, &input[..64]);
         set(&mut env, regmap::gpr(12, 32), &59_u32.to_le_bytes());
@@ -185,15 +214,37 @@ fn main() {
             output.push(env.memory_byte(AddrSpace::Data, &address).unwrap());
         }
     }
-    if group {
-        for i in 0..8 {
+    if group || pred {
+        for i in 0..if pred { 32 } else { 8 } {
             let z = env.register(regmap::scalable_vector(i)).unwrap();
             for &limb in &z.limbs()[..n / 8] {
                 output.extend(limb.to_le_bytes());
             }
         }
+    }
+    if group {
         for &limb in env.register(regmap::REG_ZT0).unwrap().limbs() {
             output.extend(limb.to_le_bytes());
+        }
+    }
+    if pred {
+        for i in 0..16 {
+            let p = env.register(regmap::predicate(i)).unwrap();
+            let mut raw = Vec::new();
+            for &limb in p.limbs() {
+                raw.extend(limb.to_le_bytes());
+            }
+            output.extend(&raw[..n / 8]);
+        }
+        let nzcv = flags.iter().enumerate().fold(0, |acc, (i, flag)| {
+            acc | (env.register(regmap::flag(*flag)).unwrap().low_u64() << (31 - i))
+        });
+        for word in [
+            env.register(regmap::gpr(14, 64)).unwrap().low_u64(),
+            nzcv,
+            env.register(regmap::REG_FPSR).unwrap().low_u64(),
+        ] {
+            output.extend(word.to_le_bytes());
         }
     }
     std::io::stdout().write_all(&output).unwrap();
