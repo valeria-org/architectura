@@ -501,7 +501,7 @@ fn packed(values: &[u64], elem_bits: u16) -> BitVector {
 fn execute(
     mnemonic: &str,
     program: &'static SemProgram,
-    insn: &NeonInsn,
+    insn: &impl InsnView,
     registers: &[(RegisterDesc, BitVector)],
 ) -> ConcreteEnvironment {
     let mut environment = ConcreteEnvironment::new();
@@ -538,6 +538,53 @@ fn execute(
         execution.completion
     );
     environment
+}
+
+#[test]
+fn reductions_and_sha1h_clear_the_scalar_destinations_q_parent() {
+    let low = 0xff06_0504_0302_0180u64;
+    let high = 0xffff_ffff_0000_0002u64;
+    let widened_sum = i64::from(low as i32) + i64::from((low >> 32) as i32) + 2 - 1;
+    let registers = [
+        (
+            vector(0, 128),
+            BitVector::from_limbs(128, &[u64::MAX; 2]).unwrap(),
+        ),
+        (
+            vector(1, 128),
+            BitVector::from_limbs(128, &[low, high]).unwrap(),
+        ),
+        (vector(1, 64), BitVector::from_u64(low, 64).unwrap()),
+        (
+            vector(1, 32),
+            BitVector::from_u64(low as u32 as u64, 32).unwrap(),
+        ),
+    ];
+    for (name, program, word, expected) in [
+        ("ADDV", &programs::ADDV, 0x0e31_b820_u32, 0x94),
+        ("SMAXV", &programs::SMAXV, 0x0e30_a820, 6),
+        ("SMINV", &programs::SMINV, 0x0e31_a820, 0x80),
+        ("UMAXV", &programs::UMAXV, 0x2e30_a820, 0xff),
+        ("UMINV", &programs::UMINV, 0x2e31_a820, 1),
+        ("UADDLV", &programs::UADDLV, 0x2e30_3820, 0x194),
+        ("SADDLV", &programs::SADDLV, 0x4eb0_3820, widened_sum as u64),
+        (
+            "SHA1H",
+            &programs::SHA1H,
+            0x5e28_0820,
+            u64::from((low as u32).rotate_left(30)),
+        ),
+    ] {
+        let bytes = word.to_le_bytes();
+        let decoded = farm64::Decoder::new(&bytes, 0x1000, farm64::DecoderOptions::NONE).decode();
+        let insn = architectura::arm64::decode::FarmInsn::try_from(decoded).unwrap();
+        let env = execute(name, program, &insn, &registers);
+        assert_eq!(
+            env.register(vector(0, 128)).unwrap().limbs(),
+            [expected, 0],
+            "{name}"
+        );
+    }
 }
 
 fn binary_insn(dst: RegisterDesc, a: RegisterDesc, b: RegisterDesc) -> NeonInsn {
