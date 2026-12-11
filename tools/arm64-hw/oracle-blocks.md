@@ -7,7 +7,9 @@ The two gzip files in the HORS backup contain 13,213,696 native observations rep
 | `public-smoke.json.gz` | 2,463 | `310000000000–310000000fff` | `16d20efa820d3892bae8734b9e9acd3063862e55ee9569155d3c8c62c41deacd` |
 | `full-fp.json.gz` | 763 | `320000000000–320000000fff` | `55040a3aa8a06d3f57ecb2a791a0bd3c3449a37b3777dd1743625cb3e5911ff0` |
 
-The public catalog uses the baseline FP profile. The M5 Pro FP-control profile sweep covers 755 floating-point forms and eight integer bitfield controls. Both runs used Apple M5 Pro hardware, macOS 27.0 build 26A425, and the same native worker, SHA-256 `b8b6121c07ce4dc8a3045b45fbf87627a4d6307515c2b9eee87fc44ae5443337`. Form names can occur in both profiles.
+The public catalog uses the baseline FP profile. All 763 words in the M5 Pro FP-control profile sweep also appear in the baseline. This second profile covers 755 floating-point forms and eight integer bitfield controls at a different seed range. Both runs used Apple M5 Pro hardware, macOS 27.0 build 26A425, and the same native worker, SHA-256 `b8b6121c07ce4dc8a3045b45fbf87627a4d6307515c2b9eee87fc44ae5443337`.
+
+The initial replay on HORS matched every input block, output block and witness. The Windows model worker had SHA-256 `1fc9dc0622966e69d606976e04ce9f7ad9a255564eb754369b94c22c3a4f0a04`. The two reports sit beside the hardware files as `public-smoke-replay.json.gz` (9,852 matching blocks) and `full-fp-replay.json.gz` (3,052 matching blocks).
 
 ## Run on HORS
 
