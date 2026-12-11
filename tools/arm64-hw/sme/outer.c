@@ -37,9 +37,10 @@ int main(int argc, char **argv) {
     uint64_t mode[13] = {0}, form, fp[10];
     sme_info(mode);
     if (argc == 2 && argv[1][0] == 'i') return !transfer(1, mode, 16);
-    int measure_fp = argc == 2 && argv[1][0] == 'f';
+    int measure_convert = argc == 2 && argv[1][0] == 'c';
+    int measure_fp = measure_convert || (argc == 2 && argv[1][0] == 'f');
     int measure_memory = argc == 2 && argv[1][0] == 'm';
-    int measure_group = argc == 2 && argv[1][0] == 'g';
+    int measure_group = measure_convert || (argc == 2 && argv[1][0] == 'g');
     int measure_pred = argc == 2 && argv[1][0] == 'p';
     mode[12] = measure_group + 2*measure_pred;
     uint8_t *a = arena + 32;

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 import check
+import convert
 import fp
 import group
 import predicate
@@ -52,6 +53,16 @@ class MatrixOracleTest(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<f", want, 60*64)[0], 4096 + 3*11)
             self.assertEqual(struct.unpack_from("<f", want, 61*64)[0], 4096 + 20*11)
             self.assertEqual(struct.unpack_from("<f", want, 60*64+16)[0], 4096 + 17*25)
+
+    def test_float_group_convert_neighbors_and_flags(self):
+        # 1+2^-11 and 1+3*2^-11 are midpoints above even/odd FP16 words.
+        self.assertEqual(convert.narrow(0x3f801000, False, 0), (0x3c00, 0x10))
+        self.assertEqual(convert.narrow(0x3f803000, False, 0), (0x3c02, 0x10))
+        # Rounding binary32 maximum to BF16 only overflows in outward modes.
+        self.assertEqual(convert.narrow(0x7f7fffff, True, 0), (0x7f80, 0x14))
+        self.assertEqual(convert.narrow(0x7f7fffff, True, 3), (0x7f7f, 0x10))
+        # A negative half-way tie at zero rounds away under round-minus.
+        self.assertEqual(convert.narrow(0xb3000000, False, 2), (0x8001, 0x18))
 
     def test_vertical_slice_zeroes_inactive_load_and_preserves_inactive_store(self):
         n = 16
@@ -112,7 +123,7 @@ class MatrixOracleTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("llvm-mc"), "requires llvm-mc")
     def test_fixed_words_match_assembler(self):
         lines = []
-        for filename in ("outer.def", "dot.def", "fp.def", "slice.def", "group.def", "predicate.def", "multiply.def", "fp_multiply.def"):
+        for filename in ("outer.def", "dot.def", "fp.def", "slice.def", "group.def", "predicate.def", "multiply.def", "fp_multiply.def", "convert.def"):
             lines.extend(line for line in Path(__file__).with_name(filename).read_text().splitlines()
                          if line.startswith("FORM("))
         source = "\n".join(line.split("//", 1)[1] for line in lines)
@@ -122,7 +133,7 @@ class MatrixOracleTest(unittest.TestCase):
         enc = re.findall(r"encoding: \[([^\]]+)\]", proc.stdout)
         assembled = [int.from_bytes(bytes(int(b, 16) for b in e.split(",")), "little") for e in enc]
         catalog = (*check.forms(), *fp.forms(), *slice.forms(), *group.forms(), *predicate.forms(),
-                   *group.forms("multiply.def"), *fp.forms("fp_multiply.def"))
+                   *group.forms("multiply.def"), *fp.forms("fp_multiply.def"), *group.forms("convert.def"))
         self.assertEqual(assembled, [word for _, _, word, *_ in catalog])
         self.assertEqual(len({id_ for id_, *_ in catalog}), len(catalog))
 

@@ -1,0 +1,7 @@
+// ID, name, word, format, widen, interleaved, first destination. Sources start at Z2.
+FORM(235, fcvt_pack_h,    0xc120e042, half, 0, 0, 2) // fcvt z2.h,{z2.s-z3.s}
+FORM(236, fcvtn_zip_h,    0xc120e064, half, 0, 1, 4) // fcvtn z4.h,{z2.s-z3.s}
+FORM(237, bfcvt_pack_h,   0xc160e043, bf16, 0, 0, 3) // bfcvt z3.h,{z2.s-z3.s}
+FORM(238, bfcvtn_zip_h,   0xc160e065, bf16, 0, 1, 5) // bfcvtn z5.h,{z2.s-z3.s}
+FORM(239, fcvt_unpack_s,  0xc1a0e042, half, 1, 0, 2) // fcvt {z2.s-z3.s},z2.h
+FORM(240, fcvtl_unzip_s,  0xc1a0e045, half, 1, 1, 4) // fcvtl {z4.s-z5.s},z2.h

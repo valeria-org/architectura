@@ -90,6 +90,7 @@ _sme_outer:
 #include "group.def"
 #include "multiply.def"
 #include "fp_multiply.def"
+#include "convert.def"
 #undef FORM
     .macro TRY_PREDICATE id, word
     cmp x0, #\id

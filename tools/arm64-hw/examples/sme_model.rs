@@ -73,15 +73,17 @@ fn execute(args: &[String], input: &[u8]) -> Vec<u8> {
                 .position(|f| f == feature)
                 .unwrap())
     });
-    let group = matches!(&args[2..], [mode] if mode == "group");
+    let convert = matches!(&args[2..], [mode, _, _] if mode == "convert");
+    let group = convert || matches!(&args[2..], [mode] if mode == "group");
     let pred = matches!(&args[2..], [mode] if mode == "pred");
-    let permissions = if group { 2 | 16 } else { 2 }; // SME; group probes also access ZT0.
+    // The FP conversion effects binding also checks ordinary SIMD/FP access.
+    let permissions = 2 | if group { 16 } else { 0 } | if convert { 4 } else { 0 };
     let bindings =
         guest::Bindings::configured(128, (n * 8) as u16, feature_mask, permissions, None).unwrap();
     let mut env = ConcreteEnvironment::new().with_arm64_bindings(bindings);
     let memory = matches!(&args[2..], [mode] if mode == "mem");
     const BASE: u64 = 0x8000;
-    let fp = match &args[2..] {
+    let fp = match &args[if convert { 3 } else { 2 }..] {
         [] => false,
         [_] if memory || group || pred => false,
         [fpcr, fpsr] => {
