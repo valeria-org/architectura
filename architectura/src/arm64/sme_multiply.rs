@@ -295,7 +295,8 @@ fn smlall_broadcasts_one_indexed_byte_per_128_bit_segment() {
     )
     .unwrap();
     let initial = BitVector::from_limbs(2048, &[u64::MAX; 4]).unwrap();
-    for row in 0..32 {
+    // The reference emitter's indexed register access reads the entire ZA bank.
+    for row in 0..256 {
         env.set_register(regmap::za_row(row), initial.clone())
             .unwrap();
     }
