@@ -253,3 +253,87 @@ pub fn prototype_for(name: &str) -> Option<&'static SemProgram> {
         _ => return None,
     })
 }
+
+#[cfg(all(test, feature = "arm64-guest"))]
+#[test]
+fn smlall_broadcasts_one_indexed_byte_per_128_bit_segment() {
+    use crate::arm64::{
+        self, decode, guest::Bindings, regmap, A64, ARM64_MANIFEST, ARM64_SEMANTICS,
+    };
+    use crate::reference::{
+        BitVector, ConcreteEnvironment, ReferenceCompletion, ReferenceEmitter,
+        ReferenceEmitterConfig,
+    };
+    use architectura_core::{BinaryMode, ControlTransferKind, LiftCtx, NoState};
+
+    // SMLALL ZA.S[W8,12:15], Z2.B, Z3.B[15], with two active 128-bit segments.
+    let bytes = 0xc103_9c43_u32.to_le_bytes();
+    let raw = farm64::Decoder::new(&bytes, 0x1000, farm64::DecoderOptions::NONE).decode();
+    let insn = decode::FarmInsn::try_from(raw).unwrap();
+    let entry = &ARM64_SEMANTICS[usize::from(decode::sem_index(&raw).unwrap().get())];
+    let features = (1 << 1) | (1 << 4); // SME and SME2.
+    let bindings = Bindings::configured(128, 256, features, 1 << 1, None).unwrap();
+    let mut env = ConcreteEnvironment::new().with_arm64_bindings(bindings);
+    for (reg, value) in [
+        (regmap::REG_STREAMING, 1),
+        (regmap::REG_ZA_ENABLED, 1),
+        (regmap::gpr(8, 32), 61),
+    ] {
+        env.set_register(reg, BitVector::from_u64(value, reg.bits).unwrap())
+            .unwrap();
+    }
+
+    // Every Z2 byte is -1. Only byte 15 in each segment of Z3 is nonzero.
+    let src = regmap::scalable_vector(2);
+    env.set_register(src, BitVector::ones(src.bits).unwrap())
+        .unwrap();
+    let indexed = regmap::scalable_vector(3);
+    let lanes = [0, 0xff00_0000_0000_0000, 0, 0x8000_0000_0000_0000];
+    env.set_register(
+        indexed,
+        BitVector::from_limbs(indexed.bits, &lanes).unwrap(),
+    )
+    .unwrap();
+    let initial = BitVector::from_limbs(2048, &[u64::MAX; 4]).unwrap();
+    for row in 0..32 {
+        env.set_register(regmap::za_row(row), initial.clone())
+            .unwrap();
+    }
+
+    let mut emitter = ReferenceEmitter::new(&mut env, ReferenceEmitterConfig::default());
+    let run = arm64::lift_checked(
+        &mut LiftCtx {
+            emitter: &mut emitter,
+            arch: &ARM64_MANIFEST,
+            mode: A64,
+            profile: arm64::profile_of(A64).unwrap(),
+            insn_va: 0x1000,
+            next_va: 0x1004,
+            image: None,
+            binary_mode: BinaryMode::Image,
+            arch_state: &mut NoState,
+        },
+        &insn,
+        entry,
+    );
+    let completion = emitter.finish_vm(run).completion.unwrap();
+    assert!(
+        matches!(completion, ReferenceCompletion::Control(flow) if flow.kind() == ControlTransferKind::Fallthrough)
+    );
+
+    // Rows 8..12 accumulate -1 + (-1)*(-1) or -1 + (-1)*(-128) in every S lane.
+    let pair = (127_u64 << 32) | 127;
+    let updated = BitVector::from_limbs(2048, &[0, 0, pair, pair]).unwrap();
+    for row in 0..32 {
+        let expected = if (8..12).contains(&row) {
+            &updated
+        } else {
+            &initial
+        };
+        assert_eq!(
+            env.register(regmap::za_row(row)),
+            Some(expected),
+            "ZA row {row}"
+        );
+    }
+}
