@@ -1,0 +1,347 @@
+// Additional user-mode A64 integer and flag forms. The trailing assembly reproduces each word.
+// llvm-mc -triple=aarch64 -mattr=+flagm,+altnzcv -show-encoding
+
+// FlagM, FlagM2 and NZCV register transfers.
+OP(cfinv, 0xd500401f) // cfinv
+OP(axflag, 0xd500405f) // axflag
+OP(xaflag, 0xd500403f) // xaflag
+OP(setf8, 0x3a00082d) // setf8 w1
+OP(setf16, 0x3a00482d) // setf16 w1
+OP(mrs_nzcv, 0xd53b4200) // mrs x0, nzcv
+OP(msr_nzcv, 0xd51b4201) // msr nzcv, x1
+OP(rmif_r0_m0, 0xba000420) // rmif x1, #0, #0
+OP(rmif_r0_m1, 0xba000421) // rmif x1, #0, #1
+OP(rmif_r0_m2, 0xba000422) // rmif x1, #0, #2
+OP(rmif_r0_m3, 0xba000423) // rmif x1, #0, #3
+OP(rmif_r0_m4, 0xba000424) // rmif x1, #0, #4
+OP(rmif_r0_m5, 0xba000425) // rmif x1, #0, #5
+OP(rmif_r0_m6, 0xba000426) // rmif x1, #0, #6
+OP(rmif_r0_m7, 0xba000427) // rmif x1, #0, #7
+OP(rmif_r0_m8, 0xba000428) // rmif x1, #0, #8
+OP(rmif_r0_m9, 0xba000429) // rmif x1, #0, #9
+OP(rmif_r0_m10, 0xba00042a) // rmif x1, #0, #10
+OP(rmif_r0_m11, 0xba00042b) // rmif x1, #0, #11
+OP(rmif_r0_m12, 0xba00042c) // rmif x1, #0, #12
+OP(rmif_r0_m13, 0xba00042d) // rmif x1, #0, #13
+OP(rmif_r0_m14, 0xba00042e) // rmif x1, #0, #14
+OP(rmif_r0_m15, 0xba00042f) // rmif x1, #0, #15
+OP(rmif_r13_m5, 0xba068425) // rmif x1, #13, #5
+OP(rmif_r13_m10, 0xba06842a) // rmif x1, #13, #10
+OP(rmif_r13_m15, 0xba06842f) // rmif x1, #13, #15
+OP(rmif_r63_m1, 0xba1f8421) // rmif x1, #63, #1
+OP(rmif_r63_m7, 0xba1f8427) // rmif x1, #63, #7
+OP(rmif_r63_m8, 0xba1f8428) // rmif x1, #63, #8
+OP(rmif_r63_m15, 0xba1f842f) // rmif x1, #63, #15
+
+// Conditional selects across all A64 condition encodings.
+OP(csel_ne_w, 0x1a821020) // csel w0, w1, w2, ne
+OP(csel_lo_w, 0x1a823020) // csel w0, w1, w2, lo
+OP(csel_mi_w, 0x1a824020) // csel w0, w1, w2, mi
+OP(csel_pl_w, 0x1a825020) // csel w0, w1, w2, pl
+OP(csel_vs_w, 0x1a826020) // csel w0, w1, w2, vs
+OP(csel_vc_w, 0x1a827020) // csel w0, w1, w2, vc
+OP(csel_ls_w, 0x1a829020) // csel w0, w1, w2, ls
+OP(csel_ge_w, 0x1a82a020) // csel w0, w1, w2, ge
+OP(csel_gt_w, 0x1a82c020) // csel w0, w1, w2, gt
+OP(csel_le_w, 0x1a82d020) // csel w0, w1, w2, le
+OP(csel_al_w, 0x1a82e020) // csel w0, w1, w2, al
+OP(csel_nv_w, 0x1a82f020) // csel w0, w1, w2, nv
+OP(csel_ne_x, 0x9a821020) // csel x0, x1, x2, ne
+OP(csel_lo_x, 0x9a823020) // csel x0, x1, x2, lo
+OP(csel_mi_x, 0x9a824020) // csel x0, x1, x2, mi
+OP(csel_pl_x, 0x9a825020) // csel x0, x1, x2, pl
+OP(csel_vs_x, 0x9a826020) // csel x0, x1, x2, vs
+OP(csel_vc_x, 0x9a827020) // csel x0, x1, x2, vc
+OP(csel_ls_x, 0x9a829020) // csel x0, x1, x2, ls
+OP(csel_ge_x, 0x9a82a020) // csel x0, x1, x2, ge
+OP(csel_gt_x, 0x9a82c020) // csel x0, x1, x2, gt
+OP(csel_le_x, 0x9a82d020) // csel x0, x1, x2, le
+OP(csel_al_x, 0x9a82e020) // csel x0, x1, x2, al
+OP(csel_nv_x, 0x9a82f020) // csel x0, x1, x2, nv
+
+// Conditional compares with immediate operands and contrasting fallback flags.
+OP(ccmp_imm0_eq_w, 0x7a400820) // ccmp w1, #0, #0, eq
+OP(ccmn_imm0_eq_x, 0xba400820) // ccmn x1, #0, #0, eq
+OP(ccmp_imm1_ne_w, 0x7a411825) // ccmp w1, #1, #5, ne
+OP(ccmn_imm1_ne_x, 0xba411825) // ccmn x1, #1, #5, ne
+OP(ccmp_imm15_hs_w, 0x7a4f282a) // ccmp w1, #15, #10, hs
+OP(ccmn_imm15_hs_x, 0xba4f282a) // ccmn x1, #15, #10, hs
+OP(ccmp_imm31_lo_w, 0x7a5f382f) // ccmp w1, #31, #15, lo
+OP(ccmn_imm31_lo_x, 0xba5f382f) // ccmn x1, #31, #15, lo
+OP(ccmp_imm0_mi_w, 0x7a404825) // ccmp w1, #0, #5, mi
+OP(ccmn_imm0_mi_x, 0xba404825) // ccmn x1, #0, #5, mi
+OP(ccmp_imm1_pl_w, 0x7a41582a) // ccmp w1, #1, #10, pl
+OP(ccmn_imm1_pl_x, 0xba41582a) // ccmn x1, #1, #10, pl
+OP(ccmp_imm15_vs_w, 0x7a4f682f) // ccmp w1, #15, #15, vs
+OP(ccmn_imm15_vs_x, 0xba4f682f) // ccmn x1, #15, #15, vs
+OP(ccmp_imm31_vc_w, 0x7a5f7820) // ccmp w1, #31, #0, vc
+OP(ccmn_imm31_vc_x, 0xba5f7820) // ccmn x1, #31, #0, vc
+OP(ccmp_imm0_hi_w, 0x7a40882a) // ccmp w1, #0, #10, hi
+OP(ccmn_imm0_hi_x, 0xba40882a) // ccmn x1, #0, #10, hi
+OP(ccmp_imm1_ls_w, 0x7a41982f) // ccmp w1, #1, #15, ls
+OP(ccmn_imm1_ls_x, 0xba41982f) // ccmn x1, #1, #15, ls
+OP(ccmp_imm15_ge_w, 0x7a4fa820) // ccmp w1, #15, #0, ge
+OP(ccmn_imm15_ge_x, 0xba4fa820) // ccmn x1, #15, #0, ge
+OP(ccmp_imm31_lt_w, 0x7a5fb825) // ccmp w1, #31, #5, lt
+OP(ccmn_imm31_lt_x, 0xba5fb825) // ccmn x1, #31, #5, lt
+OP(ccmp_imm0_gt_w, 0x7a40c82f) // ccmp w1, #0, #15, gt
+OP(ccmn_imm0_gt_x, 0xba40c82f) // ccmn x1, #0, #15, gt
+OP(ccmp_imm1_le_w, 0x7a41d820) // ccmp w1, #1, #0, le
+OP(ccmn_imm1_le_x, 0xba41d820) // ccmn x1, #1, #0, le
+OP(ccmp_imm15_al_w, 0x7a4fe825) // ccmp w1, #15, #5, al
+OP(ccmn_imm15_al_x, 0xba4fe825) // ccmn x1, #15, #5, al
+OP(ccmp_imm31_nv_w, 0x7a5ff82a) // ccmp w1, #31, #10, nv
+OP(ccmn_imm31_nv_x, 0xba5ff82a) // ccmn x1, #31, #10, nv
+OP(ccmp_ls_fallback1_w, 0x7a409821) // ccmp w1, #0, #1, ls
+OP(ccmp_vs_fallback8_w, 0x7a5f6828) // ccmp w1, #31, #8, vs
+OP(ccmp_mi_fallback4_w, 0x7a4f4824) // ccmp w1, #15, #4, mi
+OP(ccmp_al_fallback2_w, 0x7a47e822) // ccmp w1, #7, #2, al
+OP(ccmn_ls_fallback1_w, 0x3a409821) // ccmn w1, #0, #1, ls
+OP(ccmn_vs_fallback8_w, 0x3a5f6828) // ccmn w1, #31, #8, vs
+OP(ccmn_mi_fallback4_w, 0x3a4f4824) // ccmn w1, #15, #4, mi
+OP(ccmn_al_fallback2_w, 0x3a47e822) // ccmn w1, #7, #2, al
+OP(ccmp_ls_fallback1_x, 0xfa409821) // ccmp x1, #0, #1, ls
+OP(ccmp_vs_fallback8_x, 0xfa5f6828) // ccmp x1, #31, #8, vs
+OP(ccmp_mi_fallback4_x, 0xfa4f4824) // ccmp x1, #15, #4, mi
+OP(ccmp_al_fallback2_x, 0xfa47e822) // ccmp x1, #7, #2, al
+OP(ccmn_ls_fallback1_x, 0xba409821) // ccmn x1, #0, #1, ls
+OP(ccmn_vs_fallback8_x, 0xba5f6828) // ccmn x1, #31, #8, vs
+OP(ccmn_mi_fallback4_x, 0xba4f4824) // ccmn x1, #15, #4, mi
+OP(ccmn_al_fallback2_x, 0xba47e822) // ccmn x1, #7, #2, al
+
+// Integer aliases, overlap and carry-in.
+OP(cset_eq_w, 0x1a9f17e0) // cset w0, eq
+OP(csetm_eq_w, 0x5a9f13e0) // csetm w0, eq
+OP(cinc_eq_w, 0x1a811420) // cinc w0, w1, eq
+OP(cinv_eq_w, 0x5a811020) // cinv w0, w1, eq
+OP(cneg_eq_w, 0x5a811420) // cneg w0, w1, eq
+OP(cset_ne_w, 0x1a9f07e0) // cset w0, ne
+OP(csetm_ne_w, 0x5a9f03e0) // csetm w0, ne
+OP(cinc_ne_w, 0x1a810420) // cinc w0, w1, ne
+OP(cinv_ne_w, 0x5a810020) // cinv w0, w1, ne
+OP(cneg_ne_w, 0x5a810420) // cneg w0, w1, ne
+OP(cset_vs_w, 0x1a9f77e0) // cset w0, vs
+OP(csetm_vs_w, 0x5a9f73e0) // csetm w0, vs
+OP(cinc_vs_w, 0x1a817420) // cinc w0, w1, vs
+OP(cinv_vs_w, 0x5a817020) // cinv w0, w1, vs
+OP(cneg_vs_w, 0x5a817420) // cneg w0, w1, vs
+OP(cset_le_w, 0x1a9fc7e0) // cset w0, le
+OP(csetm_le_w, 0x5a9fc3e0) // csetm w0, le
+OP(cinc_le_w, 0x1a81c420) // cinc w0, w1, le
+OP(cinv_le_w, 0x5a81c020) // cinv w0, w1, le
+OP(cneg_le_w, 0x5a81c420) // cneg w0, w1, le
+OP(ngc_w, 0x5a0103e0) // ngc w0, w1
+OP(ngcs_w, 0x7a0103e0) // ngcs w0, w1
+OP(cmp_asr31_w, 0x6b827c3f) // cmp w1, w2, asr #31
+OP(cmn_lsl31_w, 0x2b027c3f) // cmn w1, w2, lsl #31
+OP(tst_ror31_w, 0x6ac27c3f) // tst w1, w2, ror #31
+OP(cset_eq_x, 0x9a9f17e0) // cset x0, eq
+OP(csetm_eq_x, 0xda9f13e0) // csetm x0, eq
+OP(cinc_eq_x, 0x9a811420) // cinc x0, x1, eq
+OP(cinv_eq_x, 0xda811020) // cinv x0, x1, eq
+OP(cneg_eq_x, 0xda811420) // cneg x0, x1, eq
+OP(cset_ne_x, 0x9a9f07e0) // cset x0, ne
+OP(csetm_ne_x, 0xda9f03e0) // csetm x0, ne
+OP(cinc_ne_x, 0x9a810420) // cinc x0, x1, ne
+OP(cinv_ne_x, 0xda810020) // cinv x0, x1, ne
+OP(cneg_ne_x, 0xda810420) // cneg x0, x1, ne
+OP(cset_vs_x, 0x9a9f77e0) // cset x0, vs
+OP(csetm_vs_x, 0xda9f73e0) // csetm x0, vs
+OP(cinc_vs_x, 0x9a817420) // cinc x0, x1, vs
+OP(cinv_vs_x, 0xda817020) // cinv x0, x1, vs
+OP(cneg_vs_x, 0xda817420) // cneg x0, x1, vs
+OP(cset_le_x, 0x9a9fc7e0) // cset x0, le
+OP(csetm_le_x, 0xda9fc3e0) // csetm x0, le
+OP(cinc_le_x, 0x9a81c420) // cinc x0, x1, le
+OP(cinv_le_x, 0xda81c020) // cinv x0, x1, le
+OP(cneg_le_x, 0xda81c420) // cneg x0, x1, le
+OP(ngc_x, 0xda0103e0) // ngc x0, x1
+OP(ngcs_x, 0xfa0103e0) // ngcs x0, x1
+OP(cmp_asr63_x, 0xeb82fc3f) // cmp x1, x2, asr #63
+OP(cmn_lsl63_x, 0xab02fc3f) // cmn x1, x2, lsl #63
+OP(tst_ror63_x, 0xeac2fc3f) // tst x1, x2, ror #63
+
+// Integer bit fields, move-wide instructions and register-width edges.
+OP(bfi_31_1_w, 0x33010020) // bfi w0, w1, #31, #1
+OP(bfxil_1_31_w, 0x33017c20) // bfxil w0, w1, #1, #31
+OP(sbfx_31_1_w, 0x131f7c20) // sbfx w0, w1, #31, #1
+OP(ubfx_1_31_w, 0x53017c20) // ubfx w0, w1, #1, #31
+OP(sbfiz_1_31_w, 0x131f7820) // sbfiz w0, w1, #1, #31
+OP(ubfiz_31_1_w, 0x53010020) // ubfiz w0, w1, #31, #1
+OP(movk_lsl0_w, 0x72902fc0) // movk w0, #0x817e, lsl #0
+OP(movn_lsl0_w, 0x12902fc0) // movn w0, #0x817e, lsl #0
+OP(movz_lsl0_w, 0x52902fc0) // movz w0, #0x817e, lsl #0
+OP(movk_lsl16_w, 0x72b02fc0) // movk w0, #0x817e, lsl #16
+OP(movn_lsl16_w, 0x12b02fc0) // movn w0, #0x817e, lsl #16
+OP(movz_lsl16_w, 0x52b02fc0) // movz w0, #0x817e, lsl #16
+OP(neg_asr31_w, 0x4b817fe0) // neg w0, w1, asr #31
+OP(negs_asr31_w, 0x6b817fe0) // negs w0, w1, asr #31
+OP(mvn_asr31_w, 0x2aa17fe0) // mvn w0, w1, asr #31
+OP(cmp_uxtb1_w, 0x6b22043f) // cmp w1, w2, uxtb #1
+OP(cmp_sxth2_w, 0x6b22a83f) // cmp w1, w2, sxth #2
+OP(cmp_sxtw4_w, 0x6b22d03f) // cmp w1, w2, sxtw #4
+OP(cmn_uxtb1_w, 0x2b22043f) // cmn w1, w2, uxtb #1
+OP(cmn_sxth2_w, 0x2b22a83f) // cmn w1, w2, sxth #2
+OP(cmn_sxtw4_w, 0x2b22d03f) // cmn w1, w2, sxtw #4
+OP(lsr_imm31_w, 0x531f7c20) // lsr w0, w1, #31
+OP(ror_imm31_w, 0x13817c20) // ror w0, w1, #31
+OP(bfi_63_1_x, 0xb3410020) // bfi x0, x1, #63, #1
+OP(bfxil_1_63_x, 0xb341fc20) // bfxil x0, x1, #1, #63
+OP(sbfx_63_1_x, 0x937ffc20) // sbfx x0, x1, #63, #1
+OP(ubfx_1_63_x, 0xd341fc20) // ubfx x0, x1, #1, #63
+OP(sbfiz_1_63_x, 0x937ff820) // sbfiz x0, x1, #1, #63
+OP(ubfiz_63_1_x, 0xd3410020) // ubfiz x0, x1, #63, #1
+OP(movk_lsl0_x, 0xf2902fc0) // movk x0, #0x817e, lsl #0
+OP(movn_lsl0_x, 0x92902fc0) // movn x0, #0x817e, lsl #0
+OP(movz_lsl0_x, 0xd2902fc0) // movz x0, #0x817e, lsl #0
+OP(movk_lsl16_x, 0xf2b02fc0) // movk x0, #0x817e, lsl #16
+OP(movn_lsl16_x, 0x92b02fc0) // movn x0, #0x817e, lsl #16
+OP(movz_lsl16_x, 0xd2b02fc0) // movz x0, #0x817e, lsl #16
+OP(movk_lsl32_x, 0xf2d02fc0) // movk x0, #0x817e, lsl #32
+OP(movn_lsl32_x, 0x92d02fc0) // movn x0, #0x817e, lsl #32
+OP(movz_lsl32_x, 0xd2d02fc0) // movz x0, #0x817e, lsl #32
+OP(movk_lsl48_x, 0xf2f02fc0) // movk x0, #0x817e, lsl #48
+OP(movn_lsl48_x, 0x92f02fc0) // movn x0, #0x817e, lsl #48
+OP(movz_lsl48_x, 0xd2f02fc0) // movz x0, #0x817e, lsl #48
+OP(neg_asr63_x, 0xcb81ffe0) // neg x0, x1, asr #63
+OP(negs_asr63_x, 0xeb81ffe0) // negs x0, x1, asr #63
+OP(mvn_asr63_x, 0xaaa1ffe0) // mvn x0, x1, asr #63
+OP(cmp_uxtb1_x, 0xeb22043f) // cmp x1, w2, uxtb #1
+OP(cmp_sxth2_x, 0xeb22a83f) // cmp x1, w2, sxth #2
+OP(cmp_sxtw4_x, 0xeb22d03f) // cmp x1, w2, sxtw #4
+OP(cmn_uxtb1_x, 0xab22043f) // cmn x1, w2, uxtb #1
+OP(cmn_sxth2_x, 0xab22a83f) // cmn x1, w2, sxth #2
+OP(cmn_sxtw4_x, 0xab22d03f) // cmn x1, w2, sxtw #4
+OP(lsr_imm63_x, 0xd37ffc20) // lsr x0, x1, #63
+OP(ror_imm63_x, 0x93c1fc20) // ror x0, x1, #63
+OP(smnegl_w_to_x, 0x9b22fc20) // smnegl x0, w1, w2
+OP(umnegl_w_to_x, 0x9ba2fc20) // umnegl x0, w1, w2
+OP(smull_w_to_x, 0x9b227c20) // smull x0, w1, w2
+OP(umull_w_to_x, 0x9ba27c20) // umull x0, w1, w2
+OP(add_sxtb4_w, 0x0b229020) // add w0, w1, w2, sxtb #4
+OP(adds_sxth4_w, 0x2b22b020) // adds w0, w1, w2, sxth #4
+OP(sub_uxtb4_w, 0x4b221020) // sub w0, w1, w2, uxtb #4
+OP(subs_uxth4_w, 0x6b223020) // subs w0, w1, w2, uxth #4
+OP(add_sxtb4_x, 0x8b229020) // add x0, x1, w2, sxtb #4
+OP(adds_sxth4_x, 0xab22b020) // adds x0, x1, w2, sxth #4
+OP(sub_uxtb4_x, 0xcb221020) // sub x0, x1, w2, uxtb #4
+OP(subs_uxth4_x, 0xeb223020) // subs x0, x1, w2, uxth #4
+
+// Additional integer forms assembled with LLVM MC and FEAT_CSSC enabled.
+// FEAT_CSSC scalar count, absolute value, and signed or unsigned min/max.
+OP(cssc_abs_w, 0x5ac02020) // abs w0, w1
+OP(cssc_cnt_w, 0x5ac01c20) // cnt w0, w1
+OP(cssc_ctz_w, 0x5ac01820) // ctz w0, w1
+OP(cssc_smin_reg_w, 0x1ac26820) // smin w0, w1, w2
+OP(cssc_smin_immn128_w, 0x11ca0020) // smin w0, w1, #-128
+OP(cssc_smin_immn1_w, 0x11cbfc20) // smin w0, w1, #-1
+OP(cssc_smin_imm0_w, 0x11c80020) // smin w0, w1, #0
+OP(cssc_smin_imm127_w, 0x11c9fc20) // smin w0, w1, #127
+OP(cssc_smax_reg_w, 0x1ac26020) // smax w0, w1, w2
+OP(cssc_smax_immn128_w, 0x11c20020) // smax w0, w1, #-128
+OP(cssc_smax_immn1_w, 0x11c3fc20) // smax w0, w1, #-1
+OP(cssc_smax_imm0_w, 0x11c00020) // smax w0, w1, #0
+OP(cssc_smax_imm127_w, 0x11c1fc20) // smax w0, w1, #127
+OP(cssc_umin_reg_w, 0x1ac26c20) // umin w0, w1, w2
+OP(cssc_umin_imm0_w, 0x11cc0020) // umin w0, w1, #0
+OP(cssc_umin_imm127_w, 0x11cdfc20) // umin w0, w1, #127
+OP(cssc_umin_imm128_w, 0x11ce0020) // umin w0, w1, #128
+OP(cssc_umin_imm255_w, 0x11cffc20) // umin w0, w1, #255
+OP(cssc_umax_reg_w, 0x1ac26420) // umax w0, w1, w2
+OP(cssc_umax_imm0_w, 0x11c40020) // umax w0, w1, #0
+OP(cssc_umax_imm127_w, 0x11c5fc20) // umax w0, w1, #127
+OP(cssc_umax_imm128_w, 0x11c60020) // umax w0, w1, #128
+OP(cssc_umax_imm255_w, 0x11c7fc20) // umax w0, w1, #255
+OP(cssc_abs_x, 0xdac02020) // abs x0, x1
+OP(cssc_cnt_x, 0xdac01c20) // cnt x0, x1
+OP(cssc_ctz_x, 0xdac01820) // ctz x0, x1
+OP(cssc_smin_reg_x, 0x9ac26820) // smin x0, x1, x2
+OP(cssc_smin_immn128_x, 0x91ca0020) // smin x0, x1, #-128
+OP(cssc_smin_immn1_x, 0x91cbfc20) // smin x0, x1, #-1
+OP(cssc_smin_imm0_x, 0x91c80020) // smin x0, x1, #0
+OP(cssc_smin_imm127_x, 0x91c9fc20) // smin x0, x1, #127
+OP(cssc_smax_reg_x, 0x9ac26020) // smax x0, x1, x2
+OP(cssc_smax_immn128_x, 0x91c20020) // smax x0, x1, #-128
+OP(cssc_smax_immn1_x, 0x91c3fc20) // smax x0, x1, #-1
+OP(cssc_smax_imm0_x, 0x91c00020) // smax x0, x1, #0
+OP(cssc_smax_imm127_x, 0x91c1fc20) // smax x0, x1, #127
+OP(cssc_umin_reg_x, 0x9ac26c20) // umin x0, x1, x2
+OP(cssc_umin_imm0_x, 0x91cc0020) // umin x0, x1, #0
+OP(cssc_umin_imm127_x, 0x91cdfc20) // umin x0, x1, #127
+OP(cssc_umin_imm128_x, 0x91ce0020) // umin x0, x1, #128
+OP(cssc_umin_imm255_x, 0x91cffc20) // umin x0, x1, #255
+OP(cssc_umax_reg_x, 0x9ac26420) // umax x0, x1, x2
+OP(cssc_umax_imm0_x, 0x91c40020) // umax x0, x1, #0
+OP(cssc_umax_imm127_x, 0x91c5fc20) // umax x0, x1, #127
+OP(cssc_umax_imm128_x, 0x91c60020) // umax x0, x1, #128
+OP(cssc_umax_imm255_x, 0x91c7fc20) // umax x0, x1, #255
+
+// Scalar integer logical immediates, shifted operands and register overlap.
+OP(and_imm80000001_w, 0x12010420) // and w0, w1, #0x80000001
+OP(and_immf0f0f0f_w, 0x1200cc20) // and w0, w1, #0xf0f0f0f
+OP(ands_imm80000001_w, 0x72010420) // ands w0, w1, #0x80000001
+OP(ands_immf0f0f0f_w, 0x7200cc20) // ands w0, w1, #0xf0f0f0f
+OP(orr_imm80000001_w, 0x32010420) // orr w0, w1, #0x80000001
+OP(orr_immf0f0f0f_w, 0x3200cc20) // orr w0, w1, #0xf0f0f0f
+OP(eor_imm80000001_w, 0x52010420) // eor w0, w1, #0x80000001
+OP(eor_immf0f0f0f_w, 0x5200cc20) // eor w0, w1, #0xf0f0f0f
+OP(and_ror31_w, 0x0ac27c20) // and w0, w1, w2, ror #31
+OP(ands_ror31_w, 0x6ac27c20) // ands w0, w1, w2, ror #31
+OP(bic_ror31_w, 0x0ae27c20) // bic w0, w1, w2, ror #31
+OP(bics_ror31_w, 0x6ae27c20) // bics w0, w1, w2, ror #31
+OP(eor_ror31_w, 0x4ac27c20) // eor w0, w1, w2, ror #31
+OP(eon_ror31_w, 0x4ae27c20) // eon w0, w1, w2, ror #31
+OP(orr_ror31_w, 0x2ac27c20) // orr w0, w1, w2, ror #31
+OP(orn_ror31_w, 0x2ae27c20) // orn w0, w1, w2, ror #31
+OP(adc_self_w, 0x1a000000) // adc w0, w0, w0
+OP(adc_zr_w, 0x1a1f0020) // adc w0, w1, wzr
+OP(adcs_self_w, 0x3a000000) // adcs w0, w0, w0
+OP(adcs_zr_w, 0x3a1f0020) // adcs w0, w1, wzr
+OP(sbc_self_w, 0x5a000000) // sbc w0, w0, w0
+OP(sbc_zr_w, 0x5a1f0020) // sbc w0, w1, wzr
+OP(sbcs_self_w, 0x7a000000) // sbcs w0, w0, w0
+OP(sbcs_zr_w, 0x7a1f0020) // sbcs w0, w1, wzr
+OP(extr_overlap_0_w, 0x13810000) // extr w0, w0, w1, #0
+OP(extr_overlap_31_w, 0x13817c00) // extr w0, w0, w1, #31
+OP(madd_all_same_w, 0x1b000000) // madd w0, w0, w0, w0
+OP(madd_dest_rn_w, 0x1b010800) // madd w0, w0, w1, w2
+OP(msub_all_same_w, 0x1b008000) // msub w0, w0, w0, w0
+OP(msub_dest_rn_w, 0x1b018800) // msub w0, w0, w1, w2
+OP(sxtb_w, 0x13001c20) // sxtb w0, w1
+OP(sxth_w, 0x13003c20) // sxth w0, w1
+OP(and_imm8000000000000001_x, 0x92410420) // and x0, x1, #0x8000000000000001
+OP(and_immff00ff00ff00ff_x, 0x92009c20) // and x0, x1, #0xff00ff00ff00ff
+OP(ands_imm8000000000000001_x, 0xf2410420) // ands x0, x1, #0x8000000000000001
+OP(ands_immff00ff00ff00ff_x, 0xf2009c20) // ands x0, x1, #0xff00ff00ff00ff
+OP(orr_imm8000000000000001_x, 0xb2410420) // orr x0, x1, #0x8000000000000001
+OP(orr_immff00ff00ff00ff_x, 0xb2009c20) // orr x0, x1, #0xff00ff00ff00ff
+OP(eor_imm8000000000000001_x, 0xd2410420) // eor x0, x1, #0x8000000000000001
+OP(eor_immff00ff00ff00ff_x, 0xd2009c20) // eor x0, x1, #0xff00ff00ff00ff
+OP(and_ror63_x, 0x8ac2fc20) // and x0, x1, x2, ror #63
+OP(ands_ror63_x, 0xeac2fc20) // ands x0, x1, x2, ror #63
+OP(bic_ror63_x, 0x8ae2fc20) // bic x0, x1, x2, ror #63
+OP(bics_ror63_x, 0xeae2fc20) // bics x0, x1, x2, ror #63
+OP(eor_ror63_x, 0xcac2fc20) // eor x0, x1, x2, ror #63
+OP(eon_ror63_x, 0xcae2fc20) // eon x0, x1, x2, ror #63
+OP(orr_ror63_x, 0xaac2fc20) // orr x0, x1, x2, ror #63
+OP(orn_ror63_x, 0xaae2fc20) // orn x0, x1, x2, ror #63
+OP(adc_self_x, 0x9a000000) // adc x0, x0, x0
+OP(adc_zr_x, 0x9a1f0020) // adc x0, x1, xzr
+OP(adcs_self_x, 0xba000000) // adcs x0, x0, x0
+OP(adcs_zr_x, 0xba1f0020) // adcs x0, x1, xzr
+OP(sbc_self_x, 0xda000000) // sbc x0, x0, x0
+OP(sbc_zr_x, 0xda1f0020) // sbc x0, x1, xzr
+OP(sbcs_self_x, 0xfa000000) // sbcs x0, x0, x0
+OP(sbcs_zr_x, 0xfa1f0020) // sbcs x0, x1, xzr
+OP(extr_overlap_0_x, 0x93c10000) // extr x0, x0, x1, #0
+OP(extr_overlap_63_x, 0x93c1fc00) // extr x0, x0, x1, #63
+OP(madd_all_same_x, 0x9b000000) // madd x0, x0, x0, x0
+OP(madd_dest_rn_x, 0x9b010800) // madd x0, x0, x1, x2
+OP(msub_all_same_x, 0x9b008000) // msub x0, x0, x0, x0
+OP(msub_dest_rn_x, 0x9b018800) // msub x0, x0, x1, x2
+OP(sxtb_x, 0x93401c20) // sxtb x0, w1
+OP(sxth_x, 0x93403c20) // sxth x0, w1
+OP(smaddl_overlap_rn, 0x9b210800) // smaddl x0, w0, w1, x2
+OP(smsubl_overlap_rn, 0x9b218800) // smsubl x0, w0, w1, x2
+OP(umaddl_overlap_rn, 0x9ba10800) // umaddl x0, w0, w1, x2
+OP(umsubl_overlap_rn, 0x9ba18800) // umsubl x0, w0, w1, x2

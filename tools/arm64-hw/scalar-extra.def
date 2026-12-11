@@ -1,0 +1,258 @@
+/* LLVM MC 21.1.0 scalar FP encodings. Each OP is one instruction. */
+OP(fadd_h0_h1_h2, 0x1ee22820) /* fadd h0, h1, h2 */
+OP(fsub_h0_h1_h2, 0x1ee23820) /* fsub h0, h1, h2 */
+OP(fmul_h0_h1_h2, 0x1ee20820) /* fmul h0, h1, h2 */
+OP(fdiv_h0_h1_h2, 0x1ee21820) /* fdiv h0, h1, h2 */
+OP(fmax_h0_h1_h2, 0x1ee24820) /* fmax h0, h1, h2 */
+OP(fmin_h0_h1_h2, 0x1ee25820) /* fmin h0, h1, h2 */
+OP(fmaxnm_h0_h1_h2, 0x1ee26820) /* fmaxnm h0, h1, h2 */
+OP(fminnm_h0_h1_h2, 0x1ee27820) /* fminnm h0, h1, h2 */
+OP(fnmul_h0_h1_h2, 0x1ee28820) /* fnmul h0, h1, h2 */
+OP(fmulx_h0_h1_h2, 0x5e421c20) /* fmulx h0, h1, h2 */
+OP(frecps_h0_h1_h2, 0x5e423c20) /* frecps h0, h1, h2 */
+OP(frsqrts_h0_h1_h2, 0x5ec23c20) /* frsqrts h0, h1, h2 */
+OP(fabd_h0_h1_h2, 0x7ec21420) /* fabd h0, h1, h2 */
+OP(fabs_h0_h1, 0x1ee0c020) /* fabs h0, h1 */
+OP(fneg_h0_h1, 0x1ee14020) /* fneg h0, h1 */
+OP(fsqrt_h0_h1, 0x1ee1c020) /* fsqrt h0, h1 */
+OP(frinta_h0_h1, 0x1ee64020) /* frinta h0, h1 */
+OP(frintn_h0_h1, 0x1ee44020) /* frintn h0, h1 */
+OP(frintm_h0_h1, 0x1ee54020) /* frintm h0, h1 */
+OP(frintp_h0_h1, 0x1ee4c020) /* frintp h0, h1 */
+OP(frintz_h0_h1, 0x1ee5c020) /* frintz h0, h1 */
+OP(frinti_h0_h1, 0x1ee7c020) /* frinti h0, h1 */
+OP(frintx_h0_h1, 0x1ee74020) /* frintx h0, h1 */
+OP(frecpe_h0_h1, 0x5ef9d820) /* frecpe h0, h1 */
+OP(frecpx_h0_h1, 0x5ef9f820) /* frecpx h0, h1 */
+OP(frsqrte_h0_h1, 0x7ef9d820) /* frsqrte h0, h1 */
+OP(fmadd_h0_h1_h2_h0, 0x1fc20020) /* fmadd h0, h1, h2, h0 */
+OP(fmsub_h0_h1_h2_h0, 0x1fc28020) /* fmsub h0, h1, h2, h0 */
+OP(fnmadd_h0_h1_h2_h0, 0x1fe20020) /* fnmadd h0, h1, h2, h0 */
+OP(fnmsub_h0_h1_h2_h0, 0x1fe28020) /* fnmsub h0, h1, h2, h0 */
+OP(fcmp_h1_h2, 0x1ee22020) /* fcmp h1, h2 */
+OP(fcmp_h1_0_0, 0x1ee02028) /* fcmp h1, #0.0 */
+OP(fcmpe_h1_h2, 0x1ee22030) /* fcmpe h1, h2 */
+OP(fcmpe_h1_0_0, 0x1ee02038) /* fcmpe h1, #0.0 */
+OP(fccmp_h1_h2_5_eq, 0x1ee20425) /* fccmp h1, h2, #5, eq */
+OP(fccmpe_h1_h2_5_eq, 0x1ee20435) /* fccmpe h1, h2, #5, eq */
+OP(fcsel_h0_h1_h2_eq, 0x1ee20c20) /* fcsel h0, h1, h2, eq */
+OP(fmov_h0_h1, 0x1ee04020) /* fmov h0, h1 */
+OP(fmov_h0_1_0, 0x1eee1000) /* fmov h0, #1.0 */
+OP(fcvt_h0_s1, 0x1e23c020) /* fcvt h0, s1 */
+OP(fcvt_h0_d1, 0x1e63c020) /* fcvt h0, d1 */
+OP(fmov_h0_w1, 0x1ee70020) /* fmov h0, w1 */
+OP(fmov_w0_h1, 0x1ee60020) /* fmov w0, h1 */
+OP(scvtf_h0_w1, 0x1ee20020) /* scvtf h0, w1 */
+OP(scvtf_h0_w1_7, 0x1ec2e420) /* scvtf h0, w1, #7 */
+OP(ucvtf_h0_w1, 0x1ee30020) /* ucvtf h0, w1 */
+OP(ucvtf_h0_w1_7, 0x1ec3e420) /* ucvtf h0, w1, #7 */
+OP(fcvtas_w0_h1, 0x1ee40020) /* fcvtas w0, h1 */
+OP(fcvtau_w0_h1, 0x1ee50020) /* fcvtau w0, h1 */
+OP(fcvtms_w0_h1, 0x1ef00020) /* fcvtms w0, h1 */
+OP(fcvtmu_w0_h1, 0x1ef10020) /* fcvtmu w0, h1 */
+OP(fcvtps_w0_h1, 0x1ee80020) /* fcvtps w0, h1 */
+OP(fcvtpu_w0_h1, 0x1ee90020) /* fcvtpu w0, h1 */
+OP(fcvtns_w0_h1, 0x1ee00020) /* fcvtns w0, h1 */
+OP(fcvtnu_w0_h1, 0x1ee10020) /* fcvtnu w0, h1 */
+OP(fcvtzs_w0_h1, 0x1ef80020) /* fcvtzs w0, h1 */
+OP(fcvtzs_w0_h1_7, 0x1ed8e420) /* fcvtzs w0, h1, #7 */
+OP(fcvtzu_w0_h1, 0x1ef90020) /* fcvtzu w0, h1 */
+OP(fcvtzu_w0_h1_7, 0x1ed9e420) /* fcvtzu w0, h1, #7 */
+OP(fmov_h0_x1, 0x9ee70020) /* fmov h0, x1 */
+OP(fmov_x0_h1, 0x9ee60020) /* fmov x0, h1 */
+OP(scvtf_h0_x1, 0x9ee20020) /* scvtf h0, x1 */
+OP(scvtf_h0_x1_7, 0x9ec2e420) /* scvtf h0, x1, #7 */
+OP(ucvtf_h0_x1, 0x9ee30020) /* ucvtf h0, x1 */
+OP(ucvtf_h0_x1_7, 0x9ec3e420) /* ucvtf h0, x1, #7 */
+OP(fcvtas_x0_h1, 0x9ee40020) /* fcvtas x0, h1 */
+OP(fcvtau_x0_h1, 0x9ee50020) /* fcvtau x0, h1 */
+OP(fcvtms_x0_h1, 0x9ef00020) /* fcvtms x0, h1 */
+OP(fcvtmu_x0_h1, 0x9ef10020) /* fcvtmu x0, h1 */
+OP(fcvtps_x0_h1, 0x9ee80020) /* fcvtps x0, h1 */
+OP(fcvtpu_x0_h1, 0x9ee90020) /* fcvtpu x0, h1 */
+OP(fcvtns_x0_h1, 0x9ee00020) /* fcvtns x0, h1 */
+OP(fcvtnu_x0_h1, 0x9ee10020) /* fcvtnu x0, h1 */
+OP(fcvtzs_x0_h1, 0x9ef80020) /* fcvtzs x0, h1 */
+OP(fcvtzs_x0_h1_7, 0x9ed8e420) /* fcvtzs x0, h1, #7 */
+OP(fcvtzu_x0_h1, 0x9ef90020) /* fcvtzu x0, h1 */
+OP(fcvtzu_x0_h1_7, 0x9ed9e420) /* fcvtzu x0, h1, #7 */
+OP(fmulx_s0_s1_s2, 0x5e22dc20) /* fmulx s0, s1, s2 */
+OP(frecps_s0_s1_s2, 0x5e22fc20) /* frecps s0, s1, s2 */
+OP(frsqrts_s0_s1_s2, 0x5ea2fc20) /* frsqrts s0, s1, s2 */
+OP(fabd_s0_s1_s2, 0x7ea2d420) /* fabd s0, s1, s2 */
+OP(frecpe_s0_s1, 0x5ea1d820) /* frecpe s0, s1 */
+OP(frecpx_s0_s1, 0x5ea1f820) /* frecpx s0, s1 */
+OP(frsqrte_s0_s1, 0x7ea1d820) /* frsqrte s0, s1 */
+OP(frint32z_s0_s1, 0x1e284020) /* frint32z s0, s1 */
+OP(frint32x_s0_s1, 0x1e28c020) /* frint32x s0, s1 */
+OP(frint64z_s0_s1, 0x1e294020) /* frint64z s0, s1 */
+OP(frint64x_s0_s1, 0x1e29c020) /* frint64x s0, s1 */
+OP(fcmp_s1_0_0, 0x1e202028) /* fcmp s1, #0.0 */
+OP(fcmpe_s1_0_0, 0x1e202038) /* fcmpe s1, #0.0 */
+OP(fccmp_s1_s2_5_eq, 0x1e220425) /* fccmp s1, s2, #5, eq */
+OP(fccmpe_s1_s2_5_eq, 0x1e220435) /* fccmpe s1, s2, #5, eq */
+OP(fmov_s0_s1, 0x1e204020) /* fmov s0, s1 */
+OP(fmov_s0_1_0, 0x1e2e1000) /* fmov s0, #1.0 */
+OP(fcvt_s0_h1, 0x1ee24020) /* fcvt s0, h1 */
+OP(fcvt_s0_d1, 0x1e624020) /* fcvt s0, d1 */
+OP(fmov_s0_w1, 0x1e270020) /* fmov s0, w1 */
+OP(fmov_w0_s1, 0x1e260020) /* fmov w0, s1 */
+OP(scvtf_s0_w1_7, 0x1e02e420) /* scvtf s0, w1, #7 */
+OP(ucvtf_s0_w1_7, 0x1e03e420) /* ucvtf s0, w1, #7 */
+OP(fcvtas_w0_s1, 0x1e240020) /* fcvtas w0, s1 */
+OP(fcvtau_w0_s1, 0x1e250020) /* fcvtau w0, s1 */
+OP(fcvtms_w0_s1, 0x1e300020) /* fcvtms w0, s1 */
+OP(fcvtmu_w0_s1, 0x1e310020) /* fcvtmu w0, s1 */
+OP(fcvtps_w0_s1, 0x1e280020) /* fcvtps w0, s1 */
+OP(fcvtpu_w0_s1, 0x1e290020) /* fcvtpu w0, s1 */
+OP(fcvtns_w0_s1, 0x1e200020) /* fcvtns w0, s1 */
+OP(fcvtnu_w0_s1, 0x1e210020) /* fcvtnu w0, s1 */
+OP(fcvtzs_w0_s1_7, 0x1e18e420) /* fcvtzs w0, s1, #7 */
+OP(fcvtzu_w0_s1_7, 0x1e19e420) /* fcvtzu w0, s1, #7 */
+OP(scvtf_s0_x1_7, 0x9e02e420) /* scvtf s0, x1, #7 */
+OP(ucvtf_s0_x1_7, 0x9e03e420) /* ucvtf s0, x1, #7 */
+OP(fcvtas_x0_s1, 0x9e240020) /* fcvtas x0, s1 */
+OP(fcvtau_x0_s1, 0x9e250020) /* fcvtau x0, s1 */
+OP(fcvtms_x0_s1, 0x9e300020) /* fcvtms x0, s1 */
+OP(fcvtmu_x0_s1, 0x9e310020) /* fcvtmu x0, s1 */
+OP(fcvtps_x0_s1, 0x9e280020) /* fcvtps x0, s1 */
+OP(fcvtpu_x0_s1, 0x9e290020) /* fcvtpu x0, s1 */
+OP(fcvtns_x0_s1, 0x9e200020) /* fcvtns x0, s1 */
+OP(fcvtnu_x0_s1, 0x9e210020) /* fcvtnu x0, s1 */
+OP(fcvtzs_x0_s1_7, 0x9e18e420) /* fcvtzs x0, s1, #7 */
+OP(fcvtzu_x0_s1_7, 0x9e19e420) /* fcvtzu x0, s1, #7 */
+OP(fmulx_d0_d1_d2, 0x5e62dc20) /* fmulx d0, d1, d2 */
+OP(frecps_d0_d1_d2, 0x5e62fc20) /* frecps d0, d1, d2 */
+OP(frsqrts_d0_d1_d2, 0x5ee2fc20) /* frsqrts d0, d1, d2 */
+OP(fabd_d0_d1_d2, 0x7ee2d420) /* fabd d0, d1, d2 */
+OP(frecpe_d0_d1, 0x5ee1d820) /* frecpe d0, d1 */
+OP(frecpx_d0_d1, 0x5ee1f820) /* frecpx d0, d1 */
+OP(frsqrte_d0_d1, 0x7ee1d820) /* frsqrte d0, d1 */
+OP(frint32z_d0_d1, 0x1e684020) /* frint32z d0, d1 */
+OP(frint32x_d0_d1, 0x1e68c020) /* frint32x d0, d1 */
+OP(frint64z_d0_d1, 0x1e694020) /* frint64z d0, d1 */
+OP(frint64x_d0_d1, 0x1e69c020) /* frint64x d0, d1 */
+OP(fcmp_d1_0_0, 0x1e602028) /* fcmp d1, #0.0 */
+OP(fcmpe_d1_0_0, 0x1e602038) /* fcmpe d1, #0.0 */
+OP(fccmp_d1_d2_5_eq, 0x1e620425) /* fccmp d1, d2, #5, eq */
+OP(fccmpe_d1_d2_5_eq, 0x1e620435) /* fccmpe d1, d2, #5, eq */
+OP(fmov_d0_d1, 0x1e604020) /* fmov d0, d1 */
+OP(fmov_d0_1_0, 0x1e6e1000) /* fmov d0, #1.0 */
+OP(fcvt_d0_h1, 0x1ee2c020) /* fcvt d0, h1 */
+OP(fcvt_d0_s1, 0x1e22c020) /* fcvt d0, s1 */
+OP(scvtf_d0_w1_7, 0x1e42e420) /* scvtf d0, w1, #7 */
+OP(ucvtf_d0_w1_7, 0x1e43e420) /* ucvtf d0, w1, #7 */
+OP(fcvtas_w0_d1, 0x1e640020) /* fcvtas w0, d1 */
+OP(fcvtau_w0_d1, 0x1e650020) /* fcvtau w0, d1 */
+OP(fcvtms_w0_d1, 0x1e700020) /* fcvtms w0, d1 */
+OP(fcvtmu_w0_d1, 0x1e710020) /* fcvtmu w0, d1 */
+OP(fcvtps_w0_d1, 0x1e680020) /* fcvtps w0, d1 */
+OP(fcvtpu_w0_d1, 0x1e690020) /* fcvtpu w0, d1 */
+OP(fcvtns_w0_d1, 0x1e600020) /* fcvtns w0, d1 */
+OP(fcvtnu_w0_d1, 0x1e610020) /* fcvtnu w0, d1 */
+OP(fcvtzs_w0_d1_7, 0x1e58e420) /* fcvtzs w0, d1, #7 */
+OP(fcvtzu_w0_d1_7, 0x1e59e420) /* fcvtzu w0, d1, #7 */
+OP(fmov_d0_x1, 0x9e670020) /* fmov d0, x1 */
+OP(fmov_x0_d1, 0x9e660020) /* fmov x0, d1 */
+OP(scvtf_d0_x1_7, 0x9e42e420) /* scvtf d0, x1, #7 */
+OP(ucvtf_d0_x1_7, 0x9e43e420) /* ucvtf d0, x1, #7 */
+OP(fcvtas_x0_d1, 0x9e640020) /* fcvtas x0, d1 */
+OP(fcvtau_x0_d1, 0x9e650020) /* fcvtau x0, d1 */
+OP(fcvtms_x0_d1, 0x9e700020) /* fcvtms x0, d1 */
+OP(fcvtmu_x0_d1, 0x9e710020) /* fcvtmu x0, d1 */
+OP(fcvtps_x0_d1, 0x9e680020) /* fcvtps x0, d1 */
+OP(fcvtpu_x0_d1, 0x9e690020) /* fcvtpu x0, d1 */
+OP(fcvtns_x0_d1, 0x9e600020) /* fcvtns x0, d1 */
+OP(fcvtnu_x0_d1, 0x9e610020) /* fcvtnu x0, d1 */
+OP(fcvtzs_x0_d1_7, 0x9e58e420) /* fcvtzs x0, d1, #7 */
+OP(fcvtzu_x0_d1_7, 0x9e59e420) /* fcvtzu x0, d1, #7 */
+OP(fmov_x0_v1_d_1, 0x9eae0020) /* fmov x0, v1.d[1] */
+OP(fmov_v0_d_1_x1, 0x9eaf0020) /* fmov v0.d[1], x1 */
+
+/* Scalar SIMD integer conversions and high fixed-point scales. */
+OP(fjcvtzs_w0_d1, 0x1e7e0020) /* fjcvtzs w0, d1 */
+OP(fcvtxn_s0_d1, 0x7e616820) /* fcvtxn s0, d1 */
+OP(fcvtas_h0_h1, 0x5e79c820) /* fcvtas h0, h1 */
+OP(fcvtau_h0_h1, 0x7e79c820) /* fcvtau h0, h1 */
+OP(fcvtms_h0_h1, 0x5e79b820) /* fcvtms h0, h1 */
+OP(fcvtmu_h0_h1, 0x7e79b820) /* fcvtmu h0, h1 */
+OP(fcvtps_h0_h1, 0x5ef9a820) /* fcvtps h0, h1 */
+OP(fcvtpu_h0_h1, 0x7ef9a820) /* fcvtpu h0, h1 */
+OP(fcvtns_h0_h1, 0x5e79a820) /* fcvtns h0, h1 */
+OP(fcvtnu_h0_h1, 0x7e79a820) /* fcvtnu h0, h1 */
+OP(fcvtzs_h0_h1, 0x5ef9b820) /* fcvtzs h0, h1 */
+OP(fcvtzs_h0_h1_7, 0x5f19fc20) /* fcvtzs h0, h1, #7 */
+OP(fcvtzs_h0_h1_16, 0x5f10fc20) /* fcvtzs h0, h1, #16 */
+OP(fcvtzu_h0_h1, 0x7ef9b820) /* fcvtzu h0, h1 */
+OP(fcvtzu_h0_h1_7, 0x7f19fc20) /* fcvtzu h0, h1, #7 */
+OP(fcvtzu_h0_h1_16, 0x7f10fc20) /* fcvtzu h0, h1, #16 */
+OP(scvtf_h0_h1, 0x5e79d820) /* scvtf h0, h1 */
+OP(scvtf_h0_h1_7, 0x5f19e420) /* scvtf h0, h1, #7 */
+OP(scvtf_h0_h1_16, 0x5f10e420) /* scvtf h0, h1, #16 */
+OP(ucvtf_h0_h1, 0x7e79d820) /* ucvtf h0, h1 */
+OP(ucvtf_h0_h1_7, 0x7f19e420) /* ucvtf h0, h1, #7 */
+OP(ucvtf_h0_h1_16, 0x7f10e420) /* ucvtf h0, h1, #16 */
+OP(scvtf_h0_w1_32, 0x1ec28020) /* scvtf h0, w1, #32 */
+OP(ucvtf_h0_w1_32, 0x1ec38020) /* ucvtf h0, w1, #32 */
+OP(fcvtzs_w0_h1_32, 0x1ed88020) /* fcvtzs w0, h1, #32 */
+OP(fcvtzu_w0_h1_32, 0x1ed98020) /* fcvtzu w0, h1, #32 */
+OP(scvtf_h0_x1_64, 0x9ec20020) /* scvtf h0, x1, #64 */
+OP(ucvtf_h0_x1_64, 0x9ec30020) /* ucvtf h0, x1, #64 */
+OP(fcvtzs_x0_h1_64, 0x9ed80020) /* fcvtzs x0, h1, #64 */
+OP(fcvtzu_x0_h1_64, 0x9ed90020) /* fcvtzu x0, h1, #64 */
+OP(fcvtas_s0_s1, 0x5e21c820) /* fcvtas s0, s1 */
+OP(fcvtau_s0_s1, 0x7e21c820) /* fcvtau s0, s1 */
+OP(fcvtms_s0_s1, 0x5e21b820) /* fcvtms s0, s1 */
+OP(fcvtmu_s0_s1, 0x7e21b820) /* fcvtmu s0, s1 */
+OP(fcvtps_s0_s1, 0x5ea1a820) /* fcvtps s0, s1 */
+OP(fcvtpu_s0_s1, 0x7ea1a820) /* fcvtpu s0, s1 */
+OP(fcvtns_s0_s1, 0x5e21a820) /* fcvtns s0, s1 */
+OP(fcvtnu_s0_s1, 0x7e21a820) /* fcvtnu s0, s1 */
+OP(fcvtzs_s0_s1, 0x5ea1b820) /* fcvtzs s0, s1 */
+OP(fcvtzs_s0_s1_7, 0x5f39fc20) /* fcvtzs s0, s1, #7 */
+OP(fcvtzs_s0_s1_32, 0x5f20fc20) /* fcvtzs s0, s1, #32 */
+OP(fcvtzu_s0_s1, 0x7ea1b820) /* fcvtzu s0, s1 */
+OP(fcvtzu_s0_s1_7, 0x7f39fc20) /* fcvtzu s0, s1, #7 */
+OP(fcvtzu_s0_s1_32, 0x7f20fc20) /* fcvtzu s0, s1, #32 */
+OP(scvtf_s0_s1, 0x5e21d820) /* scvtf s0, s1 */
+OP(scvtf_s0_s1_7, 0x5f39e420) /* scvtf s0, s1, #7 */
+OP(scvtf_s0_s1_32, 0x5f20e420) /* scvtf s0, s1, #32 */
+OP(ucvtf_s0_s1, 0x7e21d820) /* ucvtf s0, s1 */
+OP(ucvtf_s0_s1_7, 0x7f39e420) /* ucvtf s0, s1, #7 */
+OP(ucvtf_s0_s1_32, 0x7f20e420) /* ucvtf s0, s1, #32 */
+OP(scvtf_s0_w1_32, 0x1e028020) /* scvtf s0, w1, #32 */
+OP(ucvtf_s0_w1_32, 0x1e038020) /* ucvtf s0, w1, #32 */
+OP(fcvtzs_w0_s1_32, 0x1e188020) /* fcvtzs w0, s1, #32 */
+OP(fcvtzu_w0_s1_32, 0x1e198020) /* fcvtzu w0, s1, #32 */
+OP(scvtf_s0_x1_64, 0x9e020020) /* scvtf s0, x1, #64 */
+OP(ucvtf_s0_x1_64, 0x9e030020) /* ucvtf s0, x1, #64 */
+OP(fcvtzs_x0_s1_64, 0x9e180020) /* fcvtzs x0, s1, #64 */
+OP(fcvtzu_x0_s1_64, 0x9e190020) /* fcvtzu x0, s1, #64 */
+OP(fcvtas_d0_d1, 0x5e61c820) /* fcvtas d0, d1 */
+OP(fcvtau_d0_d1, 0x7e61c820) /* fcvtau d0, d1 */
+OP(fcvtms_d0_d1, 0x5e61b820) /* fcvtms d0, d1 */
+OP(fcvtmu_d0_d1, 0x7e61b820) /* fcvtmu d0, d1 */
+OP(fcvtps_d0_d1, 0x5ee1a820) /* fcvtps d0, d1 */
+OP(fcvtpu_d0_d1, 0x7ee1a820) /* fcvtpu d0, d1 */
+OP(fcvtns_d0_d1, 0x5e61a820) /* fcvtns d0, d1 */
+OP(fcvtnu_d0_d1, 0x7e61a820) /* fcvtnu d0, d1 */
+OP(fcvtzs_d0_d1, 0x5ee1b820) /* fcvtzs d0, d1 */
+OP(fcvtzs_d0_d1_7, 0x5f79fc20) /* fcvtzs d0, d1, #7 */
+OP(fcvtzs_d0_d1_64, 0x5f40fc20) /* fcvtzs d0, d1, #64 */
+OP(fcvtzu_d0_d1, 0x7ee1b820) /* fcvtzu d0, d1 */
+OP(fcvtzu_d0_d1_7, 0x7f79fc20) /* fcvtzu d0, d1, #7 */
+OP(fcvtzu_d0_d1_64, 0x7f40fc20) /* fcvtzu d0, d1, #64 */
+OP(scvtf_d0_d1, 0x5e61d820) /* scvtf d0, d1 */
+OP(scvtf_d0_d1_7, 0x5f79e420) /* scvtf d0, d1, #7 */
+OP(scvtf_d0_d1_64, 0x5f40e420) /* scvtf d0, d1, #64 */
+OP(ucvtf_d0_d1, 0x7e61d820) /* ucvtf d0, d1 */
+OP(ucvtf_d0_d1_7, 0x7f79e420) /* ucvtf d0, d1, #7 */
+OP(ucvtf_d0_d1_64, 0x7f40e420) /* ucvtf d0, d1, #64 */
+OP(scvtf_d0_w1_32, 0x1e428020) /* scvtf d0, w1, #32 */
+OP(ucvtf_d0_w1_32, 0x1e438020) /* ucvtf d0, w1, #32 */
+OP(fcvtzs_w0_d1_32, 0x1e588020) /* fcvtzs w0, d1, #32 */
+OP(fcvtzu_w0_d1_32, 0x1e598020) /* fcvtzu w0, d1, #32 */
+OP(scvtf_d0_x1_64, 0x9e420020) /* scvtf d0, x1, #64 */
+OP(ucvtf_d0_x1_64, 0x9e430020) /* ucvtf d0, x1, #64 */
+OP(fcvtzs_x0_d1_64, 0x9e580020) /* fcvtzs x0, d1, #64 */
+OP(fcvtzu_x0_d1_64, 0x9e590020) /* fcvtzu x0, d1, #64 */

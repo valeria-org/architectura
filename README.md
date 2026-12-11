@@ -152,6 +152,7 @@ Key properties of the semantic contract:
 | [`archsem-export`](archsem-export) | Machine-readable JSON table, coverage, instruction-inspection, SMT-LIB2 export, and equivalence-checking CLI |
 | [`archsem-uops-info`](archsem-uops-info) | Offline `uops.info` XML snapshot importer |
 | [`archsem-examples`](archsem-examples) / [`archsem-benchmarks`](archsem-benchmarks) / [`archsem-conformance`](archsem-conformance) | Runnable target-neutral examples, deterministic pipeline baselines, and cross-component conformance suite |
+| [`arm64-hw`](tools/arm64-hw/README.md) | Differential tests on physical AArch64, including Apple Silicon, with offline replay of hardware observations |
 
 Instruction counts and semantic coverage are generated from the live tables, not
 maintained in this document. `cargo run -p archsem-export -- coverage x86` (or

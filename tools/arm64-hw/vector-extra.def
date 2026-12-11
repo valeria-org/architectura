@@ -1,0 +1,1172 @@
+/* LLVM-assembled AdvSIMD encodings with V0 as destination and V1/V2 as sources. */
+OP(vec_saddl_v0_8h_v1_8b_v2_8b, 0x0e220020) /* saddl v0.8h, v1.8b, v2.8b */
+OP(vec_uaddl_v0_8h_v1_8b_v2_8b, 0x2e220020) /* uaddl v0.8h, v1.8b, v2.8b */
+OP(vec_ssubl_v0_8h_v1_8b_v2_8b, 0x0e222020) /* ssubl v0.8h, v1.8b, v2.8b */
+OP(vec_usubl_v0_8h_v1_8b_v2_8b, 0x2e222020) /* usubl v0.8h, v1.8b, v2.8b */
+OP(vec_smull_v0_8h_v1_8b_v2_8b, 0x0e22c020) /* smull v0.8h, v1.8b, v2.8b */
+OP(vec_umull_v0_8h_v1_8b_v2_8b, 0x2e22c020) /* umull v0.8h, v1.8b, v2.8b */
+OP(vec_smlal_v0_8h_v1_8b_v2_8b, 0x0e228020) /* smlal v0.8h, v1.8b, v2.8b */
+OP(vec_umlal_v0_8h_v1_8b_v2_8b, 0x2e228020) /* umlal v0.8h, v1.8b, v2.8b */
+OP(vec_smlsl_v0_8h_v1_8b_v2_8b, 0x0e22a020) /* smlsl v0.8h, v1.8b, v2.8b */
+OP(vec_umlsl_v0_8h_v1_8b_v2_8b, 0x2e22a020) /* umlsl v0.8h, v1.8b, v2.8b */
+OP(vec_sabdl_v0_8h_v1_8b_v2_8b, 0x0e227020) /* sabdl v0.8h, v1.8b, v2.8b */
+OP(vec_uabdl_v0_8h_v1_8b_v2_8b, 0x2e227020) /* uabdl v0.8h, v1.8b, v2.8b */
+OP(vec_sabal_v0_8h_v1_8b_v2_8b, 0x0e225020) /* sabal v0.8h, v1.8b, v2.8b */
+OP(vec_uabal_v0_8h_v1_8b_v2_8b, 0x2e225020) /* uabal v0.8h, v1.8b, v2.8b */
+OP(vec_saddw_v0_8h_v1_8h_v2_8b, 0x0e221020) /* saddw v0.8h, v1.8h, v2.8b */
+OP(vec_uaddw_v0_8h_v1_8h_v2_8b, 0x2e221020) /* uaddw v0.8h, v1.8h, v2.8b */
+OP(vec_ssubw_v0_8h_v1_8h_v2_8b, 0x0e223020) /* ssubw v0.8h, v1.8h, v2.8b */
+OP(vec_usubw_v0_8h_v1_8h_v2_8b, 0x2e223020) /* usubw v0.8h, v1.8h, v2.8b */
+OP(vec_sqxtn_v0_8b_v1_8h, 0x0e214820) /* sqxtn v0.8b, v1.8h */
+OP(vec_uqxtn_v0_8b_v1_8h, 0x2e214820) /* uqxtn v0.8b, v1.8h */
+OP(vec_sqxtun_v0_8b_v1_8h, 0x2e212820) /* sqxtun v0.8b, v1.8h */
+OP(vec_xtn_v0_8b_v1_8h, 0x0e212820) /* xtn v0.8b, v1.8h */
+OP(vec_sqshrn_v0_8b_v1_8h_3, 0x0f0d9420) /* sqshrn v0.8b, v1.8h, #3 */
+OP(vec_uqshrn_v0_8b_v1_8h_3, 0x2f0d9420) /* uqshrn v0.8b, v1.8h, #3 */
+OP(vec_sqshrun_v0_8b_v1_8h_3, 0x2f0d8420) /* sqshrun v0.8b, v1.8h, #3 */
+OP(vec_sqrshrn_v0_8b_v1_8h_3, 0x0f0d9c20) /* sqrshrn v0.8b, v1.8h, #3 */
+OP(vec_uqrshrn_v0_8b_v1_8h_3, 0x2f0d9c20) /* uqrshrn v0.8b, v1.8h, #3 */
+OP(vec_sqrshrun_v0_8b_v1_8h_3, 0x2f0d8c20) /* sqrshrun v0.8b, v1.8h, #3 */
+OP(vec_shrn_v0_8b_v1_8h_3, 0x0f0d8420) /* shrn v0.8b, v1.8h, #3 */
+OP(vec_rshrn_v0_8b_v1_8h_3, 0x0f0d8c20) /* rshrn v0.8b, v1.8h, #3 */
+OP(vec_addhn_v0_8b_v1_8h_v2_8h, 0x0e224020) /* addhn v0.8b, v1.8h, v2.8h */
+OP(vec_subhn_v0_8b_v1_8h_v2_8h, 0x0e226020) /* subhn v0.8b, v1.8h, v2.8h */
+OP(vec_raddhn_v0_8b_v1_8h_v2_8h, 0x2e224020) /* raddhn v0.8b, v1.8h, v2.8h */
+OP(vec_rsubhn_v0_8b_v1_8h_v2_8h, 0x2e226020) /* rsubhn v0.8b, v1.8h, v2.8h */
+OP(vec_saddl2_v0_8h_v1_16b_v2_16b, 0x4e220020) /* saddl2 v0.8h, v1.16b, v2.16b */
+OP(vec_uaddl2_v0_8h_v1_16b_v2_16b, 0x6e220020) /* uaddl2 v0.8h, v1.16b, v2.16b */
+OP(vec_ssubl2_v0_8h_v1_16b_v2_16b, 0x4e222020) /* ssubl2 v0.8h, v1.16b, v2.16b */
+OP(vec_usubl2_v0_8h_v1_16b_v2_16b, 0x6e222020) /* usubl2 v0.8h, v1.16b, v2.16b */
+OP(vec_smull2_v0_8h_v1_16b_v2_16b, 0x4e22c020) /* smull2 v0.8h, v1.16b, v2.16b */
+OP(vec_umull2_v0_8h_v1_16b_v2_16b, 0x6e22c020) /* umull2 v0.8h, v1.16b, v2.16b */
+OP(vec_smlal2_v0_8h_v1_16b_v2_16b, 0x4e228020) /* smlal2 v0.8h, v1.16b, v2.16b */
+OP(vec_umlal2_v0_8h_v1_16b_v2_16b, 0x6e228020) /* umlal2 v0.8h, v1.16b, v2.16b */
+OP(vec_smlsl2_v0_8h_v1_16b_v2_16b, 0x4e22a020) /* smlsl2 v0.8h, v1.16b, v2.16b */
+OP(vec_umlsl2_v0_8h_v1_16b_v2_16b, 0x6e22a020) /* umlsl2 v0.8h, v1.16b, v2.16b */
+OP(vec_sabdl2_v0_8h_v1_16b_v2_16b, 0x4e227020) /* sabdl2 v0.8h, v1.16b, v2.16b */
+OP(vec_uabdl2_v0_8h_v1_16b_v2_16b, 0x6e227020) /* uabdl2 v0.8h, v1.16b, v2.16b */
+OP(vec_sabal2_v0_8h_v1_16b_v2_16b, 0x4e225020) /* sabal2 v0.8h, v1.16b, v2.16b */
+OP(vec_uabal2_v0_8h_v1_16b_v2_16b, 0x6e225020) /* uabal2 v0.8h, v1.16b, v2.16b */
+OP(vec_saddw2_v0_8h_v1_8h_v2_16b, 0x4e221020) /* saddw2 v0.8h, v1.8h, v2.16b */
+OP(vec_uaddw2_v0_8h_v1_8h_v2_16b, 0x6e221020) /* uaddw2 v0.8h, v1.8h, v2.16b */
+OP(vec_ssubw2_v0_8h_v1_8h_v2_16b, 0x4e223020) /* ssubw2 v0.8h, v1.8h, v2.16b */
+OP(vec_usubw2_v0_8h_v1_8h_v2_16b, 0x6e223020) /* usubw2 v0.8h, v1.8h, v2.16b */
+OP(vec_sqxtn2_v0_16b_v1_8h, 0x4e214820) /* sqxtn2 v0.16b, v1.8h */
+OP(vec_uqxtn2_v0_16b_v1_8h, 0x6e214820) /* uqxtn2 v0.16b, v1.8h */
+OP(vec_sqxtun2_v0_16b_v1_8h, 0x6e212820) /* sqxtun2 v0.16b, v1.8h */
+OP(vec_xtn2_v0_16b_v1_8h, 0x4e212820) /* xtn2 v0.16b, v1.8h */
+OP(vec_sqshrn2_v0_16b_v1_8h_3, 0x4f0d9420) /* sqshrn2 v0.16b, v1.8h, #3 */
+OP(vec_uqshrn2_v0_16b_v1_8h_3, 0x6f0d9420) /* uqshrn2 v0.16b, v1.8h, #3 */
+OP(vec_sqshrun2_v0_16b_v1_8h_3, 0x6f0d8420) /* sqshrun2 v0.16b, v1.8h, #3 */
+OP(vec_sqrshrn2_v0_16b_v1_8h_3, 0x4f0d9c20) /* sqrshrn2 v0.16b, v1.8h, #3 */
+OP(vec_uqrshrn2_v0_16b_v1_8h_3, 0x6f0d9c20) /* uqrshrn2 v0.16b, v1.8h, #3 */
+OP(vec_sqrshrun2_v0_16b_v1_8h_3, 0x6f0d8c20) /* sqrshrun2 v0.16b, v1.8h, #3 */
+OP(vec_shrn2_v0_16b_v1_8h_3, 0x4f0d8420) /* shrn2 v0.16b, v1.8h, #3 */
+OP(vec_rshrn2_v0_16b_v1_8h_3, 0x4f0d8c20) /* rshrn2 v0.16b, v1.8h, #3 */
+OP(vec_addhn2_v0_16b_v1_8h_v2_8h, 0x4e224020) /* addhn2 v0.16b, v1.8h, v2.8h */
+OP(vec_subhn2_v0_16b_v1_8h_v2_8h, 0x4e226020) /* subhn2 v0.16b, v1.8h, v2.8h */
+OP(vec_raddhn2_v0_16b_v1_8h_v2_8h, 0x6e224020) /* raddhn2 v0.16b, v1.8h, v2.8h */
+OP(vec_rsubhn2_v0_16b_v1_8h_v2_8h, 0x6e226020) /* rsubhn2 v0.16b, v1.8h, v2.8h */
+OP(vec_shadd_v0_8b_v1_8b_v2_8b, 0x0e220420) /* shadd v0.8b, v1.8b, v2.8b */
+OP(vec_uhadd_v0_8b_v1_8b_v2_8b, 0x2e220420) /* uhadd v0.8b, v1.8b, v2.8b */
+OP(vec_srhadd_v0_8b_v1_8b_v2_8b, 0x0e221420) /* srhadd v0.8b, v1.8b, v2.8b */
+OP(vec_urhadd_v0_8b_v1_8b_v2_8b, 0x2e221420) /* urhadd v0.8b, v1.8b, v2.8b */
+OP(vec_shsub_v0_8b_v1_8b_v2_8b, 0x0e222420) /* shsub v0.8b, v1.8b, v2.8b */
+OP(vec_uhsub_v0_8b_v1_8b_v2_8b, 0x2e222420) /* uhsub v0.8b, v1.8b, v2.8b */
+OP(vec_sabd_v0_8b_v1_8b_v2_8b, 0x0e227420) /* sabd v0.8b, v1.8b, v2.8b */
+OP(vec_uabd_v0_8b_v1_8b_v2_8b, 0x2e227420) /* uabd v0.8b, v1.8b, v2.8b */
+OP(vec_saba_v0_8b_v1_8b_v2_8b, 0x0e227c20) /* saba v0.8b, v1.8b, v2.8b */
+OP(vec_uaba_v0_8b_v1_8b_v2_8b, 0x2e227c20) /* uaba v0.8b, v1.8b, v2.8b */
+OP(vec_smaxp_v0_8b_v1_8b_v2_8b, 0x0e22a420) /* smaxp v0.8b, v1.8b, v2.8b */
+OP(vec_sminp_v0_8b_v1_8b_v2_8b, 0x0e22ac20) /* sminp v0.8b, v1.8b, v2.8b */
+OP(vec_umaxp_v0_8b_v1_8b_v2_8b, 0x2e22a420) /* umaxp v0.8b, v1.8b, v2.8b */
+OP(vec_uminp_v0_8b_v1_8b_v2_8b, 0x2e22ac20) /* uminp v0.8b, v1.8b, v2.8b */
+OP(vec_addp_v0_8b_v1_8b_v2_8b, 0x0e22bc20) /* addp v0.8b, v1.8b, v2.8b */
+OP(vec_saddlv_h0_v1_8b, 0x0e303820) /* saddlv h0, v1.8b */
+OP(vec_uaddlv_h0_v1_8b, 0x2e303820) /* uaddlv h0, v1.8b */
+OP(vec_smaxv_b0_v1_8b, 0x0e30a820) /* smaxv b0, v1.8b */
+OP(vec_sminv_b0_v1_8b, 0x0e31a820) /* sminv b0, v1.8b */
+OP(vec_umaxv_b0_v1_8b, 0x2e30a820) /* umaxv b0, v1.8b */
+OP(vec_uminv_b0_v1_8b, 0x2e31a820) /* uminv b0, v1.8b */
+OP(vec_addv_b0_v1_8b, 0x0e31b820) /* addv b0, v1.8b */
+OP(vec_shadd_v0_16b_v1_16b_v2_16b, 0x4e220420) /* shadd v0.16b, v1.16b, v2.16b */
+OP(vec_uhadd_v0_16b_v1_16b_v2_16b, 0x6e220420) /* uhadd v0.16b, v1.16b, v2.16b */
+OP(vec_srhadd_v0_16b_v1_16b_v2_16b, 0x4e221420) /* srhadd v0.16b, v1.16b, v2.16b */
+OP(vec_urhadd_v0_16b_v1_16b_v2_16b, 0x6e221420) /* urhadd v0.16b, v1.16b, v2.16b */
+OP(vec_shsub_v0_16b_v1_16b_v2_16b, 0x4e222420) /* shsub v0.16b, v1.16b, v2.16b */
+OP(vec_uhsub_v0_16b_v1_16b_v2_16b, 0x6e222420) /* uhsub v0.16b, v1.16b, v2.16b */
+OP(vec_sabd_v0_16b_v1_16b_v2_16b, 0x4e227420) /* sabd v0.16b, v1.16b, v2.16b */
+OP(vec_uabd_v0_16b_v1_16b_v2_16b, 0x6e227420) /* uabd v0.16b, v1.16b, v2.16b */
+OP(vec_saba_v0_16b_v1_16b_v2_16b, 0x4e227c20) /* saba v0.16b, v1.16b, v2.16b */
+OP(vec_uaba_v0_16b_v1_16b_v2_16b, 0x6e227c20) /* uaba v0.16b, v1.16b, v2.16b */
+OP(vec_smaxp_v0_16b_v1_16b_v2_16b, 0x4e22a420) /* smaxp v0.16b, v1.16b, v2.16b */
+OP(vec_sminp_v0_16b_v1_16b_v2_16b, 0x4e22ac20) /* sminp v0.16b, v1.16b, v2.16b */
+OP(vec_umaxp_v0_16b_v1_16b_v2_16b, 0x6e22a420) /* umaxp v0.16b, v1.16b, v2.16b */
+OP(vec_uminp_v0_16b_v1_16b_v2_16b, 0x6e22ac20) /* uminp v0.16b, v1.16b, v2.16b */
+OP(vec_addp_v0_16b_v1_16b_v2_16b, 0x4e22bc20) /* addp v0.16b, v1.16b, v2.16b */
+OP(vec_saddlv_h0_v1_16b, 0x4e303820) /* saddlv h0, v1.16b */
+OP(vec_uaddlv_h0_v1_16b, 0x6e303820) /* uaddlv h0, v1.16b */
+OP(vec_smaxv_b0_v1_16b, 0x4e30a820) /* smaxv b0, v1.16b */
+OP(vec_sminv_b0_v1_16b, 0x4e31a820) /* sminv b0, v1.16b */
+OP(vec_umaxv_b0_v1_16b, 0x6e30a820) /* umaxv b0, v1.16b */
+OP(vec_uminv_b0_v1_16b, 0x6e31a820) /* uminv b0, v1.16b */
+OP(vec_addv_b0_v1_16b, 0x4e31b820) /* addv b0, v1.16b */
+OP(vec_saddl_v0_4s_v1_4h_v2_4h, 0x0e620020) /* saddl v0.4s, v1.4h, v2.4h */
+OP(vec_uaddl_v0_4s_v1_4h_v2_4h, 0x2e620020) /* uaddl v0.4s, v1.4h, v2.4h */
+OP(vec_ssubl_v0_4s_v1_4h_v2_4h, 0x0e622020) /* ssubl v0.4s, v1.4h, v2.4h */
+OP(vec_usubl_v0_4s_v1_4h_v2_4h, 0x2e622020) /* usubl v0.4s, v1.4h, v2.4h */
+OP(vec_smull_v0_4s_v1_4h_v2_4h, 0x0e62c020) /* smull v0.4s, v1.4h, v2.4h */
+OP(vec_umull_v0_4s_v1_4h_v2_4h, 0x2e62c020) /* umull v0.4s, v1.4h, v2.4h */
+OP(vec_smlal_v0_4s_v1_4h_v2_4h, 0x0e628020) /* smlal v0.4s, v1.4h, v2.4h */
+OP(vec_umlal_v0_4s_v1_4h_v2_4h, 0x2e628020) /* umlal v0.4s, v1.4h, v2.4h */
+OP(vec_smlsl_v0_4s_v1_4h_v2_4h, 0x0e62a020) /* smlsl v0.4s, v1.4h, v2.4h */
+OP(vec_umlsl_v0_4s_v1_4h_v2_4h, 0x2e62a020) /* umlsl v0.4s, v1.4h, v2.4h */
+OP(vec_sabdl_v0_4s_v1_4h_v2_4h, 0x0e627020) /* sabdl v0.4s, v1.4h, v2.4h */
+OP(vec_uabdl_v0_4s_v1_4h_v2_4h, 0x2e627020) /* uabdl v0.4s, v1.4h, v2.4h */
+OP(vec_sabal_v0_4s_v1_4h_v2_4h, 0x0e625020) /* sabal v0.4s, v1.4h, v2.4h */
+OP(vec_uabal_v0_4s_v1_4h_v2_4h, 0x2e625020) /* uabal v0.4s, v1.4h, v2.4h */
+OP(vec_saddw_v0_4s_v1_4s_v2_4h, 0x0e621020) /* saddw v0.4s, v1.4s, v2.4h */
+OP(vec_uaddw_v0_4s_v1_4s_v2_4h, 0x2e621020) /* uaddw v0.4s, v1.4s, v2.4h */
+OP(vec_ssubw_v0_4s_v1_4s_v2_4h, 0x0e623020) /* ssubw v0.4s, v1.4s, v2.4h */
+OP(vec_usubw_v0_4s_v1_4s_v2_4h, 0x2e623020) /* usubw v0.4s, v1.4s, v2.4h */
+OP(vec_sqxtn_v0_4h_v1_4s, 0x0e614820) /* sqxtn v0.4h, v1.4s */
+OP(vec_uqxtn_v0_4h_v1_4s, 0x2e614820) /* uqxtn v0.4h, v1.4s */
+OP(vec_sqxtun_v0_4h_v1_4s, 0x2e612820) /* sqxtun v0.4h, v1.4s */
+OP(vec_xtn_v0_4h_v1_4s, 0x0e612820) /* xtn v0.4h, v1.4s */
+OP(vec_sqshrn_v0_4h_v1_4s_3, 0x0f1d9420) /* sqshrn v0.4h, v1.4s, #3 */
+OP(vec_uqshrn_v0_4h_v1_4s_3, 0x2f1d9420) /* uqshrn v0.4h, v1.4s, #3 */
+OP(vec_sqshrun_v0_4h_v1_4s_3, 0x2f1d8420) /* sqshrun v0.4h, v1.4s, #3 */
+OP(vec_sqrshrn_v0_4h_v1_4s_3, 0x0f1d9c20) /* sqrshrn v0.4h, v1.4s, #3 */
+OP(vec_uqrshrn_v0_4h_v1_4s_3, 0x2f1d9c20) /* uqrshrn v0.4h, v1.4s, #3 */
+OP(vec_sqrshrun_v0_4h_v1_4s_3, 0x2f1d8c20) /* sqrshrun v0.4h, v1.4s, #3 */
+OP(vec_shrn_v0_4h_v1_4s_3, 0x0f1d8420) /* shrn v0.4h, v1.4s, #3 */
+OP(vec_rshrn_v0_4h_v1_4s_3, 0x0f1d8c20) /* rshrn v0.4h, v1.4s, #3 */
+OP(vec_addhn_v0_4h_v1_4s_v2_4s, 0x0e624020) /* addhn v0.4h, v1.4s, v2.4s */
+OP(vec_subhn_v0_4h_v1_4s_v2_4s, 0x0e626020) /* subhn v0.4h, v1.4s, v2.4s */
+OP(vec_raddhn_v0_4h_v1_4s_v2_4s, 0x2e624020) /* raddhn v0.4h, v1.4s, v2.4s */
+OP(vec_rsubhn_v0_4h_v1_4s_v2_4s, 0x2e626020) /* rsubhn v0.4h, v1.4s, v2.4s */
+OP(vec_saddl2_v0_4s_v1_8h_v2_8h, 0x4e620020) /* saddl2 v0.4s, v1.8h, v2.8h */
+OP(vec_uaddl2_v0_4s_v1_8h_v2_8h, 0x6e620020) /* uaddl2 v0.4s, v1.8h, v2.8h */
+OP(vec_ssubl2_v0_4s_v1_8h_v2_8h, 0x4e622020) /* ssubl2 v0.4s, v1.8h, v2.8h */
+OP(vec_usubl2_v0_4s_v1_8h_v2_8h, 0x6e622020) /* usubl2 v0.4s, v1.8h, v2.8h */
+OP(vec_smull2_v0_4s_v1_8h_v2_8h, 0x4e62c020) /* smull2 v0.4s, v1.8h, v2.8h */
+OP(vec_umull2_v0_4s_v1_8h_v2_8h, 0x6e62c020) /* umull2 v0.4s, v1.8h, v2.8h */
+OP(vec_smlal2_v0_4s_v1_8h_v2_8h, 0x4e628020) /* smlal2 v0.4s, v1.8h, v2.8h */
+OP(vec_umlal2_v0_4s_v1_8h_v2_8h, 0x6e628020) /* umlal2 v0.4s, v1.8h, v2.8h */
+OP(vec_smlsl2_v0_4s_v1_8h_v2_8h, 0x4e62a020) /* smlsl2 v0.4s, v1.8h, v2.8h */
+OP(vec_umlsl2_v0_4s_v1_8h_v2_8h, 0x6e62a020) /* umlsl2 v0.4s, v1.8h, v2.8h */
+OP(vec_sabdl2_v0_4s_v1_8h_v2_8h, 0x4e627020) /* sabdl2 v0.4s, v1.8h, v2.8h */
+OP(vec_uabdl2_v0_4s_v1_8h_v2_8h, 0x6e627020) /* uabdl2 v0.4s, v1.8h, v2.8h */
+OP(vec_sabal2_v0_4s_v1_8h_v2_8h, 0x4e625020) /* sabal2 v0.4s, v1.8h, v2.8h */
+OP(vec_uabal2_v0_4s_v1_8h_v2_8h, 0x6e625020) /* uabal2 v0.4s, v1.8h, v2.8h */
+OP(vec_saddw2_v0_4s_v1_4s_v2_8h, 0x4e621020) /* saddw2 v0.4s, v1.4s, v2.8h */
+OP(vec_uaddw2_v0_4s_v1_4s_v2_8h, 0x6e621020) /* uaddw2 v0.4s, v1.4s, v2.8h */
+OP(vec_ssubw2_v0_4s_v1_4s_v2_8h, 0x4e623020) /* ssubw2 v0.4s, v1.4s, v2.8h */
+OP(vec_usubw2_v0_4s_v1_4s_v2_8h, 0x6e623020) /* usubw2 v0.4s, v1.4s, v2.8h */
+OP(vec_sqxtn2_v0_8h_v1_4s, 0x4e614820) /* sqxtn2 v0.8h, v1.4s */
+OP(vec_uqxtn2_v0_8h_v1_4s, 0x6e614820) /* uqxtn2 v0.8h, v1.4s */
+OP(vec_sqxtun2_v0_8h_v1_4s, 0x6e612820) /* sqxtun2 v0.8h, v1.4s */
+OP(vec_xtn2_v0_8h_v1_4s, 0x4e612820) /* xtn2 v0.8h, v1.4s */
+OP(vec_sqshrn2_v0_8h_v1_4s_3, 0x4f1d9420) /* sqshrn2 v0.8h, v1.4s, #3 */
+OP(vec_uqshrn2_v0_8h_v1_4s_3, 0x6f1d9420) /* uqshrn2 v0.8h, v1.4s, #3 */
+OP(vec_sqshrun2_v0_8h_v1_4s_3, 0x6f1d8420) /* sqshrun2 v0.8h, v1.4s, #3 */
+OP(vec_sqrshrn2_v0_8h_v1_4s_3, 0x4f1d9c20) /* sqrshrn2 v0.8h, v1.4s, #3 */
+OP(vec_uqrshrn2_v0_8h_v1_4s_3, 0x6f1d9c20) /* uqrshrn2 v0.8h, v1.4s, #3 */
+OP(vec_sqrshrun2_v0_8h_v1_4s_3, 0x6f1d8c20) /* sqrshrun2 v0.8h, v1.4s, #3 */
+OP(vec_shrn2_v0_8h_v1_4s_3, 0x4f1d8420) /* shrn2 v0.8h, v1.4s, #3 */
+OP(vec_rshrn2_v0_8h_v1_4s_3, 0x4f1d8c20) /* rshrn2 v0.8h, v1.4s, #3 */
+OP(vec_addhn2_v0_8h_v1_4s_v2_4s, 0x4e624020) /* addhn2 v0.8h, v1.4s, v2.4s */
+OP(vec_subhn2_v0_8h_v1_4s_v2_4s, 0x4e626020) /* subhn2 v0.8h, v1.4s, v2.4s */
+OP(vec_raddhn2_v0_8h_v1_4s_v2_4s, 0x6e624020) /* raddhn2 v0.8h, v1.4s, v2.4s */
+OP(vec_rsubhn2_v0_8h_v1_4s_v2_4s, 0x6e626020) /* rsubhn2 v0.8h, v1.4s, v2.4s */
+OP(vec_shadd_v0_4h_v1_4h_v2_4h, 0x0e620420) /* shadd v0.4h, v1.4h, v2.4h */
+OP(vec_uhadd_v0_4h_v1_4h_v2_4h, 0x2e620420) /* uhadd v0.4h, v1.4h, v2.4h */
+OP(vec_srhadd_v0_4h_v1_4h_v2_4h, 0x0e621420) /* srhadd v0.4h, v1.4h, v2.4h */
+OP(vec_urhadd_v0_4h_v1_4h_v2_4h, 0x2e621420) /* urhadd v0.4h, v1.4h, v2.4h */
+OP(vec_shsub_v0_4h_v1_4h_v2_4h, 0x0e622420) /* shsub v0.4h, v1.4h, v2.4h */
+OP(vec_uhsub_v0_4h_v1_4h_v2_4h, 0x2e622420) /* uhsub v0.4h, v1.4h, v2.4h */
+OP(vec_sabd_v0_4h_v1_4h_v2_4h, 0x0e627420) /* sabd v0.4h, v1.4h, v2.4h */
+OP(vec_uabd_v0_4h_v1_4h_v2_4h, 0x2e627420) /* uabd v0.4h, v1.4h, v2.4h */
+OP(vec_saba_v0_4h_v1_4h_v2_4h, 0x0e627c20) /* saba v0.4h, v1.4h, v2.4h */
+OP(vec_uaba_v0_4h_v1_4h_v2_4h, 0x2e627c20) /* uaba v0.4h, v1.4h, v2.4h */
+OP(vec_smaxp_v0_4h_v1_4h_v2_4h, 0x0e62a420) /* smaxp v0.4h, v1.4h, v2.4h */
+OP(vec_sminp_v0_4h_v1_4h_v2_4h, 0x0e62ac20) /* sminp v0.4h, v1.4h, v2.4h */
+OP(vec_umaxp_v0_4h_v1_4h_v2_4h, 0x2e62a420) /* umaxp v0.4h, v1.4h, v2.4h */
+OP(vec_uminp_v0_4h_v1_4h_v2_4h, 0x2e62ac20) /* uminp v0.4h, v1.4h, v2.4h */
+OP(vec_addp_v0_4h_v1_4h_v2_4h, 0x0e62bc20) /* addp v0.4h, v1.4h, v2.4h */
+OP(vec_saddlv_s0_v1_4h, 0x0e703820) /* saddlv s0, v1.4h */
+OP(vec_uaddlv_s0_v1_4h, 0x2e703820) /* uaddlv s0, v1.4h */
+OP(vec_smaxv_h0_v1_4h, 0x0e70a820) /* smaxv h0, v1.4h */
+OP(vec_sminv_h0_v1_4h, 0x0e71a820) /* sminv h0, v1.4h */
+OP(vec_umaxv_h0_v1_4h, 0x2e70a820) /* umaxv h0, v1.4h */
+OP(vec_uminv_h0_v1_4h, 0x2e71a820) /* uminv h0, v1.4h */
+OP(vec_addv_h0_v1_4h, 0x0e71b820) /* addv h0, v1.4h */
+OP(vec_shadd_v0_8h_v1_8h_v2_8h, 0x4e620420) /* shadd v0.8h, v1.8h, v2.8h */
+OP(vec_uhadd_v0_8h_v1_8h_v2_8h, 0x6e620420) /* uhadd v0.8h, v1.8h, v2.8h */
+OP(vec_srhadd_v0_8h_v1_8h_v2_8h, 0x4e621420) /* srhadd v0.8h, v1.8h, v2.8h */
+OP(vec_urhadd_v0_8h_v1_8h_v2_8h, 0x6e621420) /* urhadd v0.8h, v1.8h, v2.8h */
+OP(vec_shsub_v0_8h_v1_8h_v2_8h, 0x4e622420) /* shsub v0.8h, v1.8h, v2.8h */
+OP(vec_uhsub_v0_8h_v1_8h_v2_8h, 0x6e622420) /* uhsub v0.8h, v1.8h, v2.8h */
+OP(vec_sabd_v0_8h_v1_8h_v2_8h, 0x4e627420) /* sabd v0.8h, v1.8h, v2.8h */
+OP(vec_uabd_v0_8h_v1_8h_v2_8h, 0x6e627420) /* uabd v0.8h, v1.8h, v2.8h */
+OP(vec_saba_v0_8h_v1_8h_v2_8h, 0x4e627c20) /* saba v0.8h, v1.8h, v2.8h */
+OP(vec_uaba_v0_8h_v1_8h_v2_8h, 0x6e627c20) /* uaba v0.8h, v1.8h, v2.8h */
+OP(vec_smaxp_v0_8h_v1_8h_v2_8h, 0x4e62a420) /* smaxp v0.8h, v1.8h, v2.8h */
+OP(vec_sminp_v0_8h_v1_8h_v2_8h, 0x4e62ac20) /* sminp v0.8h, v1.8h, v2.8h */
+OP(vec_umaxp_v0_8h_v1_8h_v2_8h, 0x6e62a420) /* umaxp v0.8h, v1.8h, v2.8h */
+OP(vec_uminp_v0_8h_v1_8h_v2_8h, 0x6e62ac20) /* uminp v0.8h, v1.8h, v2.8h */
+OP(vec_addp_v0_8h_v1_8h_v2_8h, 0x4e62bc20) /* addp v0.8h, v1.8h, v2.8h */
+OP(vec_saddlv_s0_v1_8h, 0x4e703820) /* saddlv s0, v1.8h */
+OP(vec_uaddlv_s0_v1_8h, 0x6e703820) /* uaddlv s0, v1.8h */
+OP(vec_smaxv_h0_v1_8h, 0x4e70a820) /* smaxv h0, v1.8h */
+OP(vec_sminv_h0_v1_8h, 0x4e71a820) /* sminv h0, v1.8h */
+OP(vec_umaxv_h0_v1_8h, 0x6e70a820) /* umaxv h0, v1.8h */
+OP(vec_uminv_h0_v1_8h, 0x6e71a820) /* uminv h0, v1.8h */
+OP(vec_addv_h0_v1_8h, 0x4e71b820) /* addv h0, v1.8h */
+OP(vec_saddl_v0_2d_v1_2s_v2_2s, 0x0ea20020) /* saddl v0.2d, v1.2s, v2.2s */
+OP(vec_uaddl_v0_2d_v1_2s_v2_2s, 0x2ea20020) /* uaddl v0.2d, v1.2s, v2.2s */
+OP(vec_ssubl_v0_2d_v1_2s_v2_2s, 0x0ea22020) /* ssubl v0.2d, v1.2s, v2.2s */
+OP(vec_usubl_v0_2d_v1_2s_v2_2s, 0x2ea22020) /* usubl v0.2d, v1.2s, v2.2s */
+OP(vec_smull_v0_2d_v1_2s_v2_2s, 0x0ea2c020) /* smull v0.2d, v1.2s, v2.2s */
+OP(vec_umull_v0_2d_v1_2s_v2_2s, 0x2ea2c020) /* umull v0.2d, v1.2s, v2.2s */
+OP(vec_smlal_v0_2d_v1_2s_v2_2s, 0x0ea28020) /* smlal v0.2d, v1.2s, v2.2s */
+OP(vec_umlal_v0_2d_v1_2s_v2_2s, 0x2ea28020) /* umlal v0.2d, v1.2s, v2.2s */
+OP(vec_smlsl_v0_2d_v1_2s_v2_2s, 0x0ea2a020) /* smlsl v0.2d, v1.2s, v2.2s */
+OP(vec_umlsl_v0_2d_v1_2s_v2_2s, 0x2ea2a020) /* umlsl v0.2d, v1.2s, v2.2s */
+OP(vec_sabdl_v0_2d_v1_2s_v2_2s, 0x0ea27020) /* sabdl v0.2d, v1.2s, v2.2s */
+OP(vec_uabdl_v0_2d_v1_2s_v2_2s, 0x2ea27020) /* uabdl v0.2d, v1.2s, v2.2s */
+OP(vec_sabal_v0_2d_v1_2s_v2_2s, 0x0ea25020) /* sabal v0.2d, v1.2s, v2.2s */
+OP(vec_uabal_v0_2d_v1_2s_v2_2s, 0x2ea25020) /* uabal v0.2d, v1.2s, v2.2s */
+OP(vec_saddw_v0_2d_v1_2d_v2_2s, 0x0ea21020) /* saddw v0.2d, v1.2d, v2.2s */
+OP(vec_uaddw_v0_2d_v1_2d_v2_2s, 0x2ea21020) /* uaddw v0.2d, v1.2d, v2.2s */
+OP(vec_ssubw_v0_2d_v1_2d_v2_2s, 0x0ea23020) /* ssubw v0.2d, v1.2d, v2.2s */
+OP(vec_usubw_v0_2d_v1_2d_v2_2s, 0x2ea23020) /* usubw v0.2d, v1.2d, v2.2s */
+OP(vec_sqxtn_v0_2s_v1_2d, 0x0ea14820) /* sqxtn v0.2s, v1.2d */
+OP(vec_uqxtn_v0_2s_v1_2d, 0x2ea14820) /* uqxtn v0.2s, v1.2d */
+OP(vec_sqxtun_v0_2s_v1_2d, 0x2ea12820) /* sqxtun v0.2s, v1.2d */
+OP(vec_xtn_v0_2s_v1_2d, 0x0ea12820) /* xtn v0.2s, v1.2d */
+OP(vec_sqshrn_v0_2s_v1_2d_3, 0x0f3d9420) /* sqshrn v0.2s, v1.2d, #3 */
+OP(vec_uqshrn_v0_2s_v1_2d_3, 0x2f3d9420) /* uqshrn v0.2s, v1.2d, #3 */
+OP(vec_sqshrun_v0_2s_v1_2d_3, 0x2f3d8420) /* sqshrun v0.2s, v1.2d, #3 */
+OP(vec_sqrshrn_v0_2s_v1_2d_3, 0x0f3d9c20) /* sqrshrn v0.2s, v1.2d, #3 */
+OP(vec_uqrshrn_v0_2s_v1_2d_3, 0x2f3d9c20) /* uqrshrn v0.2s, v1.2d, #3 */
+OP(vec_sqrshrun_v0_2s_v1_2d_3, 0x2f3d8c20) /* sqrshrun v0.2s, v1.2d, #3 */
+OP(vec_shrn_v0_2s_v1_2d_3, 0x0f3d8420) /* shrn v0.2s, v1.2d, #3 */
+OP(vec_rshrn_v0_2s_v1_2d_3, 0x0f3d8c20) /* rshrn v0.2s, v1.2d, #3 */
+OP(vec_addhn_v0_2s_v1_2d_v2_2d, 0x0ea24020) /* addhn v0.2s, v1.2d, v2.2d */
+OP(vec_subhn_v0_2s_v1_2d_v2_2d, 0x0ea26020) /* subhn v0.2s, v1.2d, v2.2d */
+OP(vec_raddhn_v0_2s_v1_2d_v2_2d, 0x2ea24020) /* raddhn v0.2s, v1.2d, v2.2d */
+OP(vec_rsubhn_v0_2s_v1_2d_v2_2d, 0x2ea26020) /* rsubhn v0.2s, v1.2d, v2.2d */
+OP(vec_saddl2_v0_2d_v1_4s_v2_4s, 0x4ea20020) /* saddl2 v0.2d, v1.4s, v2.4s */
+OP(vec_uaddl2_v0_2d_v1_4s_v2_4s, 0x6ea20020) /* uaddl2 v0.2d, v1.4s, v2.4s */
+OP(vec_ssubl2_v0_2d_v1_4s_v2_4s, 0x4ea22020) /* ssubl2 v0.2d, v1.4s, v2.4s */
+OP(vec_usubl2_v0_2d_v1_4s_v2_4s, 0x6ea22020) /* usubl2 v0.2d, v1.4s, v2.4s */
+OP(vec_smull2_v0_2d_v1_4s_v2_4s, 0x4ea2c020) /* smull2 v0.2d, v1.4s, v2.4s */
+OP(vec_umull2_v0_2d_v1_4s_v2_4s, 0x6ea2c020) /* umull2 v0.2d, v1.4s, v2.4s */
+OP(vec_smlal2_v0_2d_v1_4s_v2_4s, 0x4ea28020) /* smlal2 v0.2d, v1.4s, v2.4s */
+OP(vec_umlal2_v0_2d_v1_4s_v2_4s, 0x6ea28020) /* umlal2 v0.2d, v1.4s, v2.4s */
+OP(vec_smlsl2_v0_2d_v1_4s_v2_4s, 0x4ea2a020) /* smlsl2 v0.2d, v1.4s, v2.4s */
+OP(vec_umlsl2_v0_2d_v1_4s_v2_4s, 0x6ea2a020) /* umlsl2 v0.2d, v1.4s, v2.4s */
+OP(vec_sabdl2_v0_2d_v1_4s_v2_4s, 0x4ea27020) /* sabdl2 v0.2d, v1.4s, v2.4s */
+OP(vec_uabdl2_v0_2d_v1_4s_v2_4s, 0x6ea27020) /* uabdl2 v0.2d, v1.4s, v2.4s */
+OP(vec_sabal2_v0_2d_v1_4s_v2_4s, 0x4ea25020) /* sabal2 v0.2d, v1.4s, v2.4s */
+OP(vec_uabal2_v0_2d_v1_4s_v2_4s, 0x6ea25020) /* uabal2 v0.2d, v1.4s, v2.4s */
+OP(vec_saddw2_v0_2d_v1_2d_v2_4s, 0x4ea21020) /* saddw2 v0.2d, v1.2d, v2.4s */
+OP(vec_uaddw2_v0_2d_v1_2d_v2_4s, 0x6ea21020) /* uaddw2 v0.2d, v1.2d, v2.4s */
+OP(vec_ssubw2_v0_2d_v1_2d_v2_4s, 0x4ea23020) /* ssubw2 v0.2d, v1.2d, v2.4s */
+OP(vec_usubw2_v0_2d_v1_2d_v2_4s, 0x6ea23020) /* usubw2 v0.2d, v1.2d, v2.4s */
+OP(vec_sqxtn2_v0_4s_v1_2d, 0x4ea14820) /* sqxtn2 v0.4s, v1.2d */
+OP(vec_uqxtn2_v0_4s_v1_2d, 0x6ea14820) /* uqxtn2 v0.4s, v1.2d */
+OP(vec_sqxtun2_v0_4s_v1_2d, 0x6ea12820) /* sqxtun2 v0.4s, v1.2d */
+OP(vec_xtn2_v0_4s_v1_2d, 0x4ea12820) /* xtn2 v0.4s, v1.2d */
+OP(vec_sqshrn2_v0_4s_v1_2d_3, 0x4f3d9420) /* sqshrn2 v0.4s, v1.2d, #3 */
+OP(vec_uqshrn2_v0_4s_v1_2d_3, 0x6f3d9420) /* uqshrn2 v0.4s, v1.2d, #3 */
+OP(vec_sqshrun2_v0_4s_v1_2d_3, 0x6f3d8420) /* sqshrun2 v0.4s, v1.2d, #3 */
+OP(vec_sqrshrn2_v0_4s_v1_2d_3, 0x4f3d9c20) /* sqrshrn2 v0.4s, v1.2d, #3 */
+OP(vec_uqrshrn2_v0_4s_v1_2d_3, 0x6f3d9c20) /* uqrshrn2 v0.4s, v1.2d, #3 */
+OP(vec_sqrshrun2_v0_4s_v1_2d_3, 0x6f3d8c20) /* sqrshrun2 v0.4s, v1.2d, #3 */
+OP(vec_shrn2_v0_4s_v1_2d_3, 0x4f3d8420) /* shrn2 v0.4s, v1.2d, #3 */
+OP(vec_rshrn2_v0_4s_v1_2d_3, 0x4f3d8c20) /* rshrn2 v0.4s, v1.2d, #3 */
+OP(vec_addhn2_v0_4s_v1_2d_v2_2d, 0x4ea24020) /* addhn2 v0.4s, v1.2d, v2.2d */
+OP(vec_subhn2_v0_4s_v1_2d_v2_2d, 0x4ea26020) /* subhn2 v0.4s, v1.2d, v2.2d */
+OP(vec_raddhn2_v0_4s_v1_2d_v2_2d, 0x6ea24020) /* raddhn2 v0.4s, v1.2d, v2.2d */
+OP(vec_rsubhn2_v0_4s_v1_2d_v2_2d, 0x6ea26020) /* rsubhn2 v0.4s, v1.2d, v2.2d */
+OP(vec_shadd_v0_2s_v1_2s_v2_2s, 0x0ea20420) /* shadd v0.2s, v1.2s, v2.2s */
+OP(vec_uhadd_v0_2s_v1_2s_v2_2s, 0x2ea20420) /* uhadd v0.2s, v1.2s, v2.2s */
+OP(vec_srhadd_v0_2s_v1_2s_v2_2s, 0x0ea21420) /* srhadd v0.2s, v1.2s, v2.2s */
+OP(vec_urhadd_v0_2s_v1_2s_v2_2s, 0x2ea21420) /* urhadd v0.2s, v1.2s, v2.2s */
+OP(vec_shsub_v0_2s_v1_2s_v2_2s, 0x0ea22420) /* shsub v0.2s, v1.2s, v2.2s */
+OP(vec_uhsub_v0_2s_v1_2s_v2_2s, 0x2ea22420) /* uhsub v0.2s, v1.2s, v2.2s */
+OP(vec_sabd_v0_2s_v1_2s_v2_2s, 0x0ea27420) /* sabd v0.2s, v1.2s, v2.2s */
+OP(vec_uabd_v0_2s_v1_2s_v2_2s, 0x2ea27420) /* uabd v0.2s, v1.2s, v2.2s */
+OP(vec_saba_v0_2s_v1_2s_v2_2s, 0x0ea27c20) /* saba v0.2s, v1.2s, v2.2s */
+OP(vec_uaba_v0_2s_v1_2s_v2_2s, 0x2ea27c20) /* uaba v0.2s, v1.2s, v2.2s */
+OP(vec_smaxp_v0_2s_v1_2s_v2_2s, 0x0ea2a420) /* smaxp v0.2s, v1.2s, v2.2s */
+OP(vec_sminp_v0_2s_v1_2s_v2_2s, 0x0ea2ac20) /* sminp v0.2s, v1.2s, v2.2s */
+OP(vec_umaxp_v0_2s_v1_2s_v2_2s, 0x2ea2a420) /* umaxp v0.2s, v1.2s, v2.2s */
+OP(vec_uminp_v0_2s_v1_2s_v2_2s, 0x2ea2ac20) /* uminp v0.2s, v1.2s, v2.2s */
+OP(vec_addp_v0_2s_v1_2s_v2_2s, 0x0ea2bc20) /* addp v0.2s, v1.2s, v2.2s */
+OP(vec_shadd_v0_4s_v1_4s_v2_4s, 0x4ea20420) /* shadd v0.4s, v1.4s, v2.4s */
+OP(vec_uhadd_v0_4s_v1_4s_v2_4s, 0x6ea20420) /* uhadd v0.4s, v1.4s, v2.4s */
+OP(vec_srhadd_v0_4s_v1_4s_v2_4s, 0x4ea21420) /* srhadd v0.4s, v1.4s, v2.4s */
+OP(vec_urhadd_v0_4s_v1_4s_v2_4s, 0x6ea21420) /* urhadd v0.4s, v1.4s, v2.4s */
+OP(vec_shsub_v0_4s_v1_4s_v2_4s, 0x4ea22420) /* shsub v0.4s, v1.4s, v2.4s */
+OP(vec_uhsub_v0_4s_v1_4s_v2_4s, 0x6ea22420) /* uhsub v0.4s, v1.4s, v2.4s */
+OP(vec_sabd_v0_4s_v1_4s_v2_4s, 0x4ea27420) /* sabd v0.4s, v1.4s, v2.4s */
+OP(vec_uabd_v0_4s_v1_4s_v2_4s, 0x6ea27420) /* uabd v0.4s, v1.4s, v2.4s */
+OP(vec_saba_v0_4s_v1_4s_v2_4s, 0x4ea27c20) /* saba v0.4s, v1.4s, v2.4s */
+OP(vec_uaba_v0_4s_v1_4s_v2_4s, 0x6ea27c20) /* uaba v0.4s, v1.4s, v2.4s */
+OP(vec_smaxp_v0_4s_v1_4s_v2_4s, 0x4ea2a420) /* smaxp v0.4s, v1.4s, v2.4s */
+OP(vec_sminp_v0_4s_v1_4s_v2_4s, 0x4ea2ac20) /* sminp v0.4s, v1.4s, v2.4s */
+OP(vec_umaxp_v0_4s_v1_4s_v2_4s, 0x6ea2a420) /* umaxp v0.4s, v1.4s, v2.4s */
+OP(vec_uminp_v0_4s_v1_4s_v2_4s, 0x6ea2ac20) /* uminp v0.4s, v1.4s, v2.4s */
+OP(vec_addp_v0_4s_v1_4s_v2_4s, 0x4ea2bc20) /* addp v0.4s, v1.4s, v2.4s */
+OP(vec_saddlv_d0_v1_4s, 0x4eb03820) /* saddlv d0, v1.4s */
+OP(vec_uaddlv_d0_v1_4s, 0x6eb03820) /* uaddlv d0, v1.4s */
+OP(vec_smaxv_s0_v1_4s, 0x4eb0a820) /* smaxv s0, v1.4s */
+OP(vec_sminv_s0_v1_4s, 0x4eb1a820) /* sminv s0, v1.4s */
+OP(vec_umaxv_s0_v1_4s, 0x6eb0a820) /* umaxv s0, v1.4s */
+OP(vec_uminv_s0_v1_4s, 0x6eb1a820) /* uminv s0, v1.4s */
+OP(vec_addv_s0_v1_4s, 0x4eb1b820) /* addv s0, v1.4s */
+OP(vec_srshl_v0_8b_v1_8b_v2_8b, 0x0e225420) /* srshl v0.8b, v1.8b, v2.8b */
+OP(vec_urshl_v0_8b_v1_8b_v2_8b, 0x2e225420) /* urshl v0.8b, v1.8b, v2.8b */
+OP(vec_sqshl_v0_8b_v1_8b_v2_8b, 0x0e224c20) /* sqshl v0.8b, v1.8b, v2.8b */
+OP(vec_uqshl_v0_8b_v1_8b_v2_8b, 0x2e224c20) /* uqshl v0.8b, v1.8b, v2.8b */
+OP(vec_sqrshl_v0_8b_v1_8b_v2_8b, 0x0e225c20) /* sqrshl v0.8b, v1.8b, v2.8b */
+OP(vec_uqrshl_v0_8b_v1_8b_v2_8b, 0x2e225c20) /* uqrshl v0.8b, v1.8b, v2.8b */
+OP(vec_sri_v0_8b_v1_8b_3, 0x2f0d4420) /* sri v0.8b, v1.8b, #3 */
+OP(vec_sli_v0_8b_v1_8b_3, 0x2f0b5420) /* sli v0.8b, v1.8b, #3 */
+OP(vec_sshr_v0_8b_v1_8b_3, 0x0f0d0420) /* sshr v0.8b, v1.8b, #3 */
+OP(vec_ushr_v0_8b_v1_8b_3, 0x2f0d0420) /* ushr v0.8b, v1.8b, #3 */
+OP(vec_ssra_v0_8b_v1_8b_3, 0x0f0d1420) /* ssra v0.8b, v1.8b, #3 */
+OP(vec_usra_v0_8b_v1_8b_3, 0x2f0d1420) /* usra v0.8b, v1.8b, #3 */
+OP(vec_srshr_v0_8b_v1_8b_3, 0x0f0d2420) /* srshr v0.8b, v1.8b, #3 */
+OP(vec_urshr_v0_8b_v1_8b_3, 0x2f0d2420) /* urshr v0.8b, v1.8b, #3 */
+OP(vec_srsra_v0_8b_v1_8b_3, 0x0f0d3420) /* srsra v0.8b, v1.8b, #3 */
+OP(vec_ursra_v0_8b_v1_8b_3, 0x2f0d3420) /* ursra v0.8b, v1.8b, #3 */
+OP(vec_shl_v0_8b_v1_8b_3, 0x0f0b5420) /* shl v0.8b, v1.8b, #3 */
+OP(vec_sqshl_v0_8b_v1_8b_3, 0x0f0b7420) /* sqshl v0.8b, v1.8b, #3 */
+OP(vec_uqshl_v0_8b_v1_8b_3, 0x2f0b7420) /* uqshl v0.8b, v1.8b, #3 */
+OP(vec_sqshlu_v0_8b_v1_8b_3, 0x2f0b6420) /* sqshlu v0.8b, v1.8b, #3 */
+OP(vec_srshl_v0_16b_v1_16b_v2_16b, 0x4e225420) /* srshl v0.16b, v1.16b, v2.16b */
+OP(vec_urshl_v0_16b_v1_16b_v2_16b, 0x6e225420) /* urshl v0.16b, v1.16b, v2.16b */
+OP(vec_sqshl_v0_16b_v1_16b_v2_16b, 0x4e224c20) /* sqshl v0.16b, v1.16b, v2.16b */
+OP(vec_uqshl_v0_16b_v1_16b_v2_16b, 0x6e224c20) /* uqshl v0.16b, v1.16b, v2.16b */
+OP(vec_sqrshl_v0_16b_v1_16b_v2_16b, 0x4e225c20) /* sqrshl v0.16b, v1.16b, v2.16b */
+OP(vec_uqrshl_v0_16b_v1_16b_v2_16b, 0x6e225c20) /* uqrshl v0.16b, v1.16b, v2.16b */
+OP(vec_sri_v0_16b_v1_16b_3, 0x6f0d4420) /* sri v0.16b, v1.16b, #3 */
+OP(vec_sli_v0_16b_v1_16b_3, 0x6f0b5420) /* sli v0.16b, v1.16b, #3 */
+OP(vec_sshr_v0_16b_v1_16b_3, 0x4f0d0420) /* sshr v0.16b, v1.16b, #3 */
+OP(vec_ushr_v0_16b_v1_16b_3, 0x6f0d0420) /* ushr v0.16b, v1.16b, #3 */
+OP(vec_ssra_v0_16b_v1_16b_3, 0x4f0d1420) /* ssra v0.16b, v1.16b, #3 */
+OP(vec_usra_v0_16b_v1_16b_3, 0x6f0d1420) /* usra v0.16b, v1.16b, #3 */
+OP(vec_srshr_v0_16b_v1_16b_3, 0x4f0d2420) /* srshr v0.16b, v1.16b, #3 */
+OP(vec_urshr_v0_16b_v1_16b_3, 0x6f0d2420) /* urshr v0.16b, v1.16b, #3 */
+OP(vec_srsra_v0_16b_v1_16b_3, 0x4f0d3420) /* srsra v0.16b, v1.16b, #3 */
+OP(vec_ursra_v0_16b_v1_16b_3, 0x6f0d3420) /* ursra v0.16b, v1.16b, #3 */
+OP(vec_shl_v0_16b_v1_16b_3, 0x4f0b5420) /* shl v0.16b, v1.16b, #3 */
+OP(vec_sqshl_v0_16b_v1_16b_3, 0x4f0b7420) /* sqshl v0.16b, v1.16b, #3 */
+OP(vec_uqshl_v0_16b_v1_16b_3, 0x6f0b7420) /* uqshl v0.16b, v1.16b, #3 */
+OP(vec_sqshlu_v0_16b_v1_16b_3, 0x6f0b6420) /* sqshlu v0.16b, v1.16b, #3 */
+OP(vec_srshl_v0_4h_v1_4h_v2_4h, 0x0e625420) /* srshl v0.4h, v1.4h, v2.4h */
+OP(vec_urshl_v0_4h_v1_4h_v2_4h, 0x2e625420) /* urshl v0.4h, v1.4h, v2.4h */
+OP(vec_sqshl_v0_4h_v1_4h_v2_4h, 0x0e624c20) /* sqshl v0.4h, v1.4h, v2.4h */
+OP(vec_uqshl_v0_4h_v1_4h_v2_4h, 0x2e624c20) /* uqshl v0.4h, v1.4h, v2.4h */
+OP(vec_sqrshl_v0_4h_v1_4h_v2_4h, 0x0e625c20) /* sqrshl v0.4h, v1.4h, v2.4h */
+OP(vec_uqrshl_v0_4h_v1_4h_v2_4h, 0x2e625c20) /* uqrshl v0.4h, v1.4h, v2.4h */
+OP(vec_sri_v0_4h_v1_4h_3, 0x2f1d4420) /* sri v0.4h, v1.4h, #3 */
+OP(vec_sli_v0_4h_v1_4h_3, 0x2f135420) /* sli v0.4h, v1.4h, #3 */
+OP(vec_sshr_v0_4h_v1_4h_3, 0x0f1d0420) /* sshr v0.4h, v1.4h, #3 */
+OP(vec_ushr_v0_4h_v1_4h_3, 0x2f1d0420) /* ushr v0.4h, v1.4h, #3 */
+OP(vec_ssra_v0_4h_v1_4h_3, 0x0f1d1420) /* ssra v0.4h, v1.4h, #3 */
+OP(vec_usra_v0_4h_v1_4h_3, 0x2f1d1420) /* usra v0.4h, v1.4h, #3 */
+OP(vec_srshr_v0_4h_v1_4h_3, 0x0f1d2420) /* srshr v0.4h, v1.4h, #3 */
+OP(vec_urshr_v0_4h_v1_4h_3, 0x2f1d2420) /* urshr v0.4h, v1.4h, #3 */
+OP(vec_srsra_v0_4h_v1_4h_3, 0x0f1d3420) /* srsra v0.4h, v1.4h, #3 */
+OP(vec_ursra_v0_4h_v1_4h_3, 0x2f1d3420) /* ursra v0.4h, v1.4h, #3 */
+OP(vec_shl_v0_4h_v1_4h_3, 0x0f135420) /* shl v0.4h, v1.4h, #3 */
+OP(vec_sqshl_v0_4h_v1_4h_3, 0x0f137420) /* sqshl v0.4h, v1.4h, #3 */
+OP(vec_uqshl_v0_4h_v1_4h_3, 0x2f137420) /* uqshl v0.4h, v1.4h, #3 */
+OP(vec_sqshlu_v0_4h_v1_4h_3, 0x2f136420) /* sqshlu v0.4h, v1.4h, #3 */
+OP(vec_srshl_v0_8h_v1_8h_v2_8h, 0x4e625420) /* srshl v0.8h, v1.8h, v2.8h */
+OP(vec_urshl_v0_8h_v1_8h_v2_8h, 0x6e625420) /* urshl v0.8h, v1.8h, v2.8h */
+OP(vec_sqshl_v0_8h_v1_8h_v2_8h, 0x4e624c20) /* sqshl v0.8h, v1.8h, v2.8h */
+OP(vec_uqshl_v0_8h_v1_8h_v2_8h, 0x6e624c20) /* uqshl v0.8h, v1.8h, v2.8h */
+OP(vec_sqrshl_v0_8h_v1_8h_v2_8h, 0x4e625c20) /* sqrshl v0.8h, v1.8h, v2.8h */
+OP(vec_uqrshl_v0_8h_v1_8h_v2_8h, 0x6e625c20) /* uqrshl v0.8h, v1.8h, v2.8h */
+OP(vec_sri_v0_8h_v1_8h_3, 0x6f1d4420) /* sri v0.8h, v1.8h, #3 */
+OP(vec_sli_v0_8h_v1_8h_3, 0x6f135420) /* sli v0.8h, v1.8h, #3 */
+OP(vec_sshr_v0_8h_v1_8h_3, 0x4f1d0420) /* sshr v0.8h, v1.8h, #3 */
+OP(vec_ushr_v0_8h_v1_8h_3, 0x6f1d0420) /* ushr v0.8h, v1.8h, #3 */
+OP(vec_ssra_v0_8h_v1_8h_3, 0x4f1d1420) /* ssra v0.8h, v1.8h, #3 */
+OP(vec_usra_v0_8h_v1_8h_3, 0x6f1d1420) /* usra v0.8h, v1.8h, #3 */
+OP(vec_srshr_v0_8h_v1_8h_3, 0x4f1d2420) /* srshr v0.8h, v1.8h, #3 */
+OP(vec_urshr_v0_8h_v1_8h_3, 0x6f1d2420) /* urshr v0.8h, v1.8h, #3 */
+OP(vec_srsra_v0_8h_v1_8h_3, 0x4f1d3420) /* srsra v0.8h, v1.8h, #3 */
+OP(vec_ursra_v0_8h_v1_8h_3, 0x6f1d3420) /* ursra v0.8h, v1.8h, #3 */
+OP(vec_shl_v0_8h_v1_8h_3, 0x4f135420) /* shl v0.8h, v1.8h, #3 */
+OP(vec_sqshl_v0_8h_v1_8h_3, 0x4f137420) /* sqshl v0.8h, v1.8h, #3 */
+OP(vec_uqshl_v0_8h_v1_8h_3, 0x6f137420) /* uqshl v0.8h, v1.8h, #3 */
+OP(vec_sqshlu_v0_8h_v1_8h_3, 0x6f136420) /* sqshlu v0.8h, v1.8h, #3 */
+OP(vec_srshl_v0_2s_v1_2s_v2_2s, 0x0ea25420) /* srshl v0.2s, v1.2s, v2.2s */
+OP(vec_urshl_v0_2s_v1_2s_v2_2s, 0x2ea25420) /* urshl v0.2s, v1.2s, v2.2s */
+OP(vec_sqshl_v0_2s_v1_2s_v2_2s, 0x0ea24c20) /* sqshl v0.2s, v1.2s, v2.2s */
+OP(vec_uqshl_v0_2s_v1_2s_v2_2s, 0x2ea24c20) /* uqshl v0.2s, v1.2s, v2.2s */
+OP(vec_sqrshl_v0_2s_v1_2s_v2_2s, 0x0ea25c20) /* sqrshl v0.2s, v1.2s, v2.2s */
+OP(vec_uqrshl_v0_2s_v1_2s_v2_2s, 0x2ea25c20) /* uqrshl v0.2s, v1.2s, v2.2s */
+OP(vec_sri_v0_2s_v1_2s_3, 0x2f3d4420) /* sri v0.2s, v1.2s, #3 */
+OP(vec_sli_v0_2s_v1_2s_3, 0x2f235420) /* sli v0.2s, v1.2s, #3 */
+OP(vec_sshr_v0_2s_v1_2s_3, 0x0f3d0420) /* sshr v0.2s, v1.2s, #3 */
+OP(vec_ushr_v0_2s_v1_2s_3, 0x2f3d0420) /* ushr v0.2s, v1.2s, #3 */
+OP(vec_ssra_v0_2s_v1_2s_3, 0x0f3d1420) /* ssra v0.2s, v1.2s, #3 */
+OP(vec_usra_v0_2s_v1_2s_3, 0x2f3d1420) /* usra v0.2s, v1.2s, #3 */
+OP(vec_srshr_v0_2s_v1_2s_3, 0x0f3d2420) /* srshr v0.2s, v1.2s, #3 */
+OP(vec_urshr_v0_2s_v1_2s_3, 0x2f3d2420) /* urshr v0.2s, v1.2s, #3 */
+OP(vec_srsra_v0_2s_v1_2s_3, 0x0f3d3420) /* srsra v0.2s, v1.2s, #3 */
+OP(vec_ursra_v0_2s_v1_2s_3, 0x2f3d3420) /* ursra v0.2s, v1.2s, #3 */
+OP(vec_shl_v0_2s_v1_2s_3, 0x0f235420) /* shl v0.2s, v1.2s, #3 */
+OP(vec_sqshl_v0_2s_v1_2s_3, 0x0f237420) /* sqshl v0.2s, v1.2s, #3 */
+OP(vec_uqshl_v0_2s_v1_2s_3, 0x2f237420) /* uqshl v0.2s, v1.2s, #3 */
+OP(vec_sqshlu_v0_2s_v1_2s_3, 0x2f236420) /* sqshlu v0.2s, v1.2s, #3 */
+OP(vec_srshl_v0_4s_v1_4s_v2_4s, 0x4ea25420) /* srshl v0.4s, v1.4s, v2.4s */
+OP(vec_urshl_v0_4s_v1_4s_v2_4s, 0x6ea25420) /* urshl v0.4s, v1.4s, v2.4s */
+OP(vec_sqshl_v0_4s_v1_4s_v2_4s, 0x4ea24c20) /* sqshl v0.4s, v1.4s, v2.4s */
+OP(vec_uqshl_v0_4s_v1_4s_v2_4s, 0x6ea24c20) /* uqshl v0.4s, v1.4s, v2.4s */
+OP(vec_sqrshl_v0_4s_v1_4s_v2_4s, 0x4ea25c20) /* sqrshl v0.4s, v1.4s, v2.4s */
+OP(vec_uqrshl_v0_4s_v1_4s_v2_4s, 0x6ea25c20) /* uqrshl v0.4s, v1.4s, v2.4s */
+OP(vec_sri_v0_4s_v1_4s_3, 0x6f3d4420) /* sri v0.4s, v1.4s, #3 */
+OP(vec_sli_v0_4s_v1_4s_3, 0x6f235420) /* sli v0.4s, v1.4s, #3 */
+OP(vec_sshr_v0_4s_v1_4s_3, 0x4f3d0420) /* sshr v0.4s, v1.4s, #3 */
+OP(vec_ushr_v0_4s_v1_4s_3, 0x6f3d0420) /* ushr v0.4s, v1.4s, #3 */
+OP(vec_ssra_v0_4s_v1_4s_3, 0x4f3d1420) /* ssra v0.4s, v1.4s, #3 */
+OP(vec_usra_v0_4s_v1_4s_3, 0x6f3d1420) /* usra v0.4s, v1.4s, #3 */
+OP(vec_srshr_v0_4s_v1_4s_3, 0x4f3d2420) /* srshr v0.4s, v1.4s, #3 */
+OP(vec_urshr_v0_4s_v1_4s_3, 0x6f3d2420) /* urshr v0.4s, v1.4s, #3 */
+OP(vec_srsra_v0_4s_v1_4s_3, 0x4f3d3420) /* srsra v0.4s, v1.4s, #3 */
+OP(vec_ursra_v0_4s_v1_4s_3, 0x6f3d3420) /* ursra v0.4s, v1.4s, #3 */
+OP(vec_shl_v0_4s_v1_4s_3, 0x4f235420) /* shl v0.4s, v1.4s, #3 */
+OP(vec_sqshl_v0_4s_v1_4s_3, 0x4f237420) /* sqshl v0.4s, v1.4s, #3 */
+OP(vec_uqshl_v0_4s_v1_4s_3, 0x6f237420) /* uqshl v0.4s, v1.4s, #3 */
+OP(vec_sqshlu_v0_4s_v1_4s_3, 0x6f236420) /* sqshlu v0.4s, v1.4s, #3 */
+OP(vec_srshl_v0_2d_v1_2d_v2_2d, 0x4ee25420) /* srshl v0.2d, v1.2d, v2.2d */
+OP(vec_urshl_v0_2d_v1_2d_v2_2d, 0x6ee25420) /* urshl v0.2d, v1.2d, v2.2d */
+OP(vec_sqshl_v0_2d_v1_2d_v2_2d, 0x4ee24c20) /* sqshl v0.2d, v1.2d, v2.2d */
+OP(vec_uqshl_v0_2d_v1_2d_v2_2d, 0x6ee24c20) /* uqshl v0.2d, v1.2d, v2.2d */
+OP(vec_sqrshl_v0_2d_v1_2d_v2_2d, 0x4ee25c20) /* sqrshl v0.2d, v1.2d, v2.2d */
+OP(vec_uqrshl_v0_2d_v1_2d_v2_2d, 0x6ee25c20) /* uqrshl v0.2d, v1.2d, v2.2d */
+OP(vec_sri_v0_2d_v1_2d_3, 0x6f7d4420) /* sri v0.2d, v1.2d, #3 */
+OP(vec_sli_v0_2d_v1_2d_3, 0x6f435420) /* sli v0.2d, v1.2d, #3 */
+OP(vec_sshr_v0_2d_v1_2d_3, 0x4f7d0420) /* sshr v0.2d, v1.2d, #3 */
+OP(vec_ushr_v0_2d_v1_2d_3, 0x6f7d0420) /* ushr v0.2d, v1.2d, #3 */
+OP(vec_ssra_v0_2d_v1_2d_3, 0x4f7d1420) /* ssra v0.2d, v1.2d, #3 */
+OP(vec_usra_v0_2d_v1_2d_3, 0x6f7d1420) /* usra v0.2d, v1.2d, #3 */
+OP(vec_srshr_v0_2d_v1_2d_3, 0x4f7d2420) /* srshr v0.2d, v1.2d, #3 */
+OP(vec_urshr_v0_2d_v1_2d_3, 0x6f7d2420) /* urshr v0.2d, v1.2d, #3 */
+OP(vec_srsra_v0_2d_v1_2d_3, 0x4f7d3420) /* srsra v0.2d, v1.2d, #3 */
+OP(vec_ursra_v0_2d_v1_2d_3, 0x6f7d3420) /* ursra v0.2d, v1.2d, #3 */
+OP(vec_shl_v0_2d_v1_2d_3, 0x4f435420) /* shl v0.2d, v1.2d, #3 */
+OP(vec_sqshl_v0_2d_v1_2d_3, 0x4f437420) /* sqshl v0.2d, v1.2d, #3 */
+OP(vec_uqshl_v0_2d_v1_2d_3, 0x6f437420) /* uqshl v0.2d, v1.2d, #3 */
+OP(vec_sqshlu_v0_2d_v1_2d_3, 0x6f436420) /* sqshlu v0.2d, v1.2d, #3 */
+OP(vec_pmul_v0_8b_v1_8b_v2_8b, 0x2e229c20) /* pmul v0.8b, v1.8b, v2.8b */
+OP(vec_pmul_v0_16b_v1_16b_v2_16b, 0x6e229c20) /* pmul v0.16b, v1.16b, v2.16b */
+OP(vec_pmull_v0_8h_v1_8b_v2_8b, 0x0e22e020) /* pmull v0.8h, v1.8b, v2.8b */
+OP(vec_pmull2_v0_8h_v1_16b_v2_16b, 0x4e22e020) /* pmull2 v0.8h, v1.16b, v2.16b */
+OP(vec_pmull_v0_1q_v1_1d_v2_1d, 0x0ee2e020) /* pmull v0.1q, v1.1d, v2.1d */
+OP(vec_pmull2_v0_1q_v1_2d_v2_2d, 0x4ee2e020) /* pmull2 v0.1q, v1.2d, v2.2d */
+OP(vec_sha1c_q0_s1_v2_4s, 0x5e020020) /* sha1c q0, s1, v2.4s */
+OP(vec_sha1m_q0_s1_v2_4s, 0x5e022020) /* sha1m q0, s1, v2.4s */
+OP(vec_sha1p_q0_s1_v2_4s, 0x5e021020) /* sha1p q0, s1, v2.4s */
+OP(vec_sha1h_s0_s1, 0x5e280820) /* sha1h s0, s1 */
+OP(vec_sha1su0_v0_4s_v1_4s_v2_4s, 0x5e023020) /* sha1su0 v0.4s, v1.4s, v2.4s */
+OP(vec_sha1su1_v0_4s_v1_4s, 0x5e281820) /* sha1su1 v0.4s, v1.4s */
+OP(vec_frecps_v0_4s_v1_4s_v2_4s, 0x4e22fc20) /* frecps v0.4s, v1.4s, v2.4s */
+OP(vec_frsqrts_v0_4s_v1_4s_v2_4s, 0x4ea2fc20) /* frsqrts v0.4s, v1.4s, v2.4s */
+OP(vec_fabd_v0_4s_v1_4s_v2_4s, 0x6ea2d420) /* fabd v0.4s, v1.4s, v2.4s */
+OP(vec_fmaxp_v0_4s_v1_4s_v2_4s, 0x6e22f420) /* fmaxp v0.4s, v1.4s, v2.4s */
+OP(vec_fminp_v0_4s_v1_4s_v2_4s, 0x6ea2f420) /* fminp v0.4s, v1.4s, v2.4s */
+OP(vec_fmaxnmp_v0_4s_v1_4s_v2_4s, 0x6e22c420) /* fmaxnmp v0.4s, v1.4s, v2.4s */
+OP(vec_fminnmp_v0_4s_v1_4s_v2_4s, 0x6ea2c420) /* fminnmp v0.4s, v1.4s, v2.4s */
+OP(vec_faddp_v0_4s_v1_4s_v2_4s, 0x6e22d420) /* faddp v0.4s, v1.4s, v2.4s */
+OP(vec_frecpe_v0_4s_v1_4s, 0x4ea1d820) /* frecpe v0.4s, v1.4s */
+OP(vec_frsqrte_v0_4s_v1_4s, 0x6ea1d820) /* frsqrte v0.4s, v1.4s */
+OP(vec_frintn_v0_4s_v1_4s, 0x4e218820) /* frintn v0.4s, v1.4s */
+OP(vec_frintm_v0_4s_v1_4s, 0x4e219820) /* frintm v0.4s, v1.4s */
+OP(vec_frintp_v0_4s_v1_4s, 0x4ea18820) /* frintp v0.4s, v1.4s */
+OP(vec_frintz_v0_4s_v1_4s, 0x4ea19820) /* frintz v0.4s, v1.4s */
+OP(vec_frinta_v0_4s_v1_4s, 0x6e218820) /* frinta v0.4s, v1.4s */
+OP(vec_frinti_v0_4s_v1_4s, 0x6ea19820) /* frinti v0.4s, v1.4s */
+OP(vec_frintx_v0_4s_v1_4s, 0x6e219820) /* frintx v0.4s, v1.4s */
+OP(vec_frecps_v0_2d_v1_2d_v2_2d, 0x4e62fc20) /* frecps v0.2d, v1.2d, v2.2d */
+OP(vec_frsqrts_v0_2d_v1_2d_v2_2d, 0x4ee2fc20) /* frsqrts v0.2d, v1.2d, v2.2d */
+OP(vec_fabd_v0_2d_v1_2d_v2_2d, 0x6ee2d420) /* fabd v0.2d, v1.2d, v2.2d */
+OP(vec_fmaxp_v0_2d_v1_2d_v2_2d, 0x6e62f420) /* fmaxp v0.2d, v1.2d, v2.2d */
+OP(vec_fminp_v0_2d_v1_2d_v2_2d, 0x6ee2f420) /* fminp v0.2d, v1.2d, v2.2d */
+OP(vec_fmaxnmp_v0_2d_v1_2d_v2_2d, 0x6e62c420) /* fmaxnmp v0.2d, v1.2d, v2.2d */
+OP(vec_fminnmp_v0_2d_v1_2d_v2_2d, 0x6ee2c420) /* fminnmp v0.2d, v1.2d, v2.2d */
+OP(vec_faddp_v0_2d_v1_2d_v2_2d, 0x6e62d420) /* faddp v0.2d, v1.2d, v2.2d */
+OP(vec_frecpe_v0_2d_v1_2d, 0x4ee1d820) /* frecpe v0.2d, v1.2d */
+OP(vec_frsqrte_v0_2d_v1_2d, 0x6ee1d820) /* frsqrte v0.2d, v1.2d */
+OP(vec_frintn_v0_2d_v1_2d, 0x4e618820) /* frintn v0.2d, v1.2d */
+OP(vec_frintm_v0_2d_v1_2d, 0x4e619820) /* frintm v0.2d, v1.2d */
+OP(vec_frintp_v0_2d_v1_2d, 0x4ee18820) /* frintp v0.2d, v1.2d */
+OP(vec_frintz_v0_2d_v1_2d, 0x4ee19820) /* frintz v0.2d, v1.2d */
+OP(vec_frinta_v0_2d_v1_2d, 0x6e618820) /* frinta v0.2d, v1.2d */
+OP(vec_frinti_v0_2d_v1_2d, 0x6ee19820) /* frinti v0.2d, v1.2d */
+OP(vec_frintx_v0_2d_v1_2d, 0x6e619820) /* frintx v0.2d, v1.2d */
+OP(vec_frecps_v0_8h_v1_8h_v2_8h, 0x4e423c20) /* frecps v0.8h, v1.8h, v2.8h */
+OP(vec_frsqrts_v0_8h_v1_8h_v2_8h, 0x4ec23c20) /* frsqrts v0.8h, v1.8h, v2.8h */
+OP(vec_fabd_v0_8h_v1_8h_v2_8h, 0x6ec21420) /* fabd v0.8h, v1.8h, v2.8h */
+OP(vec_fmaxp_v0_8h_v1_8h_v2_8h, 0x6e423420) /* fmaxp v0.8h, v1.8h, v2.8h */
+OP(vec_fminp_v0_8h_v1_8h_v2_8h, 0x6ec23420) /* fminp v0.8h, v1.8h, v2.8h */
+OP(vec_fmaxnmp_v0_8h_v1_8h_v2_8h, 0x6e420420) /* fmaxnmp v0.8h, v1.8h, v2.8h */
+OP(vec_fminnmp_v0_8h_v1_8h_v2_8h, 0x6ec20420) /* fminnmp v0.8h, v1.8h, v2.8h */
+OP(vec_faddp_v0_8h_v1_8h_v2_8h, 0x6e421420) /* faddp v0.8h, v1.8h, v2.8h */
+OP(vec_frecpe_v0_8h_v1_8h, 0x4ef9d820) /* frecpe v0.8h, v1.8h */
+OP(vec_frsqrte_v0_8h_v1_8h, 0x6ef9d820) /* frsqrte v0.8h, v1.8h */
+OP(vec_frintn_v0_8h_v1_8h, 0x4e798820) /* frintn v0.8h, v1.8h */
+OP(vec_frintm_v0_8h_v1_8h, 0x4e799820) /* frintm v0.8h, v1.8h */
+OP(vec_frintp_v0_8h_v1_8h, 0x4ef98820) /* frintp v0.8h, v1.8h */
+OP(vec_frintz_v0_8h_v1_8h, 0x4ef99820) /* frintz v0.8h, v1.8h */
+OP(vec_frinta_v0_8h_v1_8h, 0x6e798820) /* frinta v0.8h, v1.8h */
+OP(vec_frinti_v0_8h_v1_8h, 0x6ef99820) /* frinti v0.8h, v1.8h */
+OP(vec_frintx_v0_8h_v1_8h, 0x6e799820) /* frintx v0.8h, v1.8h */
+OP(vec_sdot_v0_2s_v1_8b_v2_8b, 0x0e829420) /* sdot v0.2s, v1.8b, v2.8b */
+OP(vec_udot_v0_2s_v1_8b_v2_8b, 0x2e829420) /* udot v0.2s, v1.8b, v2.8b */
+OP(vec_sdot_v0_4s_v1_16b_v2_4b_2, 0x4f82e820) /* sdot v0.4s, v1.16b, v2.4b[2] */
+OP(vec_udot_v0_4s_v1_16b_v2_4b_2, 0x6f82e820) /* udot v0.4s, v1.16b, v2.4b[2] */
+OP(vec_bfmmla_v0_4s_v1_8h_v2_8h, 0x6e42ec20) /* bfmmla v0.4s, v1.8h, v2.8h */
+OP(vec_smmla_v0_4s_v1_16b_v2_16b, 0x4e82a420) /* smmla v0.4s, v1.16b, v2.16b */
+OP(vec_ummla_v0_4s_v1_16b_v2_16b, 0x6e82a420) /* ummla v0.4s, v1.16b, v2.16b */
+OP(vec_usmmla_v0_4s_v1_16b_v2_16b, 0x4e82ac20) /* usmmla v0.4s, v1.16b, v2.16b */
+
+/* Scalar and indexed SIMD, mixed precision, complex arithmetic and cryptography. */
+OP(vec_sqadd_b0_b1_b2, 0x5e220c20) /* sqadd b0, b1, b2 */
+OP(vec_uqadd_b0_b1_b2, 0x7e220c20) /* uqadd b0, b1, b2 */
+OP(vec_sqsub_b0_b1_b2, 0x5e222c20) /* sqsub b0, b1, b2 */
+OP(vec_uqsub_b0_b1_b2, 0x7e222c20) /* uqsub b0, b1, b2 */
+OP(vec_sqabs_b0_b1, 0x5e207820) /* sqabs b0, b1 */
+OP(vec_sqneg_b0_b1, 0x7e207820) /* sqneg b0, b1 */
+OP(vec_suqadd_b0_b1, 0x5e203820) /* suqadd b0, b1 */
+OP(vec_usqadd_b0_b1, 0x7e203820) /* usqadd b0, b1 */
+OP(vec_sqshl_b0_b1_b2, 0x5e224c20) /* sqshl b0, b1, b2 */
+OP(vec_uqshl_b0_b1_b2, 0x7e224c20) /* uqshl b0, b1, b2 */
+OP(vec_sqrshl_b0_b1_b2, 0x5e225c20) /* sqrshl b0, b1, b2 */
+OP(vec_uqrshl_b0_b1_b2, 0x7e225c20) /* uqrshl b0, b1, b2 */
+OP(vec_sqshl_b0_b1_3, 0x5f0b7420) /* sqshl b0, b1, #3 */
+OP(vec_uqshl_b0_b1_3, 0x7f0b7420) /* uqshl b0, b1, #3 */
+OP(vec_sqshlu_b0_b1_3, 0x7f0b6420) /* sqshlu b0, b1, #3 */
+OP(vec_suqadd_v0_16b_v1_16b, 0x4e203820) /* suqadd v0.16b, v1.16b */
+OP(vec_usqadd_v0_16b_v1_16b, 0x6e203820) /* usqadd v0.16b, v1.16b */
+OP(vec_dup_v0_16b_v1_b_0, 0x4e010420) /* dup v0.16b, v1.b[0] */
+OP(vec_mov_b0_v1_b_0, 0x5e010420) /* mov b0, v1.b[0] */
+OP(vec_mov_v0_b_0_v2_b_0, 0x6e010440) /* mov v0.b[0], v2.b[0] */
+OP(vec_mov_v0_b_0_w2, 0x4e011c40) /* mov v0.b[0], w2 */
+OP(vec_umov_w0_v1_b_0, 0x0e013c20) /* umov w0, v1.b[0] */
+OP(vec_smov_x0_v1_b_0, 0x4e012c20) /* smov x0, v1.b[0] */
+OP(vec_smov_w0_v1_b_0, 0x0e012c20) /* smov w0, v1.b[0] */
+OP(vec_dup_v0_16b_v1_b_15, 0x4e1f0420) /* dup v0.16b, v1.b[15] */
+OP(vec_mov_b0_v1_b_15, 0x5e1f0420) /* mov b0, v1.b[15] */
+OP(vec_mov_v0_b_15_v2_b_0, 0x6e1f0440) /* mov v0.b[15], v2.b[0] */
+OP(vec_mov_v0_b_15_w2, 0x4e1f1c40) /* mov v0.b[15], w2 */
+OP(vec_umov_w0_v1_b_15, 0x0e1f3c20) /* umov w0, v1.b[15] */
+OP(vec_smov_x0_v1_b_15, 0x4e1f2c20) /* smov x0, v1.b[15] */
+OP(vec_smov_w0_v1_b_15, 0x0e1f2c20) /* smov w0, v1.b[15] */
+OP(vec_dup_v0_16b_w1, 0x4e010c20) /* dup v0.16b, w1 */
+OP(vec_sqadd_h0_h1_h2, 0x5e620c20) /* sqadd h0, h1, h2 */
+OP(vec_uqadd_h0_h1_h2, 0x7e620c20) /* uqadd h0, h1, h2 */
+OP(vec_sqsub_h0_h1_h2, 0x5e622c20) /* sqsub h0, h1, h2 */
+OP(vec_uqsub_h0_h1_h2, 0x7e622c20) /* uqsub h0, h1, h2 */
+OP(vec_sqabs_h0_h1, 0x5e607820) /* sqabs h0, h1 */
+OP(vec_sqneg_h0_h1, 0x7e607820) /* sqneg h0, h1 */
+OP(vec_suqadd_h0_h1, 0x5e603820) /* suqadd h0, h1 */
+OP(vec_usqadd_h0_h1, 0x7e603820) /* usqadd h0, h1 */
+OP(vec_sqshl_h0_h1_h2, 0x5e624c20) /* sqshl h0, h1, h2 */
+OP(vec_uqshl_h0_h1_h2, 0x7e624c20) /* uqshl h0, h1, h2 */
+OP(vec_sqrshl_h0_h1_h2, 0x5e625c20) /* sqrshl h0, h1, h2 */
+OP(vec_uqrshl_h0_h1_h2, 0x7e625c20) /* uqrshl h0, h1, h2 */
+OP(vec_sqshl_h0_h1_3, 0x5f137420) /* sqshl h0, h1, #3 */
+OP(vec_uqshl_h0_h1_3, 0x7f137420) /* uqshl h0, h1, #3 */
+OP(vec_sqshlu_h0_h1_3, 0x7f136420) /* sqshlu h0, h1, #3 */
+OP(vec_suqadd_v0_8h_v1_8h, 0x4e603820) /* suqadd v0.8h, v1.8h */
+OP(vec_usqadd_v0_8h_v1_8h, 0x6e603820) /* usqadd v0.8h, v1.8h */
+OP(vec_dup_v0_8h_v1_h_0, 0x4e020420) /* dup v0.8h, v1.h[0] */
+OP(vec_mov_h0_v1_h_0, 0x5e020420) /* mov h0, v1.h[0] */
+OP(vec_mov_v0_h_0_v2_h_0, 0x6e020440) /* mov v0.h[0], v2.h[0] */
+OP(vec_mov_v0_h_0_w2, 0x4e021c40) /* mov v0.h[0], w2 */
+OP(vec_umov_w0_v1_h_0, 0x0e023c20) /* umov w0, v1.h[0] */
+OP(vec_smov_x0_v1_h_0, 0x4e022c20) /* smov x0, v1.h[0] */
+OP(vec_smov_w0_v1_h_0, 0x0e022c20) /* smov w0, v1.h[0] */
+OP(vec_dup_v0_8h_v1_h_7, 0x4e1e0420) /* dup v0.8h, v1.h[7] */
+OP(vec_mov_h0_v1_h_7, 0x5e1e0420) /* mov h0, v1.h[7] */
+OP(vec_mov_v0_h_7_v2_h_0, 0x6e1e0440) /* mov v0.h[7], v2.h[0] */
+OP(vec_mov_v0_h_7_w2, 0x4e1e1c40) /* mov v0.h[7], w2 */
+OP(vec_umov_w0_v1_h_7, 0x0e1e3c20) /* umov w0, v1.h[7] */
+OP(vec_smov_x0_v1_h_7, 0x4e1e2c20) /* smov x0, v1.h[7] */
+OP(vec_smov_w0_v1_h_7, 0x0e1e2c20) /* smov w0, v1.h[7] */
+OP(vec_dup_v0_8h_w1, 0x4e020c20) /* dup v0.8h, w1 */
+OP(vec_sqadd_s0_s1_s2, 0x5ea20c20) /* sqadd s0, s1, s2 */
+OP(vec_uqadd_s0_s1_s2, 0x7ea20c20) /* uqadd s0, s1, s2 */
+OP(vec_sqsub_s0_s1_s2, 0x5ea22c20) /* sqsub s0, s1, s2 */
+OP(vec_uqsub_s0_s1_s2, 0x7ea22c20) /* uqsub s0, s1, s2 */
+OP(vec_sqabs_s0_s1, 0x5ea07820) /* sqabs s0, s1 */
+OP(vec_sqneg_s0_s1, 0x7ea07820) /* sqneg s0, s1 */
+OP(vec_suqadd_s0_s1, 0x5ea03820) /* suqadd s0, s1 */
+OP(vec_usqadd_s0_s1, 0x7ea03820) /* usqadd s0, s1 */
+OP(vec_sqshl_s0_s1_s2, 0x5ea24c20) /* sqshl s0, s1, s2 */
+OP(vec_uqshl_s0_s1_s2, 0x7ea24c20) /* uqshl s0, s1, s2 */
+OP(vec_sqrshl_s0_s1_s2, 0x5ea25c20) /* sqrshl s0, s1, s2 */
+OP(vec_uqrshl_s0_s1_s2, 0x7ea25c20) /* uqrshl s0, s1, s2 */
+OP(vec_sqshl_s0_s1_3, 0x5f237420) /* sqshl s0, s1, #3 */
+OP(vec_uqshl_s0_s1_3, 0x7f237420) /* uqshl s0, s1, #3 */
+OP(vec_sqshlu_s0_s1_3, 0x7f236420) /* sqshlu s0, s1, #3 */
+OP(vec_suqadd_v0_4s_v1_4s, 0x4ea03820) /* suqadd v0.4s, v1.4s */
+OP(vec_usqadd_v0_4s_v1_4s, 0x6ea03820) /* usqadd v0.4s, v1.4s */
+OP(vec_dup_v0_4s_v1_s_0, 0x4e040420) /* dup v0.4s, v1.s[0] */
+OP(vec_mov_s0_v1_s_0, 0x5e040420) /* mov s0, v1.s[0] */
+OP(vec_mov_v0_s_0_v2_s_0, 0x6e040440) /* mov v0.s[0], v2.s[0] */
+OP(vec_mov_v0_s_0_w2, 0x4e041c40) /* mov v0.s[0], w2 */
+OP(vec_mov_w0_v1_s_0, 0x0e043c20) /* mov w0, v1.s[0] */
+OP(vec_smov_x0_v1_s_0, 0x4e042c20) /* smov x0, v1.s[0] */
+OP(vec_dup_v0_4s_v1_s_3, 0x4e1c0420) /* dup v0.4s, v1.s[3] */
+OP(vec_mov_s0_v1_s_3, 0x5e1c0420) /* mov s0, v1.s[3] */
+OP(vec_mov_v0_s_3_v2_s_0, 0x6e1c0440) /* mov v0.s[3], v2.s[0] */
+OP(vec_mov_v0_s_3_w2, 0x4e1c1c40) /* mov v0.s[3], w2 */
+OP(vec_mov_w0_v1_s_3, 0x0e1c3c20) /* mov w0, v1.s[3] */
+OP(vec_smov_x0_v1_s_3, 0x4e1c2c20) /* smov x0, v1.s[3] */
+OP(vec_dup_v0_4s_w1, 0x4e040c20) /* dup v0.4s, w1 */
+OP(vec_sqadd_d0_d1_d2, 0x5ee20c20) /* sqadd d0, d1, d2 */
+OP(vec_uqadd_d0_d1_d2, 0x7ee20c20) /* uqadd d0, d1, d2 */
+OP(vec_sqsub_d0_d1_d2, 0x5ee22c20) /* sqsub d0, d1, d2 */
+OP(vec_uqsub_d0_d1_d2, 0x7ee22c20) /* uqsub d0, d1, d2 */
+OP(vec_sqabs_d0_d1, 0x5ee07820) /* sqabs d0, d1 */
+OP(vec_sqneg_d0_d1, 0x7ee07820) /* sqneg d0, d1 */
+OP(vec_suqadd_d0_d1, 0x5ee03820) /* suqadd d0, d1 */
+OP(vec_usqadd_d0_d1, 0x7ee03820) /* usqadd d0, d1 */
+OP(vec_sqshl_d0_d1_d2, 0x5ee24c20) /* sqshl d0, d1, d2 */
+OP(vec_uqshl_d0_d1_d2, 0x7ee24c20) /* uqshl d0, d1, d2 */
+OP(vec_sqrshl_d0_d1_d2, 0x5ee25c20) /* sqrshl d0, d1, d2 */
+OP(vec_uqrshl_d0_d1_d2, 0x7ee25c20) /* uqrshl d0, d1, d2 */
+OP(vec_sqshl_d0_d1_3, 0x5f437420) /* sqshl d0, d1, #3 */
+OP(vec_uqshl_d0_d1_3, 0x7f437420) /* uqshl d0, d1, #3 */
+OP(vec_sqshlu_d0_d1_3, 0x7f436420) /* sqshlu d0, d1, #3 */
+OP(vec_suqadd_v0_2d_v1_2d, 0x4ee03820) /* suqadd v0.2d, v1.2d */
+OP(vec_usqadd_v0_2d_v1_2d, 0x6ee03820) /* usqadd v0.2d, v1.2d */
+OP(vec_dup_v0_2d_v1_d_0, 0x4e080420) /* dup v0.2d, v1.d[0] */
+OP(vec_mov_d0_v1_d_0, 0x5e080420) /* mov d0, v1.d[0] */
+OP(vec_mov_v0_d_0_v2_d_0, 0x6e080440) /* mov v0.d[0], v2.d[0] */
+OP(vec_mov_v0_d_0_x2, 0x4e081c40) /* mov v0.d[0], x2 */
+OP(vec_mov_x0_v1_d_0, 0x4e083c20) /* mov x0, v1.d[0] */
+OP(vec_dup_v0_2d_v1_d_1, 0x4e180420) /* dup v0.2d, v1.d[1] */
+OP(vec_mov_d0_v1_d_1, 0x5e180420) /* mov d0, v1.d[1] */
+OP(vec_mov_v0_d_1_v2_d_0, 0x6e180440) /* mov v0.d[1], v2.d[0] */
+OP(vec_mov_v0_d_1_x2, 0x4e181c40) /* mov v0.d[1], x2 */
+OP(vec_mov_x0_v1_d_1, 0x4e183c20) /* mov x0, v1.d[1] */
+OP(vec_dup_v0_2d_x1, 0x4e080c20) /* dup v0.2d, x1 */
+OP(vec_facge_v0_4h_v1_4h_v2_4h, 0x2e422c20) /* facge v0.4h, v1.4h, v2.4h */
+OP(vec_facgt_v0_4h_v1_4h_v2_4h, 0x2ec22c20) /* facgt v0.4h, v1.4h, v2.4h */
+OP(vec_fmulx_v0_4h_v1_4h_v2_4h, 0x0e421c20) /* fmulx v0.4h, v1.4h, v2.4h */
+OP(vec_fcmgt_v0_4h_v1_4h_0_0, 0x0ef8c820) /* fcmgt v0.4h, v1.4h, #0.0 */
+OP(vec_fcmeq_v0_4h_v1_4h_0_0, 0x0ef8d820) /* fcmeq v0.4h, v1.4h, #0.0 */
+OP(vec_fcmge_v0_4h_v1_4h_0_0, 0x2ef8c820) /* fcmge v0.4h, v1.4h, #0.0 */
+OP(vec_fcmle_v0_4h_v1_4h_0_0, 0x2ef8d820) /* fcmle v0.4h, v1.4h, #0.0 */
+OP(vec_fcmlt_v0_4h_v1_4h_0_0, 0x0ef8e820) /* fcmlt v0.4h, v1.4h, #0.0 */
+OP(vec_fcvtas_v0_4h_v1_4h, 0x0e79c820) /* fcvtas v0.4h, v1.4h */
+OP(vec_fcvtau_v0_4h_v1_4h, 0x2e79c820) /* fcvtau v0.4h, v1.4h */
+OP(vec_fcvtms_v0_4h_v1_4h, 0x0e79b820) /* fcvtms v0.4h, v1.4h */
+OP(vec_fcvtmu_v0_4h_v1_4h, 0x2e79b820) /* fcvtmu v0.4h, v1.4h */
+OP(vec_fcvtns_v0_4h_v1_4h, 0x0e79a820) /* fcvtns v0.4h, v1.4h */
+OP(vec_fcvtnu_v0_4h_v1_4h, 0x2e79a820) /* fcvtnu v0.4h, v1.4h */
+OP(vec_fcvtps_v0_4h_v1_4h, 0x0ef9a820) /* fcvtps v0.4h, v1.4h */
+OP(vec_fcvtpu_v0_4h_v1_4h, 0x2ef9a820) /* fcvtpu v0.4h, v1.4h */
+OP(vec_fcvtzs_v0_4h_v1_4h, 0x0ef9b820) /* fcvtzs v0.4h, v1.4h */
+OP(vec_fcvtzu_v0_4h_v1_4h, 0x2ef9b820) /* fcvtzu v0.4h, v1.4h */
+OP(vec_scvtf_v0_4h_v1_4h, 0x0e79d820) /* scvtf v0.4h, v1.4h */
+OP(vec_ucvtf_v0_4h_v1_4h, 0x2e79d820) /* ucvtf v0.4h, v1.4h */
+OP(vec_fcvtzs_v0_4h_v1_4h_3, 0x0f1dfc20) /* fcvtzs v0.4h, v1.4h, #3 */
+OP(vec_fcvtzu_v0_4h_v1_4h_3, 0x2f1dfc20) /* fcvtzu v0.4h, v1.4h, #3 */
+OP(vec_scvtf_v0_4h_v1_4h_3, 0x0f1de420) /* scvtf v0.4h, v1.4h, #3 */
+OP(vec_ucvtf_v0_4h_v1_4h_3, 0x2f1de420) /* ucvtf v0.4h, v1.4h, #3 */
+OP(vec_faddp_h0_v1_2h, 0x5e30d820) /* faddp h0, v1.2h */
+OP(vec_fmaxp_h0_v1_2h, 0x5e30f820) /* fmaxp h0, v1.2h */
+OP(vec_fminp_h0_v1_2h, 0x5eb0f820) /* fminp h0, v1.2h */
+OP(vec_fmaxnmp_h0_v1_2h, 0x5e30c820) /* fmaxnmp h0, v1.2h */
+OP(vec_fminnmp_h0_v1_2h, 0x5eb0c820) /* fminnmp h0, v1.2h */
+OP(vec_facge_v0_8h_v1_8h_v2_8h, 0x6e422c20) /* facge v0.8h, v1.8h, v2.8h */
+OP(vec_facgt_v0_8h_v1_8h_v2_8h, 0x6ec22c20) /* facgt v0.8h, v1.8h, v2.8h */
+OP(vec_fmulx_v0_8h_v1_8h_v2_8h, 0x4e421c20) /* fmulx v0.8h, v1.8h, v2.8h */
+OP(vec_fcmgt_v0_8h_v1_8h_0_0, 0x4ef8c820) /* fcmgt v0.8h, v1.8h, #0.0 */
+OP(vec_fcmeq_v0_8h_v1_8h_0_0, 0x4ef8d820) /* fcmeq v0.8h, v1.8h, #0.0 */
+OP(vec_fcmge_v0_8h_v1_8h_0_0, 0x6ef8c820) /* fcmge v0.8h, v1.8h, #0.0 */
+OP(vec_fcmle_v0_8h_v1_8h_0_0, 0x6ef8d820) /* fcmle v0.8h, v1.8h, #0.0 */
+OP(vec_fcmlt_v0_8h_v1_8h_0_0, 0x4ef8e820) /* fcmlt v0.8h, v1.8h, #0.0 */
+OP(vec_fcvtas_v0_8h_v1_8h, 0x4e79c820) /* fcvtas v0.8h, v1.8h */
+OP(vec_fcvtau_v0_8h_v1_8h, 0x6e79c820) /* fcvtau v0.8h, v1.8h */
+OP(vec_fcvtms_v0_8h_v1_8h, 0x4e79b820) /* fcvtms v0.8h, v1.8h */
+OP(vec_fcvtmu_v0_8h_v1_8h, 0x6e79b820) /* fcvtmu v0.8h, v1.8h */
+OP(vec_fcvtns_v0_8h_v1_8h, 0x4e79a820) /* fcvtns v0.8h, v1.8h */
+OP(vec_fcvtnu_v0_8h_v1_8h, 0x6e79a820) /* fcvtnu v0.8h, v1.8h */
+OP(vec_fcvtps_v0_8h_v1_8h, 0x4ef9a820) /* fcvtps v0.8h, v1.8h */
+OP(vec_fcvtpu_v0_8h_v1_8h, 0x6ef9a820) /* fcvtpu v0.8h, v1.8h */
+OP(vec_fcvtzs_v0_8h_v1_8h, 0x4ef9b820) /* fcvtzs v0.8h, v1.8h */
+OP(vec_fcvtzu_v0_8h_v1_8h, 0x6ef9b820) /* fcvtzu v0.8h, v1.8h */
+OP(vec_scvtf_v0_8h_v1_8h, 0x4e79d820) /* scvtf v0.8h, v1.8h */
+OP(vec_ucvtf_v0_8h_v1_8h, 0x6e79d820) /* ucvtf v0.8h, v1.8h */
+OP(vec_fcvtzs_v0_8h_v1_8h_3, 0x4f1dfc20) /* fcvtzs v0.8h, v1.8h, #3 */
+OP(vec_fcvtzu_v0_8h_v1_8h_3, 0x6f1dfc20) /* fcvtzu v0.8h, v1.8h, #3 */
+OP(vec_scvtf_v0_8h_v1_8h_3, 0x4f1de420) /* scvtf v0.8h, v1.8h, #3 */
+OP(vec_ucvtf_v0_8h_v1_8h_3, 0x6f1de420) /* ucvtf v0.8h, v1.8h, #3 */
+OP(vec_fmaxv_h0_v1_8h, 0x4e30f820) /* fmaxv h0, v1.8h */
+OP(vec_fminv_h0_v1_8h, 0x4eb0f820) /* fminv h0, v1.8h */
+OP(vec_fmaxnmv_h0_v1_8h, 0x4e30c820) /* fmaxnmv h0, v1.8h */
+OP(vec_fminnmv_h0_v1_8h, 0x4eb0c820) /* fminnmv h0, v1.8h */
+OP(vec_facge_v0_2s_v1_2s_v2_2s, 0x2e22ec20) /* facge v0.2s, v1.2s, v2.2s */
+OP(vec_facgt_v0_2s_v1_2s_v2_2s, 0x2ea2ec20) /* facgt v0.2s, v1.2s, v2.2s */
+OP(vec_fmulx_v0_2s_v1_2s_v2_2s, 0x0e22dc20) /* fmulx v0.2s, v1.2s, v2.2s */
+OP(vec_fcmgt_v0_2s_v1_2s_0_0, 0x0ea0c820) /* fcmgt v0.2s, v1.2s, #0.0 */
+OP(vec_fcmeq_v0_2s_v1_2s_0_0, 0x0ea0d820) /* fcmeq v0.2s, v1.2s, #0.0 */
+OP(vec_fcmge_v0_2s_v1_2s_0_0, 0x2ea0c820) /* fcmge v0.2s, v1.2s, #0.0 */
+OP(vec_fcmle_v0_2s_v1_2s_0_0, 0x2ea0d820) /* fcmle v0.2s, v1.2s, #0.0 */
+OP(vec_fcmlt_v0_2s_v1_2s_0_0, 0x0ea0e820) /* fcmlt v0.2s, v1.2s, #0.0 */
+OP(vec_fcvtas_v0_2s_v1_2s, 0x0e21c820) /* fcvtas v0.2s, v1.2s */
+OP(vec_fcvtau_v0_2s_v1_2s, 0x2e21c820) /* fcvtau v0.2s, v1.2s */
+OP(vec_fcvtms_v0_2s_v1_2s, 0x0e21b820) /* fcvtms v0.2s, v1.2s */
+OP(vec_fcvtmu_v0_2s_v1_2s, 0x2e21b820) /* fcvtmu v0.2s, v1.2s */
+OP(vec_fcvtns_v0_2s_v1_2s, 0x0e21a820) /* fcvtns v0.2s, v1.2s */
+OP(vec_fcvtnu_v0_2s_v1_2s, 0x2e21a820) /* fcvtnu v0.2s, v1.2s */
+OP(vec_fcvtps_v0_2s_v1_2s, 0x0ea1a820) /* fcvtps v0.2s, v1.2s */
+OP(vec_fcvtpu_v0_2s_v1_2s, 0x2ea1a820) /* fcvtpu v0.2s, v1.2s */
+OP(vec_fcvtzs_v0_2s_v1_2s, 0x0ea1b820) /* fcvtzs v0.2s, v1.2s */
+OP(vec_fcvtzu_v0_2s_v1_2s, 0x2ea1b820) /* fcvtzu v0.2s, v1.2s */
+OP(vec_scvtf_v0_2s_v1_2s, 0x0e21d820) /* scvtf v0.2s, v1.2s */
+OP(vec_ucvtf_v0_2s_v1_2s, 0x2e21d820) /* ucvtf v0.2s, v1.2s */
+OP(vec_fcvtzs_v0_2s_v1_2s_3, 0x0f3dfc20) /* fcvtzs v0.2s, v1.2s, #3 */
+OP(vec_fcvtzu_v0_2s_v1_2s_3, 0x2f3dfc20) /* fcvtzu v0.2s, v1.2s, #3 */
+OP(vec_scvtf_v0_2s_v1_2s_3, 0x0f3de420) /* scvtf v0.2s, v1.2s, #3 */
+OP(vec_ucvtf_v0_2s_v1_2s_3, 0x2f3de420) /* ucvtf v0.2s, v1.2s, #3 */
+OP(vec_faddp_s0_v1_2s, 0x7e30d820) /* faddp s0, v1.2s */
+OP(vec_fmaxp_s0_v1_2s, 0x7e30f820) /* fmaxp s0, v1.2s */
+OP(vec_fminp_s0_v1_2s, 0x7eb0f820) /* fminp s0, v1.2s */
+OP(vec_fmaxnmp_s0_v1_2s, 0x7e30c820) /* fmaxnmp s0, v1.2s */
+OP(vec_fminnmp_s0_v1_2s, 0x7eb0c820) /* fminnmp s0, v1.2s */
+OP(vec_facge_v0_4s_v1_4s_v2_4s, 0x6e22ec20) /* facge v0.4s, v1.4s, v2.4s */
+OP(vec_facgt_v0_4s_v1_4s_v2_4s, 0x6ea2ec20) /* facgt v0.4s, v1.4s, v2.4s */
+OP(vec_fmulx_v0_4s_v1_4s_v2_4s, 0x4e22dc20) /* fmulx v0.4s, v1.4s, v2.4s */
+OP(vec_fcmgt_v0_4s_v1_4s_0_0, 0x4ea0c820) /* fcmgt v0.4s, v1.4s, #0.0 */
+OP(vec_fcmeq_v0_4s_v1_4s_0_0, 0x4ea0d820) /* fcmeq v0.4s, v1.4s, #0.0 */
+OP(vec_fcmge_v0_4s_v1_4s_0_0, 0x6ea0c820) /* fcmge v0.4s, v1.4s, #0.0 */
+OP(vec_fcmle_v0_4s_v1_4s_0_0, 0x6ea0d820) /* fcmle v0.4s, v1.4s, #0.0 */
+OP(vec_fcmlt_v0_4s_v1_4s_0_0, 0x4ea0e820) /* fcmlt v0.4s, v1.4s, #0.0 */
+OP(vec_fcvtas_v0_4s_v1_4s, 0x4e21c820) /* fcvtas v0.4s, v1.4s */
+OP(vec_fcvtau_v0_4s_v1_4s, 0x6e21c820) /* fcvtau v0.4s, v1.4s */
+OP(vec_fcvtms_v0_4s_v1_4s, 0x4e21b820) /* fcvtms v0.4s, v1.4s */
+OP(vec_fcvtmu_v0_4s_v1_4s, 0x6e21b820) /* fcvtmu v0.4s, v1.4s */
+OP(vec_fcvtns_v0_4s_v1_4s, 0x4e21a820) /* fcvtns v0.4s, v1.4s */
+OP(vec_fcvtnu_v0_4s_v1_4s, 0x6e21a820) /* fcvtnu v0.4s, v1.4s */
+OP(vec_fcvtps_v0_4s_v1_4s, 0x4ea1a820) /* fcvtps v0.4s, v1.4s */
+OP(vec_fcvtpu_v0_4s_v1_4s, 0x6ea1a820) /* fcvtpu v0.4s, v1.4s */
+OP(vec_fcvtzs_v0_4s_v1_4s, 0x4ea1b820) /* fcvtzs v0.4s, v1.4s */
+OP(vec_fcvtzu_v0_4s_v1_4s, 0x6ea1b820) /* fcvtzu v0.4s, v1.4s */
+OP(vec_scvtf_v0_4s_v1_4s, 0x4e21d820) /* scvtf v0.4s, v1.4s */
+OP(vec_ucvtf_v0_4s_v1_4s, 0x6e21d820) /* ucvtf v0.4s, v1.4s */
+OP(vec_fcvtzs_v0_4s_v1_4s_3, 0x4f3dfc20) /* fcvtzs v0.4s, v1.4s, #3 */
+OP(vec_fcvtzu_v0_4s_v1_4s_3, 0x6f3dfc20) /* fcvtzu v0.4s, v1.4s, #3 */
+OP(vec_scvtf_v0_4s_v1_4s_3, 0x4f3de420) /* scvtf v0.4s, v1.4s, #3 */
+OP(vec_ucvtf_v0_4s_v1_4s_3, 0x6f3de420) /* ucvtf v0.4s, v1.4s, #3 */
+OP(vec_fmaxv_s0_v1_4s, 0x6e30f820) /* fmaxv s0, v1.4s */
+OP(vec_fminv_s0_v1_4s, 0x6eb0f820) /* fminv s0, v1.4s */
+OP(vec_fmaxnmv_s0_v1_4s, 0x6e30c820) /* fmaxnmv s0, v1.4s */
+OP(vec_fminnmv_s0_v1_4s, 0x6eb0c820) /* fminnmv s0, v1.4s */
+OP(vec_facge_v0_2d_v1_2d_v2_2d, 0x6e62ec20) /* facge v0.2d, v1.2d, v2.2d */
+OP(vec_facgt_v0_2d_v1_2d_v2_2d, 0x6ee2ec20) /* facgt v0.2d, v1.2d, v2.2d */
+OP(vec_fmulx_v0_2d_v1_2d_v2_2d, 0x4e62dc20) /* fmulx v0.2d, v1.2d, v2.2d */
+OP(vec_fcmgt_v0_2d_v1_2d_0_0, 0x4ee0c820) /* fcmgt v0.2d, v1.2d, #0.0 */
+OP(vec_fcmeq_v0_2d_v1_2d_0_0, 0x4ee0d820) /* fcmeq v0.2d, v1.2d, #0.0 */
+OP(vec_fcmge_v0_2d_v1_2d_0_0, 0x6ee0c820) /* fcmge v0.2d, v1.2d, #0.0 */
+OP(vec_fcmle_v0_2d_v1_2d_0_0, 0x6ee0d820) /* fcmle v0.2d, v1.2d, #0.0 */
+OP(vec_fcmlt_v0_2d_v1_2d_0_0, 0x4ee0e820) /* fcmlt v0.2d, v1.2d, #0.0 */
+OP(vec_fcvtas_v0_2d_v1_2d, 0x4e61c820) /* fcvtas v0.2d, v1.2d */
+OP(vec_fcvtau_v0_2d_v1_2d, 0x6e61c820) /* fcvtau v0.2d, v1.2d */
+OP(vec_fcvtms_v0_2d_v1_2d, 0x4e61b820) /* fcvtms v0.2d, v1.2d */
+OP(vec_fcvtmu_v0_2d_v1_2d, 0x6e61b820) /* fcvtmu v0.2d, v1.2d */
+OP(vec_fcvtns_v0_2d_v1_2d, 0x4e61a820) /* fcvtns v0.2d, v1.2d */
+OP(vec_fcvtnu_v0_2d_v1_2d, 0x6e61a820) /* fcvtnu v0.2d, v1.2d */
+OP(vec_fcvtps_v0_2d_v1_2d, 0x4ee1a820) /* fcvtps v0.2d, v1.2d */
+OP(vec_fcvtpu_v0_2d_v1_2d, 0x6ee1a820) /* fcvtpu v0.2d, v1.2d */
+OP(vec_fcvtzs_v0_2d_v1_2d, 0x4ee1b820) /* fcvtzs v0.2d, v1.2d */
+OP(vec_fcvtzu_v0_2d_v1_2d, 0x6ee1b820) /* fcvtzu v0.2d, v1.2d */
+OP(vec_scvtf_v0_2d_v1_2d, 0x4e61d820) /* scvtf v0.2d, v1.2d */
+OP(vec_ucvtf_v0_2d_v1_2d, 0x6e61d820) /* ucvtf v0.2d, v1.2d */
+OP(vec_fcvtzs_v0_2d_v1_2d_3, 0x4f7dfc20) /* fcvtzs v0.2d, v1.2d, #3 */
+OP(vec_fcvtzu_v0_2d_v1_2d_3, 0x6f7dfc20) /* fcvtzu v0.2d, v1.2d, #3 */
+OP(vec_scvtf_v0_2d_v1_2d_3, 0x4f7de420) /* scvtf v0.2d, v1.2d, #3 */
+OP(vec_ucvtf_v0_2d_v1_2d_3, 0x6f7de420) /* ucvtf v0.2d, v1.2d, #3 */
+OP(vec_faddp_d0_v1_2d, 0x7e70d820) /* faddp d0, v1.2d */
+OP(vec_fmaxp_d0_v1_2d, 0x7e70f820) /* fmaxp d0, v1.2d */
+OP(vec_fminp_d0_v1_2d, 0x7ef0f820) /* fminp d0, v1.2d */
+OP(vec_fmaxnmp_d0_v1_2d, 0x7e70c820) /* fmaxnmp d0, v1.2d */
+OP(vec_fminnmp_d0_v1_2d, 0x7ef0c820) /* fminnmp d0, v1.2d */
+OP(vec_sqrdmlah_v0_8h_v1_8h_v2_8h, 0x6e428420) /* sqrdmlah v0.8h, v1.8h, v2.8h */
+OP(vec_sqrdmlsh_v0_8h_v1_8h_v2_8h, 0x6e428c20) /* sqrdmlsh v0.8h, v1.8h, v2.8h */
+OP(vec_sqrdmlah_h0_h1_h2, 0x7e428420) /* sqrdmlah h0, h1, h2 */
+OP(vec_sqrdmlsh_h0_h1_h2, 0x7e428c20) /* sqrdmlsh h0, h1, h2 */
+OP(vec_sqrdmulh_h0_h1_h2, 0x7e62b420) /* sqrdmulh h0, h1, h2 */
+OP(vec_sqdmulh_h0_h1_h2, 0x5e62b420) /* sqdmulh h0, h1, h2 */
+OP(vec_mul_v0_8h_v1_8h_v2_h_0, 0x4f428020) /* mul v0.8h, v1.8h, v2.h[0] */
+OP(vec_mla_v0_8h_v1_8h_v2_h_0, 0x6f420020) /* mla v0.8h, v1.8h, v2.h[0] */
+OP(vec_mls_v0_8h_v1_8h_v2_h_0, 0x6f424020) /* mls v0.8h, v1.8h, v2.h[0] */
+OP(vec_sqdmulh_v0_8h_v1_8h_v2_h_0, 0x4f42c020) /* sqdmulh v0.8h, v1.8h, v2.h[0] */
+OP(vec_sqrdmulh_v0_8h_v1_8h_v2_h_0, 0x4f42d020) /* sqrdmulh v0.8h, v1.8h, v2.h[0] */
+OP(vec_sqrdmlah_v0_8h_v1_8h_v2_h_0, 0x6f42d020) /* sqrdmlah v0.8h, v1.8h, v2.h[0] */
+OP(vec_sqrdmlsh_v0_8h_v1_8h_v2_h_0, 0x6f42f020) /* sqrdmlsh v0.8h, v1.8h, v2.h[0] */
+OP(vec_fmul_v0_8h_v1_8h_v2_h_0, 0x4f029020) /* fmul v0.8h, v1.8h, v2.h[0] */
+OP(vec_fmla_v0_8h_v1_8h_v2_h_0, 0x4f021020) /* fmla v0.8h, v1.8h, v2.h[0] */
+OP(vec_fmls_v0_8h_v1_8h_v2_h_0, 0x4f025020) /* fmls v0.8h, v1.8h, v2.h[0] */
+OP(vec_fmulx_v0_8h_v1_8h_v2_h_0, 0x6f029020) /* fmulx v0.8h, v1.8h, v2.h[0] */
+OP(vec_fmul_h0_h1_v2_h_0, 0x5f029020) /* fmul h0, h1, v2.h[0] */
+OP(vec_fmla_h0_h1_v2_h_0, 0x5f021020) /* fmla h0, h1, v2.h[0] */
+OP(vec_fmls_h0_h1_v2_h_0, 0x5f025020) /* fmls h0, h1, v2.h[0] */
+OP(vec_fmulx_h0_h1_v2_h_0, 0x7f029020) /* fmulx h0, h1, v2.h[0] */
+OP(vec_mul_v0_8h_v1_8h_v2_h_1, 0x4f528020) /* mul v0.8h, v1.8h, v2.h[1] */
+OP(vec_mla_v0_8h_v1_8h_v2_h_1, 0x6f520020) /* mla v0.8h, v1.8h, v2.h[1] */
+OP(vec_mls_v0_8h_v1_8h_v2_h_1, 0x6f524020) /* mls v0.8h, v1.8h, v2.h[1] */
+OP(vec_sqdmulh_v0_8h_v1_8h_v2_h_1, 0x4f52c020) /* sqdmulh v0.8h, v1.8h, v2.h[1] */
+OP(vec_sqrdmulh_v0_8h_v1_8h_v2_h_1, 0x4f52d020) /* sqrdmulh v0.8h, v1.8h, v2.h[1] */
+OP(vec_sqrdmlah_v0_8h_v1_8h_v2_h_1, 0x6f52d020) /* sqrdmlah v0.8h, v1.8h, v2.h[1] */
+OP(vec_sqrdmlsh_v0_8h_v1_8h_v2_h_1, 0x6f52f020) /* sqrdmlsh v0.8h, v1.8h, v2.h[1] */
+OP(vec_fmul_v0_8h_v1_8h_v2_h_1, 0x4f129020) /* fmul v0.8h, v1.8h, v2.h[1] */
+OP(vec_fmla_v0_8h_v1_8h_v2_h_1, 0x4f121020) /* fmla v0.8h, v1.8h, v2.h[1] */
+OP(vec_fmls_v0_8h_v1_8h_v2_h_1, 0x4f125020) /* fmls v0.8h, v1.8h, v2.h[1] */
+OP(vec_fmulx_v0_8h_v1_8h_v2_h_1, 0x6f129020) /* fmulx v0.8h, v1.8h, v2.h[1] */
+OP(vec_fmul_h0_h1_v2_h_1, 0x5f129020) /* fmul h0, h1, v2.h[1] */
+OP(vec_fmla_h0_h1_v2_h_1, 0x5f121020) /* fmla h0, h1, v2.h[1] */
+OP(vec_fmls_h0_h1_v2_h_1, 0x5f125020) /* fmls h0, h1, v2.h[1] */
+OP(vec_fmulx_h0_h1_v2_h_1, 0x7f129020) /* fmulx h0, h1, v2.h[1] */
+OP(vec_sqrdmlah_v0_4s_v1_4s_v2_4s, 0x6e828420) /* sqrdmlah v0.4s, v1.4s, v2.4s */
+OP(vec_sqrdmlsh_v0_4s_v1_4s_v2_4s, 0x6e828c20) /* sqrdmlsh v0.4s, v1.4s, v2.4s */
+OP(vec_sqrdmlah_s0_s1_s2, 0x7e828420) /* sqrdmlah s0, s1, s2 */
+OP(vec_sqrdmlsh_s0_s1_s2, 0x7e828c20) /* sqrdmlsh s0, s1, s2 */
+OP(vec_sqrdmulh_s0_s1_s2, 0x7ea2b420) /* sqrdmulh s0, s1, s2 */
+OP(vec_sqdmulh_s0_s1_s2, 0x5ea2b420) /* sqdmulh s0, s1, s2 */
+OP(vec_mul_v0_4s_v1_4s_v2_s_0, 0x4f828020) /* mul v0.4s, v1.4s, v2.s[0] */
+OP(vec_mla_v0_4s_v1_4s_v2_s_0, 0x6f820020) /* mla v0.4s, v1.4s, v2.s[0] */
+OP(vec_mls_v0_4s_v1_4s_v2_s_0, 0x6f824020) /* mls v0.4s, v1.4s, v2.s[0] */
+OP(vec_sqdmulh_v0_4s_v1_4s_v2_s_0, 0x4f82c020) /* sqdmulh v0.4s, v1.4s, v2.s[0] */
+OP(vec_sqrdmulh_v0_4s_v1_4s_v2_s_0, 0x4f82d020) /* sqrdmulh v0.4s, v1.4s, v2.s[0] */
+OP(vec_sqrdmlah_v0_4s_v1_4s_v2_s_0, 0x6f82d020) /* sqrdmlah v0.4s, v1.4s, v2.s[0] */
+OP(vec_sqrdmlsh_v0_4s_v1_4s_v2_s_0, 0x6f82f020) /* sqrdmlsh v0.4s, v1.4s, v2.s[0] */
+OP(vec_fmul_v0_4s_v1_4s_v2_s_0, 0x4f829020) /* fmul v0.4s, v1.4s, v2.s[0] */
+OP(vec_fmla_v0_4s_v1_4s_v2_s_0, 0x4f821020) /* fmla v0.4s, v1.4s, v2.s[0] */
+OP(vec_fmls_v0_4s_v1_4s_v2_s_0, 0x4f825020) /* fmls v0.4s, v1.4s, v2.s[0] */
+OP(vec_fmulx_v0_4s_v1_4s_v2_s_0, 0x6f829020) /* fmulx v0.4s, v1.4s, v2.s[0] */
+OP(vec_fmul_s0_s1_v2_s_0, 0x5f829020) /* fmul s0, s1, v2.s[0] */
+OP(vec_fmla_s0_s1_v2_s_0, 0x5f821020) /* fmla s0, s1, v2.s[0] */
+OP(vec_fmls_s0_s1_v2_s_0, 0x5f825020) /* fmls s0, s1, v2.s[0] */
+OP(vec_fmulx_s0_s1_v2_s_0, 0x7f829020) /* fmulx s0, s1, v2.s[0] */
+OP(vec_mul_v0_4s_v1_4s_v2_s_1, 0x4fa28020) /* mul v0.4s, v1.4s, v2.s[1] */
+OP(vec_mla_v0_4s_v1_4s_v2_s_1, 0x6fa20020) /* mla v0.4s, v1.4s, v2.s[1] */
+OP(vec_mls_v0_4s_v1_4s_v2_s_1, 0x6fa24020) /* mls v0.4s, v1.4s, v2.s[1] */
+OP(vec_sqdmulh_v0_4s_v1_4s_v2_s_1, 0x4fa2c020) /* sqdmulh v0.4s, v1.4s, v2.s[1] */
+OP(vec_sqrdmulh_v0_4s_v1_4s_v2_s_1, 0x4fa2d020) /* sqrdmulh v0.4s, v1.4s, v2.s[1] */
+OP(vec_sqrdmlah_v0_4s_v1_4s_v2_s_1, 0x6fa2d020) /* sqrdmlah v0.4s, v1.4s, v2.s[1] */
+OP(vec_sqrdmlsh_v0_4s_v1_4s_v2_s_1, 0x6fa2f020) /* sqrdmlsh v0.4s, v1.4s, v2.s[1] */
+OP(vec_fmul_v0_4s_v1_4s_v2_s_1, 0x4fa29020) /* fmul v0.4s, v1.4s, v2.s[1] */
+OP(vec_fmla_v0_4s_v1_4s_v2_s_1, 0x4fa21020) /* fmla v0.4s, v1.4s, v2.s[1] */
+OP(vec_fmls_v0_4s_v1_4s_v2_s_1, 0x4fa25020) /* fmls v0.4s, v1.4s, v2.s[1] */
+OP(vec_fmulx_v0_4s_v1_4s_v2_s_1, 0x6fa29020) /* fmulx v0.4s, v1.4s, v2.s[1] */
+OP(vec_fmul_s0_s1_v2_s_1, 0x5fa29020) /* fmul s0, s1, v2.s[1] */
+OP(vec_fmla_s0_s1_v2_s_1, 0x5fa21020) /* fmla s0, s1, v2.s[1] */
+OP(vec_fmls_s0_s1_v2_s_1, 0x5fa25020) /* fmls s0, s1, v2.s[1] */
+OP(vec_fmulx_s0_s1_v2_s_1, 0x7fa29020) /* fmulx s0, s1, v2.s[1] */
+OP(vec_tbl_v0_8b_v1_16b_v2_16b_v0_8b, 0x0e002020) /* tbl v0.8b, { v1.16b, v2.16b }, v0.8b */
+OP(vec_tbx_v0_8b_v1_16b_v2_16b_v0_8b, 0x0e003020) /* tbx v0.8b, { v1.16b, v2.16b }, v0.8b */
+OP(vec_tbl_v0_8b_v0_16b_v1_16b_v2_16b_v0_8b, 0x0e004000) /* tbl v0.8b, { v0.16b, v1.16b, v2.16b }, v0.8b */
+OP(vec_tbx_v0_8b_v0_16b_v1_16b_v2_16b_v0_8b, 0x0e005000) /* tbx v0.8b, { v0.16b, v1.16b, v2.16b }, v0.8b */
+OP(vec_ext_v0_8b_v1_8b_v2_8b_7, 0x2e023820) /* ext v0.8b, v1.8b, v2.8b, #7 */
+OP(vec_tbl_v0_16b_v1_16b_v2_16b_v0_16b, 0x4e002020) /* tbl v0.16b, { v1.16b, v2.16b }, v0.16b */
+OP(vec_tbx_v0_16b_v1_16b_v2_16b_v0_16b, 0x4e003020) /* tbx v0.16b, { v1.16b, v2.16b }, v0.16b */
+OP(vec_tbl_v0_16b_v0_16b_v1_16b_v2_16b_v0_16b, 0x4e004000) /* tbl v0.16b, { v0.16b, v1.16b, v2.16b }, v0.16b */
+OP(vec_tbx_v0_16b_v0_16b_v1_16b_v2_16b_v0_16b, 0x4e005000) /* tbx v0.16b, { v0.16b, v1.16b, v2.16b }, v0.16b */
+OP(vec_ext_v0_16b_v1_16b_v2_16b_7, 0x6e023820) /* ext v0.16b, v1.16b, v2.16b, #7 */
+OP(vec_fcvtn_v0_4h_v1_4s, 0x0e216820) /* fcvtn v0.4h, v1.4s */
+OP(vec_fcvtn2_v0_8h_v1_4s, 0x4e216820) /* fcvtn2 v0.8h, v1.4s */
+OP(vec_fcvtn_v0_2s_v1_2d, 0x0e616820) /* fcvtn v0.2s, v1.2d */
+OP(vec_fcvtxn_v0_2s_v1_2d, 0x2e616820) /* fcvtxn v0.2s, v1.2d */
+OP(vec_fcvtn2_v0_4s_v1_2d, 0x4e616820) /* fcvtn2 v0.4s, v1.2d */
+OP(vec_fcvtxn2_v0_4s_v1_2d, 0x6e616820) /* fcvtxn2 v0.4s, v1.2d */
+OP(vec_fcvtl_v0_4s_v1_4h, 0x0e217820) /* fcvtl v0.4s, v1.4h */
+OP(vec_fcvtl2_v0_4s_v1_8h, 0x4e217820) /* fcvtl2 v0.4s, v1.8h */
+OP(vec_fcvtl_v0_2d_v1_2s, 0x0e617820) /* fcvtl v0.2d, v1.2s */
+OP(vec_fcvtl2_v0_2d_v1_4s, 0x4e617820) /* fcvtl2 v0.2d, v1.4s */
+OP(vec_bfdot_v0_2s_v1_4h_v2_4h, 0x2e42fc20) /* bfdot v0.2s, v1.4h, v2.4h */
+OP(vec_bfdot_v0_4s_v1_8h_v2_8h, 0x6e42fc20) /* bfdot v0.4s, v1.8h, v2.8h */
+OP(vec_bfmlalb_v0_4s_v1_8h_v2_8h, 0x2ec2fc20) /* bfmlalb v0.4s, v1.8h, v2.8h */
+OP(vec_bfmlalt_v0_4s_v1_8h_v2_8h, 0x6ec2fc20) /* bfmlalt v0.4s, v1.8h, v2.8h */
+OP(vec_bfcvtn_v0_4h_v1_4s, 0x0ea16820) /* bfcvtn v0.4h, v1.4s */
+OP(vec_bfcvtn2_v0_8h_v1_4s, 0x4ea16820) /* bfcvtn2 v0.8h, v1.4s */
+OP(vec_bfcvt_h0_s1, 0x1e634020) /* bfcvt h0, s1 */
+OP(vec_sha512h_q0_q1_v2_2d, 0xce628020) /* sha512h q0, q1, v2.2d */
+OP(vec_sha512h2_q0_q1_v2_2d, 0xce628420) /* sha512h2 q0, q1, v2.2d */
+OP(vec_sha512su0_v0_2d_v1_2d, 0xcec08020) /* sha512su0 v0.2d, v1.2d */
+OP(vec_sha512su1_v0_2d_v1_2d_v2_2d, 0xce628820) /* sha512su1 v0.2d, v1.2d, v2.2d */
+OP(vec_eor3_v0_16b_v1_16b_v2_16b_v0_16b, 0xce020020) /* eor3 v0.16b, v1.16b, v2.16b, v0.16b */
+OP(vec_bcax_v0_16b_v1_16b_v2_16b_v0_16b, 0xce220020) /* bcax v0.16b, v1.16b, v2.16b, v0.16b */
+OP(vec_rax1_v0_2d_v1_2d_v2_2d, 0xce628c20) /* rax1 v0.2d, v1.2d, v2.2d */
+OP(vec_xar_v0_2d_v1_2d_v2_2d_63, 0xce82fc20) /* xar v0.2d, v1.2d, v2.2d, #63 */
+OP(vec_fcmla_v0_4h_v1_4h_v2_4h_0, 0x2e42c420) /* fcmla v0.4h, v1.4h, v2.4h, #0 */
+OP(vec_fcmla_v0_8h_v1_8h_v2_8h_0, 0x6e42c420) /* fcmla v0.8h, v1.8h, v2.8h, #0 */
+OP(vec_fcmla_v0_2s_v1_2s_v2_2s_0, 0x2e82c420) /* fcmla v0.2s, v1.2s, v2.2s, #0 */
+OP(vec_fcmla_v0_4s_v1_4s_v2_4s_0, 0x6e82c420) /* fcmla v0.4s, v1.4s, v2.4s, #0 */
+OP(vec_fcmla_v0_2d_v1_2d_v2_2d_0, 0x6ec2c420) /* fcmla v0.2d, v1.2d, v2.2d, #0 */
+OP(vec_fcmla_v0_4h_v1_4h_v2_4h_90, 0x2e42cc20) /* fcmla v0.4h, v1.4h, v2.4h, #90 */
+OP(vec_fcadd_v0_4h_v1_4h_v2_4h_90, 0x2e42e420) /* fcadd v0.4h, v1.4h, v2.4h, #90 */
+OP(vec_fcmla_v0_8h_v1_8h_v2_8h_90, 0x6e42cc20) /* fcmla v0.8h, v1.8h, v2.8h, #90 */
+OP(vec_fcadd_v0_8h_v1_8h_v2_8h_90, 0x6e42e420) /* fcadd v0.8h, v1.8h, v2.8h, #90 */
+OP(vec_fcmla_v0_2s_v1_2s_v2_2s_90, 0x2e82cc20) /* fcmla v0.2s, v1.2s, v2.2s, #90 */
+OP(vec_fcadd_v0_2s_v1_2s_v2_2s_90, 0x2e82e420) /* fcadd v0.2s, v1.2s, v2.2s, #90 */
+OP(vec_fcmla_v0_4s_v1_4s_v2_4s_90, 0x6e82cc20) /* fcmla v0.4s, v1.4s, v2.4s, #90 */
+OP(vec_fcadd_v0_4s_v1_4s_v2_4s_90, 0x6e82e420) /* fcadd v0.4s, v1.4s, v2.4s, #90 */
+OP(vec_fcmla_v0_2d_v1_2d_v2_2d_90, 0x6ec2cc20) /* fcmla v0.2d, v1.2d, v2.2d, #90 */
+OP(vec_fcadd_v0_2d_v1_2d_v2_2d_90, 0x6ec2e420) /* fcadd v0.2d, v1.2d, v2.2d, #90 */
+OP(vec_fcmla_v0_4h_v1_4h_v2_4h_180, 0x2e42d420) /* fcmla v0.4h, v1.4h, v2.4h, #180 */
+OP(vec_fcmla_v0_8h_v1_8h_v2_8h_180, 0x6e42d420) /* fcmla v0.8h, v1.8h, v2.8h, #180 */
+OP(vec_fcmla_v0_2s_v1_2s_v2_2s_180, 0x2e82d420) /* fcmla v0.2s, v1.2s, v2.2s, #180 */
+OP(vec_fcmla_v0_4s_v1_4s_v2_4s_180, 0x6e82d420) /* fcmla v0.4s, v1.4s, v2.4s, #180 */
+OP(vec_fcmla_v0_2d_v1_2d_v2_2d_180, 0x6ec2d420) /* fcmla v0.2d, v1.2d, v2.2d, #180 */
+OP(vec_fcmla_v0_4h_v1_4h_v2_4h_270, 0x2e42dc20) /* fcmla v0.4h, v1.4h, v2.4h, #270 */
+OP(vec_fcadd_v0_4h_v1_4h_v2_4h_270, 0x2e42f420) /* fcadd v0.4h, v1.4h, v2.4h, #270 */
+OP(vec_fcmla_v0_8h_v1_8h_v2_8h_270, 0x6e42dc20) /* fcmla v0.8h, v1.8h, v2.8h, #270 */
+OP(vec_fcadd_v0_8h_v1_8h_v2_8h_270, 0x6e42f420) /* fcadd v0.8h, v1.8h, v2.8h, #270 */
+OP(vec_fcmla_v0_2s_v1_2s_v2_2s_270, 0x2e82dc20) /* fcmla v0.2s, v1.2s, v2.2s, #270 */
+OP(vec_fcadd_v0_2s_v1_2s_v2_2s_270, 0x2e82f420) /* fcadd v0.2s, v1.2s, v2.2s, #270 */
+OP(vec_fcmla_v0_4s_v1_4s_v2_4s_270, 0x6e82dc20) /* fcmla v0.4s, v1.4s, v2.4s, #270 */
+OP(vec_fcadd_v0_4s_v1_4s_v2_4s_270, 0x6e82f420) /* fcadd v0.4s, v1.4s, v2.4s, #270 */
+OP(vec_fcmla_v0_2d_v1_2d_v2_2d_270, 0x6ec2dc20) /* fcmla v0.2d, v1.2d, v2.2d, #270 */
+OP(vec_fcadd_v0_2d_v1_2d_v2_2d_270, 0x6ec2f420) /* fcadd v0.2d, v1.2d, v2.2d, #270 */
+OP(vec_fmlal_v0_4s_v1_4h_v2_4h, 0x4e22ec20) /* fmlal v0.4s, v1.4h, v2.4h */
+OP(vec_fmlsl_v0_4s_v1_4h_v2_4h, 0x4ea2ec20) /* fmlsl v0.4s, v1.4h, v2.4h */
+OP(vec_fmlal2_v0_4s_v1_4h_v2_4h, 0x6e22cc20) /* fmlal2 v0.4s, v1.4h, v2.4h */
+OP(vec_fmlsl2_v0_4s_v1_4h_v2_4h, 0x6ea2cc20) /* fmlsl2 v0.4s, v1.4h, v2.4h */
+OP(vec_fmlal_v0_2s_v1_2h_v2_2h, 0x0e22ec20) /* fmlal v0.2s, v1.2h, v2.2h */
+OP(vec_fmlsl_v0_2s_v1_2h_v2_2h, 0x0ea2ec20) /* fmlsl v0.2s, v1.2h, v2.2h */
+OP(vec_fmlal2_v0_2s_v1_2h_v2_2h, 0x2e22cc20) /* fmlal2 v0.2s, v1.2h, v2.2h */
+OP(vec_fmlsl2_v0_2s_v1_2h_v2_2h, 0x2ea2cc20) /* fmlsl2 v0.2s, v1.2h, v2.2h */
+
+/* Scalar integer SIMD, narrowing, shifts, comparisons and pairwise forms. */
+OP(vec_add_d0_d1_d2, 0x5ee28420) /* add d0, d1, d2 */
+OP(vec_sub_d0_d1_d2, 0x7ee28420) /* sub d0, d1, d2 */
+OP(vec_cmeq_d0_d1_d2, 0x7ee28c20) /* cmeq d0, d1, d2 */
+OP(vec_cmge_d0_d1_d2, 0x5ee23c20) /* cmge d0, d1, d2 */
+OP(vec_cmgt_d0_d1_d2, 0x5ee23420) /* cmgt d0, d1, d2 */
+OP(vec_cmhi_d0_d1_d2, 0x7ee23420) /* cmhi d0, d1, d2 */
+OP(vec_cmhs_d0_d1_d2, 0x7ee23c20) /* cmhs d0, d1, d2 */
+OP(vec_cmtst_d0_d1_d2, 0x5ee28c20) /* cmtst d0, d1, d2 */
+OP(vec_sshl_d0_d1_d2, 0x5ee24420) /* sshl d0, d1, d2 */
+OP(vec_ushl_d0_d1_d2, 0x7ee24420) /* ushl d0, d1, d2 */
+OP(vec_srshl_d0_d1_d2, 0x5ee25420) /* srshl d0, d1, d2 */
+OP(vec_urshl_d0_d1_d2, 0x7ee25420) /* urshl d0, d1, d2 */
+OP(vec_abs_d0_d1, 0x5ee0b820) /* abs d0, d1 */
+OP(vec_neg_d0_d1, 0x7ee0b820) /* neg d0, d1 */
+OP(vec_addp_d0_v1_2d, 0x5ef1b820) /* addp d0, v1.2d */
+OP(vec_cmeq_d0_d1_0, 0x5ee09820) /* cmeq d0, d1, #0 */
+OP(vec_cmgt_d0_d1_0, 0x5ee08820) /* cmgt d0, d1, #0 */
+OP(vec_cmge_d0_d1_0, 0x7ee08820) /* cmge d0, d1, #0 */
+OP(vec_cmle_d0_d1_0, 0x7ee09820) /* cmle d0, d1, #0 */
+OP(vec_cmlt_d0_d1_0, 0x5ee0a820) /* cmlt d0, d1, #0 */
+OP(vec_sshr_d0_d1_1, 0x5f7f0420) /* sshr d0, d1, #1 */
+OP(vec_ushr_d0_d1_1, 0x7f7f0420) /* ushr d0, d1, #1 */
+OP(vec_ssra_d0_d1_1, 0x5f7f1420) /* ssra d0, d1, #1 */
+OP(vec_usra_d0_d1_1, 0x7f7f1420) /* usra d0, d1, #1 */
+OP(vec_srshr_d0_d1_1, 0x5f7f2420) /* srshr d0, d1, #1 */
+OP(vec_urshr_d0_d1_1, 0x7f7f2420) /* urshr d0, d1, #1 */
+OP(vec_srsra_d0_d1_1, 0x5f7f3420) /* srsra d0, d1, #1 */
+OP(vec_ursra_d0_d1_1, 0x7f7f3420) /* ursra d0, d1, #1 */
+OP(vec_shl_d0_d1_1, 0x5f415420) /* shl d0, d1, #1 */
+OP(vec_sri_d0_d1_1, 0x7f7f4420) /* sri d0, d1, #1 */
+OP(vec_sli_d0_d1_1, 0x7f415420) /* sli d0, d1, #1 */
+OP(vec_sqxtn_b0_h1, 0x5e214820) /* sqxtn b0, h1 */
+OP(vec_uqxtn_b0_h1, 0x7e214820) /* uqxtn b0, h1 */
+OP(vec_sqxtun_b0_h1, 0x7e212820) /* sqxtun b0, h1 */
+OP(vec_sqshrn_b0_h1_3, 0x5f0d9420) /* sqshrn b0, h1, #3 */
+OP(vec_uqshrn_b0_h1_3, 0x7f0d9420) /* uqshrn b0, h1, #3 */
+OP(vec_sqshrun_b0_h1_3, 0x7f0d8420) /* sqshrun b0, h1, #3 */
+OP(vec_sqrshrn_b0_h1_3, 0x5f0d9c20) /* sqrshrn b0, h1, #3 */
+OP(vec_uqrshrn_b0_h1_3, 0x7f0d9c20) /* uqrshrn b0, h1, #3 */
+OP(vec_sqrshrun_b0_h1_3, 0x7f0d8c20) /* sqrshrun b0, h1, #3 */
+OP(vec_sqxtn_h0_s1, 0x5e614820) /* sqxtn h0, s1 */
+OP(vec_uqxtn_h0_s1, 0x7e614820) /* uqxtn h0, s1 */
+OP(vec_sqxtun_h0_s1, 0x7e612820) /* sqxtun h0, s1 */
+OP(vec_sqshrn_h0_s1_3, 0x5f1d9420) /* sqshrn h0, s1, #3 */
+OP(vec_uqshrn_h0_s1_3, 0x7f1d9420) /* uqshrn h0, s1, #3 */
+OP(vec_sqshrun_h0_s1_3, 0x7f1d8420) /* sqshrun h0, s1, #3 */
+OP(vec_sqrshrn_h0_s1_3, 0x5f1d9c20) /* sqrshrn h0, s1, #3 */
+OP(vec_uqrshrn_h0_s1_3, 0x7f1d9c20) /* uqrshrn h0, s1, #3 */
+OP(vec_sqrshrun_h0_s1_3, 0x7f1d8c20) /* sqrshrun h0, s1, #3 */
+OP(vec_sqxtn_s0_d1, 0x5ea14820) /* sqxtn s0, d1 */
+OP(vec_uqxtn_s0_d1, 0x7ea14820) /* uqxtn s0, d1 */
+OP(vec_sqxtun_s0_d1, 0x7ea12820) /* sqxtun s0, d1 */
+OP(vec_sqshrn_s0_d1_3, 0x5f3d9420) /* sqshrn s0, d1, #3 */
+OP(vec_uqshrn_s0_d1_3, 0x7f3d9420) /* uqshrn s0, d1, #3 */
+OP(vec_sqshrun_s0_d1_3, 0x7f3d8420) /* sqshrun s0, d1, #3 */
+OP(vec_sqrshrn_s0_d1_3, 0x5f3d9c20) /* sqrshrn s0, d1, #3 */
+OP(vec_uqrshrn_s0_d1_3, 0x7f3d9c20) /* uqrshrn s0, d1, #3 */
+OP(vec_sqrshrun_s0_d1_3, 0x7f3d8c20) /* sqrshrun s0, d1, #3 */
+OP(vec_sqdmull_s0_h1_h2, 0x5e62d020) /* sqdmull s0, h1, h2 */
+OP(vec_sqdmlal_s0_h1_h2, 0x5e629020) /* sqdmlal s0, h1, h2 */
+OP(vec_sqdmlsl_s0_h1_h2, 0x5e62b020) /* sqdmlsl s0, h1, h2 */
+OP(vec_sqdmull_s0_h1_v2_h_0, 0x5f42b020) /* sqdmull s0, h1, v2.h[0] */
+OP(vec_sqdmlal_s0_h1_v2_h_0, 0x5f423020) /* sqdmlal s0, h1, v2.h[0] */
+OP(vec_sqdmlsl_s0_h1_v2_h_0, 0x5f427020) /* sqdmlsl s0, h1, v2.h[0] */
+OP(vec_sqdmulh_h0_h1_v2_h_0, 0x5f42c020) /* sqdmulh h0, h1, v2.h[0] */
+OP(vec_sqrdmulh_h0_h1_v2_h_0, 0x5f42d020) /* sqrdmulh h0, h1, v2.h[0] */
+OP(vec_sqrdmlah_h0_h1_v2_h_0, 0x7f42d020) /* sqrdmlah h0, h1, v2.h[0] */
+OP(vec_sqrdmlsh_h0_h1_v2_h_0, 0x7f42f020) /* sqrdmlsh h0, h1, v2.h[0] */
+OP(vec_sqdmull_s0_h1_v2_h_1, 0x5f52b020) /* sqdmull s0, h1, v2.h[1] */
+OP(vec_sqdmlal_s0_h1_v2_h_1, 0x5f523020) /* sqdmlal s0, h1, v2.h[1] */
+OP(vec_sqdmlsl_s0_h1_v2_h_1, 0x5f527020) /* sqdmlsl s0, h1, v2.h[1] */
+OP(vec_sqdmulh_h0_h1_v2_h_1, 0x5f52c020) /* sqdmulh h0, h1, v2.h[1] */
+OP(vec_sqrdmulh_h0_h1_v2_h_1, 0x5f52d020) /* sqrdmulh h0, h1, v2.h[1] */
+OP(vec_sqrdmlah_h0_h1_v2_h_1, 0x7f52d020) /* sqrdmlah h0, h1, v2.h[1] */
+OP(vec_sqrdmlsh_h0_h1_v2_h_1, 0x7f52f020) /* sqrdmlsh h0, h1, v2.h[1] */
+OP(vec_sqdmull_d0_s1_s2, 0x5ea2d020) /* sqdmull d0, s1, s2 */
+OP(vec_sqdmlal_d0_s1_s2, 0x5ea29020) /* sqdmlal d0, s1, s2 */
+OP(vec_sqdmlsl_d0_s1_s2, 0x5ea2b020) /* sqdmlsl d0, s1, s2 */
+OP(vec_sqdmull_d0_s1_v2_s_0, 0x5f82b020) /* sqdmull d0, s1, v2.s[0] */
+OP(vec_sqdmlal_d0_s1_v2_s_0, 0x5f823020) /* sqdmlal d0, s1, v2.s[0] */
+OP(vec_sqdmlsl_d0_s1_v2_s_0, 0x5f827020) /* sqdmlsl d0, s1, v2.s[0] */
+OP(vec_sqdmulh_s0_s1_v2_s_0, 0x5f82c020) /* sqdmulh s0, s1, v2.s[0] */
+OP(vec_sqrdmulh_s0_s1_v2_s_0, 0x5f82d020) /* sqrdmulh s0, s1, v2.s[0] */
+OP(vec_sqrdmlah_s0_s1_v2_s_0, 0x7f82d020) /* sqrdmlah s0, s1, v2.s[0] */
+OP(vec_sqrdmlsh_s0_s1_v2_s_0, 0x7f82f020) /* sqrdmlsh s0, s1, v2.s[0] */
+OP(vec_sqdmull_d0_s1_v2_s_1, 0x5fa2b020) /* sqdmull d0, s1, v2.s[1] */
+OP(vec_sqdmlal_d0_s1_v2_s_1, 0x5fa23020) /* sqdmlal d0, s1, v2.s[1] */
+OP(vec_sqdmlsl_d0_s1_v2_s_1, 0x5fa27020) /* sqdmlsl d0, s1, v2.s[1] */
+OP(vec_sqdmulh_s0_s1_v2_s_1, 0x5fa2c020) /* sqdmulh s0, s1, v2.s[1] */
+OP(vec_sqrdmulh_s0_s1_v2_s_1, 0x5fa2d020) /* sqrdmulh s0, s1, v2.s[1] */
+OP(vec_sqrdmlah_s0_s1_v2_s_1, 0x7fa2d020) /* sqrdmlah s0, s1, v2.s[1] */
+OP(vec_sqrdmlsh_s0_s1_v2_s_1, 0x7fa2f020) /* sqrdmlsh s0, s1, v2.s[1] */
+OP(vec_facge_h0_h1_h2, 0x7e422c20) /* facge h0, h1, h2 */
+OP(vec_facgt_h0_h1_h2, 0x7ec22c20) /* facgt h0, h1, h2 */
+OP(vec_fcmeq_h0_h1_h2, 0x5e422420) /* fcmeq h0, h1, h2 */
+OP(vec_fcmge_h0_h1_h2, 0x7e422420) /* fcmge h0, h1, h2 */
+OP(vec_fcmgt_h0_h1_h2, 0x7ec22420) /* fcmgt h0, h1, h2 */
+OP(vec_fcmeq_h0_h1_0_0, 0x5ef8d820) /* fcmeq h0, h1, #0.0 */
+OP(vec_fcmge_h0_h1_0_0, 0x7ef8c820) /* fcmge h0, h1, #0.0 */
+OP(vec_fcmgt_h0_h1_0_0, 0x5ef8c820) /* fcmgt h0, h1, #0.0 */
+OP(vec_fcmle_h0_h1_0_0, 0x7ef8d820) /* fcmle h0, h1, #0.0 */
+OP(vec_fcmlt_h0_h1_0_0, 0x5ef8e820) /* fcmlt h0, h1, #0.0 */
+OP(vec_facge_s0_s1_s2, 0x7e22ec20) /* facge s0, s1, s2 */
+OP(vec_facgt_s0_s1_s2, 0x7ea2ec20) /* facgt s0, s1, s2 */
+OP(vec_fcmeq_s0_s1_s2, 0x5e22e420) /* fcmeq s0, s1, s2 */
+OP(vec_fcmge_s0_s1_s2, 0x7e22e420) /* fcmge s0, s1, s2 */
+OP(vec_fcmgt_s0_s1_s2, 0x7ea2e420) /* fcmgt s0, s1, s2 */
+OP(vec_fcmeq_s0_s1_0_0, 0x5ea0d820) /* fcmeq s0, s1, #0.0 */
+OP(vec_fcmge_s0_s1_0_0, 0x7ea0c820) /* fcmge s0, s1, #0.0 */
+OP(vec_fcmgt_s0_s1_0_0, 0x5ea0c820) /* fcmgt s0, s1, #0.0 */
+OP(vec_fcmle_s0_s1_0_0, 0x7ea0d820) /* fcmle s0, s1, #0.0 */
+OP(vec_fcmlt_s0_s1_0_0, 0x5ea0e820) /* fcmlt s0, s1, #0.0 */
+OP(vec_facge_d0_d1_d2, 0x7e62ec20) /* facge d0, d1, d2 */
+OP(vec_facgt_d0_d1_d2, 0x7ee2ec20) /* facgt d0, d1, d2 */
+OP(vec_fcmeq_d0_d1_d2, 0x5e62e420) /* fcmeq d0, d1, d2 */
+OP(vec_fcmge_d0_d1_d2, 0x7e62e420) /* fcmge d0, d1, d2 */
+OP(vec_fcmgt_d0_d1_d2, 0x7ee2e420) /* fcmgt d0, d1, d2 */
+OP(vec_fcmeq_d0_d1_0_0, 0x5ee0d820) /* fcmeq d0, d1, #0.0 */
+OP(vec_fcmge_d0_d1_0_0, 0x7ee0c820) /* fcmge d0, d1, #0.0 */
+OP(vec_fcmgt_d0_d1_0_0, 0x5ee0c820) /* fcmgt d0, d1, #0.0 */
+OP(vec_fcmle_d0_d1_0_0, 0x7ee0d820) /* fcmle d0, d1, #0.0 */
+OP(vec_fcmlt_d0_d1_0_0, 0x5ee0e820) /* fcmlt d0, d1, #0.0 */
+OP(vec_cmeq_v0_8b_v1_8b_0, 0x0e209820) /* cmeq v0.8b, v1.8b, #0 */
+OP(vec_cmgt_v0_8b_v1_8b_0, 0x0e208820) /* cmgt v0.8b, v1.8b, #0 */
+OP(vec_cmge_v0_8b_v1_8b_0, 0x2e208820) /* cmge v0.8b, v1.8b, #0 */
+OP(vec_cmle_v0_8b_v1_8b_0, 0x2e209820) /* cmle v0.8b, v1.8b, #0 */
+OP(vec_cmlt_v0_8b_v1_8b_0, 0x0e20a820) /* cmlt v0.8b, v1.8b, #0 */
+OP(vec_cmge_v0_8b_v1_8b_v2_8b, 0x0e223c20) /* cmge v0.8b, v1.8b, v2.8b */
+OP(vec_cmhs_v0_8b_v1_8b_v2_8b, 0x2e223c20) /* cmhs v0.8b, v1.8b, v2.8b */
+OP(vec_cls_v0_8b_v1_8b, 0x0e204820) /* cls v0.8b, v1.8b */
+OP(vec_clz_v0_8b_v1_8b, 0x2e204820) /* clz v0.8b, v1.8b */
+OP(vec_saddlp_v0_4h_v1_8b, 0x0e202820) /* saddlp v0.4h, v1.8b */
+OP(vec_uaddlp_v0_4h_v1_8b, 0x2e202820) /* uaddlp v0.4h, v1.8b */
+OP(vec_sadalp_v0_4h_v1_8b, 0x0e206820) /* sadalp v0.4h, v1.8b */
+OP(vec_uadalp_v0_4h_v1_8b, 0x2e206820) /* uadalp v0.4h, v1.8b */
+OP(vec_cmeq_v0_16b_v1_16b_0, 0x4e209820) /* cmeq v0.16b, v1.16b, #0 */
+OP(vec_cmgt_v0_16b_v1_16b_0, 0x4e208820) /* cmgt v0.16b, v1.16b, #0 */
+OP(vec_cmge_v0_16b_v1_16b_0, 0x6e208820) /* cmge v0.16b, v1.16b, #0 */
+OP(vec_cmle_v0_16b_v1_16b_0, 0x6e209820) /* cmle v0.16b, v1.16b, #0 */
+OP(vec_cmlt_v0_16b_v1_16b_0, 0x4e20a820) /* cmlt v0.16b, v1.16b, #0 */
+OP(vec_cmge_v0_16b_v1_16b_v2_16b, 0x4e223c20) /* cmge v0.16b, v1.16b, v2.16b */
+OP(vec_cmhs_v0_16b_v1_16b_v2_16b, 0x6e223c20) /* cmhs v0.16b, v1.16b, v2.16b */
+OP(vec_cls_v0_16b_v1_16b, 0x4e204820) /* cls v0.16b, v1.16b */
+OP(vec_clz_v0_16b_v1_16b, 0x6e204820) /* clz v0.16b, v1.16b */
+OP(vec_saddlp_v0_8h_v1_16b, 0x4e202820) /* saddlp v0.8h, v1.16b */
+OP(vec_uaddlp_v0_8h_v1_16b, 0x6e202820) /* uaddlp v0.8h, v1.16b */
+OP(vec_sadalp_v0_8h_v1_16b, 0x4e206820) /* sadalp v0.8h, v1.16b */
+OP(vec_uadalp_v0_8h_v1_16b, 0x6e206820) /* uadalp v0.8h, v1.16b */
+OP(vec_cmeq_v0_4h_v1_4h_0, 0x0e609820) /* cmeq v0.4h, v1.4h, #0 */
+OP(vec_cmgt_v0_4h_v1_4h_0, 0x0e608820) /* cmgt v0.4h, v1.4h, #0 */
+OP(vec_cmge_v0_4h_v1_4h_0, 0x2e608820) /* cmge v0.4h, v1.4h, #0 */
+OP(vec_cmle_v0_4h_v1_4h_0, 0x2e609820) /* cmle v0.4h, v1.4h, #0 */
+OP(vec_cmlt_v0_4h_v1_4h_0, 0x0e60a820) /* cmlt v0.4h, v1.4h, #0 */
+OP(vec_cmge_v0_4h_v1_4h_v2_4h, 0x0e623c20) /* cmge v0.4h, v1.4h, v2.4h */
+OP(vec_cmhs_v0_4h_v1_4h_v2_4h, 0x2e623c20) /* cmhs v0.4h, v1.4h, v2.4h */
+OP(vec_cls_v0_4h_v1_4h, 0x0e604820) /* cls v0.4h, v1.4h */
+OP(vec_clz_v0_4h_v1_4h, 0x2e604820) /* clz v0.4h, v1.4h */
+OP(vec_saddlp_v0_2s_v1_4h, 0x0e602820) /* saddlp v0.2s, v1.4h */
+OP(vec_uaddlp_v0_2s_v1_4h, 0x2e602820) /* uaddlp v0.2s, v1.4h */
+OP(vec_sadalp_v0_2s_v1_4h, 0x0e606820) /* sadalp v0.2s, v1.4h */
+OP(vec_uadalp_v0_2s_v1_4h, 0x2e606820) /* uadalp v0.2s, v1.4h */
+OP(vec_cmeq_v0_8h_v1_8h_0, 0x4e609820) /* cmeq v0.8h, v1.8h, #0 */
+OP(vec_cmgt_v0_8h_v1_8h_0, 0x4e608820) /* cmgt v0.8h, v1.8h, #0 */
+OP(vec_cmge_v0_8h_v1_8h_0, 0x6e608820) /* cmge v0.8h, v1.8h, #0 */
+OP(vec_cmle_v0_8h_v1_8h_0, 0x6e609820) /* cmle v0.8h, v1.8h, #0 */
+OP(vec_cmlt_v0_8h_v1_8h_0, 0x4e60a820) /* cmlt v0.8h, v1.8h, #0 */
+OP(vec_cmge_v0_8h_v1_8h_v2_8h, 0x4e623c20) /* cmge v0.8h, v1.8h, v2.8h */
+OP(vec_cmhs_v0_8h_v1_8h_v2_8h, 0x6e623c20) /* cmhs v0.8h, v1.8h, v2.8h */
+OP(vec_cls_v0_8h_v1_8h, 0x4e604820) /* cls v0.8h, v1.8h */
+OP(vec_clz_v0_8h_v1_8h, 0x6e604820) /* clz v0.8h, v1.8h */
+OP(vec_saddlp_v0_4s_v1_8h, 0x4e602820) /* saddlp v0.4s, v1.8h */
+OP(vec_uaddlp_v0_4s_v1_8h, 0x6e602820) /* uaddlp v0.4s, v1.8h */
+OP(vec_sadalp_v0_4s_v1_8h, 0x4e606820) /* sadalp v0.4s, v1.8h */
+OP(vec_uadalp_v0_4s_v1_8h, 0x6e606820) /* uadalp v0.4s, v1.8h */
+OP(vec_cmeq_v0_2s_v1_2s_0, 0x0ea09820) /* cmeq v0.2s, v1.2s, #0 */
+OP(vec_cmgt_v0_2s_v1_2s_0, 0x0ea08820) /* cmgt v0.2s, v1.2s, #0 */
+OP(vec_cmge_v0_2s_v1_2s_0, 0x2ea08820) /* cmge v0.2s, v1.2s, #0 */
+OP(vec_cmle_v0_2s_v1_2s_0, 0x2ea09820) /* cmle v0.2s, v1.2s, #0 */
+OP(vec_cmlt_v0_2s_v1_2s_0, 0x0ea0a820) /* cmlt v0.2s, v1.2s, #0 */
+OP(vec_cmge_v0_2s_v1_2s_v2_2s, 0x0ea23c20) /* cmge v0.2s, v1.2s, v2.2s */
+OP(vec_cmhs_v0_2s_v1_2s_v2_2s, 0x2ea23c20) /* cmhs v0.2s, v1.2s, v2.2s */
+OP(vec_cls_v0_2s_v1_2s, 0x0ea04820) /* cls v0.2s, v1.2s */
+OP(vec_clz_v0_2s_v1_2s, 0x2ea04820) /* clz v0.2s, v1.2s */
+OP(vec_saddlp_v0_1d_v1_2s, 0x0ea02820) /* saddlp v0.1d, v1.2s */
+OP(vec_uaddlp_v0_1d_v1_2s, 0x2ea02820) /* uaddlp v0.1d, v1.2s */
+OP(vec_sadalp_v0_1d_v1_2s, 0x0ea06820) /* sadalp v0.1d, v1.2s */
+OP(vec_uadalp_v0_1d_v1_2s, 0x2ea06820) /* uadalp v0.1d, v1.2s */
+OP(vec_cmeq_v0_4s_v1_4s_0, 0x4ea09820) /* cmeq v0.4s, v1.4s, #0 */
+OP(vec_cmgt_v0_4s_v1_4s_0, 0x4ea08820) /* cmgt v0.4s, v1.4s, #0 */
+OP(vec_cmge_v0_4s_v1_4s_0, 0x6ea08820) /* cmge v0.4s, v1.4s, #0 */
+OP(vec_cmle_v0_4s_v1_4s_0, 0x6ea09820) /* cmle v0.4s, v1.4s, #0 */
+OP(vec_cmlt_v0_4s_v1_4s_0, 0x4ea0a820) /* cmlt v0.4s, v1.4s, #0 */
+OP(vec_cmge_v0_4s_v1_4s_v2_4s, 0x4ea23c20) /* cmge v0.4s, v1.4s, v2.4s */
+OP(vec_cmhs_v0_4s_v1_4s_v2_4s, 0x6ea23c20) /* cmhs v0.4s, v1.4s, v2.4s */
+OP(vec_cls_v0_4s_v1_4s, 0x4ea04820) /* cls v0.4s, v1.4s */
+OP(vec_clz_v0_4s_v1_4s, 0x6ea04820) /* clz v0.4s, v1.4s */
+OP(vec_saddlp_v0_2d_v1_4s, 0x4ea02820) /* saddlp v0.2d, v1.4s */
+OP(vec_uaddlp_v0_2d_v1_4s, 0x6ea02820) /* uaddlp v0.2d, v1.4s */
+OP(vec_sadalp_v0_2d_v1_4s, 0x4ea06820) /* sadalp v0.2d, v1.4s */
+OP(vec_uadalp_v0_2d_v1_4s, 0x6ea06820) /* uadalp v0.2d, v1.4s */
+OP(vec_cmeq_v0_2d_v1_2d_0, 0x4ee09820) /* cmeq v0.2d, v1.2d, #0 */
+OP(vec_cmgt_v0_2d_v1_2d_0, 0x4ee08820) /* cmgt v0.2d, v1.2d, #0 */
+OP(vec_cmge_v0_2d_v1_2d_0, 0x6ee08820) /* cmge v0.2d, v1.2d, #0 */
+OP(vec_cmle_v0_2d_v1_2d_0, 0x6ee09820) /* cmle v0.2d, v1.2d, #0 */
+OP(vec_cmlt_v0_2d_v1_2d_0, 0x4ee0a820) /* cmlt v0.2d, v1.2d, #0 */
+OP(vec_cmge_v0_2d_v1_2d_v2_2d, 0x4ee23c20) /* cmge v0.2d, v1.2d, v2.2d */
+OP(vec_cmhs_v0_2d_v1_2d_v2_2d, 0x6ee23c20) /* cmhs v0.2d, v1.2d, v2.2d */
+OP(vec_urecpe_v0_2s_v1_2s, 0x0ea1c820) /* urecpe v0.2s, v1.2s */
+OP(vec_ursqrte_v0_2s_v1_2s, 0x2ea1c820) /* ursqrte v0.2s, v1.2s */
+OP(vec_urecpe_v0_4s_v1_4s, 0x4ea1c820) /* urecpe v0.4s, v1.4s */
+OP(vec_ursqrte_v0_4s_v1_4s, 0x6ea1c820) /* ursqrte v0.4s, v1.4s */
+OP(vec_rev64_v0_8h_v1_8h, 0x4e600820) /* rev64 v0.8h, v1.8h */
+OP(vec_rev64_v0_4s_v1_4s, 0x4ea00820) /* rev64 v0.4s, v1.4s */
+OP(vec_rev32_v0_8b_v1_8b, 0x2e200820) /* rev32 v0.8b, v1.8b */
+OP(vec_rev32_v0_4h_v1_4h, 0x2e600820) /* rev32 v0.4h, v1.4h */
+OP(vec_rev32_v0_8h_v1_8h, 0x6e600820) /* rev32 v0.8h, v1.8h */
+OP(vec_rev16_v0_8b_v1_8b, 0x0e201820) /* rev16 v0.8b, v1.8b */
