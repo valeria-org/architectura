@@ -11,6 +11,22 @@
 #define WORD_TEXT_(word) #word
 #define WORD_TEXT(word) WORD_TEXT_(word)
 
+static void amx_seed_rows(const uint64_t in[12], uint64_t x[8], uint64_t y[8], uint64_t dst[8]) {
+    for (unsigned i = 0; i < 8; ++i) {
+        x[i] = in[5 + i % 2];
+        y[i] = in[7 + i % 2];
+        dst[i] = in[3 + i % 2];
+    }
+}
+
+static void amx_result(const uint64_t in[12], const uint64_t dst[8], uint64_t out[5]) {
+    out[0] = in[0];
+    out[1] = dst[0];
+    out[2] = dst[1];
+    out[3] = in[9];
+    out[4] = in[11];
+}
+
 /* A composite test for Apple AMX's vector MAC16 mode. Only fixed controls
  * and aligned, private 64-byte rows reach the unit. Do all transfers between
  * SET and CLR in one block so no compiler-generated call can use the unit.
@@ -19,11 +35,7 @@
  */
 static void amx_mac16(const uint64_t in[12], uint64_t out[5]) {
     _Alignas(64) uint64_t x[8], y[8], z[8];
-    for (unsigned i = 0; i < 8; ++i) {
-        x[i] = in[5 + i % 2];
-        y[i] = in[7 + i % 2];
-        z[i] = in[3 + i % 2];
-    }
+    amx_seed_rows(in, x, y, z);
 
     __asm__ volatile (
         "nop\n\tnop\n\tnop\n\t.inst 0x00201220\n\t" /* SET */
@@ -38,11 +50,40 @@ static void amx_mac16(const uint64_t in[12], uint64_t out[5]) {
         : [x] "r"(x), [y] "r"(y), [z] "r"(z)
         : "x0", "memory");
 
-    out[0] = in[0];
-    out[1] = z[0];
-    out[2] = z[1];
-    out[3] = in[9];
-    out[4] = in[11];
+    amx_result(in, z, out);
+}
+
+/* GenLUT reads AMX X[0] and table Y[3], writing X[2]. The top byte of
+ * each transfer operand selects the row; its low 56 bits address private
+ * aligned storage. Scalar X0/X1 hold only the two literal GenLUT controls.
+ */
+enum genlut_form { amx_genlut_indices_i32, amx_genlut_lookup_u32 };
+
+static void amx_genlut(enum genlut_form form, const uint64_t in[12], uint64_t out[5]) {
+    _Alignas(64) uint64_t x[8], y[8], dst[8];
+    amx_seed_rows(in, x, y, dst);
+    const uint64_t addr_mask = UINT64_C(0x00ffffffffffffff);
+    const uint64_t src = (uintptr_t)x & addr_mask;
+    const uint64_t table = ((uintptr_t)y & addr_mask) | (UINT64_C(3) << 56);
+    const uint64_t dest = ((uintptr_t)dst & addr_mask) | (UINT64_C(2) << 56);
+    const int lookup = form == amx_genlut_lookup_u32;
+    const uint64_t control = lookup ? UINT64_C(0x3960000000200000) : UINT64_C(0x3860000000200000);
+
+    __asm__ volatile (
+        "nop\n\tnop\n\tnop\n\t.inst 0x00201220\n\t" /* SET */
+        "mov x0, %[src]\n\t.inst 0x00201000\n\t"     /* LDX X[0] */
+        "mov x0, %[table]\n\t.inst 0x00201020\n\t"   /* LDY Y[3] */
+        "mov x0, %[dest]\n\t.inst 0x00201000\n\t"    /* LDX X[2] */
+        "cbnz %w[lookup], 1f\n\t"
+        "mov x0, %[control]\n\t.inst 0x002012c0\n\tb 2f\n\t"
+        "1: mov x1, %[control]\n\t.inst 0x002012c1\n\t"
+        "2: mov x0, %[dest]\n\t.inst 0x00201040\n\t" /* STX X[2] */
+        "nop\n\tnop\n\tnop\n\t.inst 0x00201221"      /* CLR */
+        :
+        : [src] "r"(src), [table] "r"(table), [dest] "r"(dest),
+          [lookup] "r"(lookup), [control] "r"(control)
+        : "x0", "x1", "memory");
+    amx_result(in, dst, out);
 }
 
 /* Access to this per-thread EL0 register depends on the system's EnAFP
@@ -132,6 +173,9 @@ int archsem_native(uint32_t word, const uint64_t in[12], uint64_t out[5]) {
 #include "scalar-extra.def"
 #include "vector-extra.def"
 #include "alias-extra.def"
+#undef OP
+#define OP(name, code) case code: amx_genlut(name, in, out); return 0;
+#include "apple-extra.def"
 #undef OP
     default:
         return 1;

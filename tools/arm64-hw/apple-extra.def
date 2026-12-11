@@ -1,0 +1,3 @@
+// Fixed-control AMX composites. X[0] holds v1, Y[3] holds v2 and X[2] starts with v0.
+OP(amx_genlut_indices_i32, 0x002012c0) // GenLUT mode 3, scalar control in X0
+OP(amx_genlut_lookup_u32, 0x002012c1) // GenLUT mode 11, scalar control in X1

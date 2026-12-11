@@ -12,6 +12,7 @@ fn main() {
         ("vector-extra.def", false),
         ("alias-extra.def", false),
         ("memory-extra.def", true),
+        ("apple-extra.def", false),
     ] {
         println!("cargo:rerun-if-changed={file}");
         for line in fs::read_to_string(file).unwrap().lines().map(str::trim) {
