@@ -67,6 +67,15 @@ The manifest records the hardware worker hash, host, FP profile and seed
 range. The replay verifies the observation hash and runs each case through
 both the plain and optimized lifters.
 
+For widening shifts, saturating long multiplies and signed or unsigned byte
+dot products, capture a selection of those forms with the same command.
+`python3 vector_products.py --manifest native.json --observations native.gz --report lanes.json`
+also checks the destination, NZCV and sticky FPSR.QC with independent integer lane arithmetic.
+
+For larger runs, retain hardware block hashes and a raw witness per encoding.
+The [offline replay instructions](oracle-blocks.md) include the two M5 captures
+and commands for checking them after the rental ends.
+
 The `control-flow` and `sequences` directories also exercise Architectura's
 public C API. The sequence check compares registers and flags after three
 consecutive instructions with the ordinary and optimized lifters. To run it
