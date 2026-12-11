@@ -54,7 +54,7 @@ def pack(archive, worker, runtime):
     add(worker.read_bytes(), "arm64-hw", 0o755)
     for name in ("run.command", "start.py", "README.md", "day.py", "campaign.py",
                  "catalog.def", "memory.def", "integer-extra.def", "scalar-extra.def",
-                 "vector-extra.def", "alias-extra.def", "memory-extra.def"):
+                 "vector-extra.def", "alias-extra.def", "memory-extra.def", "apple-extra.def"):
         directory = HERE / "macos" if name in ("run.command", "start.py", "README.md") else HERE
         add((directory / name).read_bytes().replace(b"\r\n", b"\n"), name,
             0o755 if name == "run.command" else 0o644)

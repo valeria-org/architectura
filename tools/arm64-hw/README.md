@@ -1,6 +1,6 @@
 # One-day ARM64 hardware differential campaign
 
-The worker runs on little-endian AArch64 Linux and macOS, including Apple Silicon. Each case seeds registers and flags, executes a fixed instruction on the CPU, and compares the resulting bits with Architectura's concrete semantics. The catalog includes private scratch-memory cases and a directed Apple AMX sequence.
+The worker runs on little-endian AArch64 Linux and macOS, including Apple Silicon. Each case seeds registers and flags, executes a fixed instruction on the CPU, and compares the resulting bits with Architectura's concrete semantics. The catalog includes private scratch-memory cases and directed Apple AMX sequences.
 
 ## Run on the rental
 
@@ -104,7 +104,7 @@ python3 sequences/check.py verify --observations /tmp/arm64-native.bin \
 - **Memory** covers fixed integer loads/stores, sign extension, unaligned ordinary accesses, acquire/release and selected LSE atomics. Each executes inside a private aligned 16-byte arena. The worker compares X0, all 16 bytes, flags and FPSR. CAS inputs exercise successful and failed comparisons. These runs measure single-thread values and side effects.
 - **Apple MUL53** covers both halves with unrestricted 64-bit lane inputs, including nonzero bits above bit 52.
 - **Apple AFPCR_EL0** compares all four combinations of its two writable bits using a write/read pair when the OS permits access. The native probe restores the original controls. Only the register readback is observed.
-- **Apple AMX** covers SET, aligned loads of X0/Y0/Z0, vector MAC16 with accumulation, store of Z0, and CLR. The observed result is the low 128 bits of Z0. The expected result comes from Architectura's M2 AMX state machine. Other AMX opcodes, modes and rows need their own cases.
+- **Apple AMX** covers vector MAC16 with accumulation and two GENLUT forms. The GENLUT probes seed AMX source X0, table Y3 and destination X2. Mode 3 generates indices on the older modeled generations and preserves X2 on the M5 Pro. Mode 11 looks up table values on both. Each sequence uses SET, aligned private loads, a store, and CLR. The worker compares the low 128 bits of the destination. The macOS launcher selects the AMX generation from the chip name. For a direct M5 worker replay, set `ARM64_HW_AMX_GENERATION=5`. Without an override the standalone worker retains its historical M2 profile.
 - **Apple PRSV and APFLG** can be tested where the effective control state is independently known. Set `ARM64_HW_PRSV=0|1` and/or `ARM64_HW_APFLG=0|1` before launch to select the corresponding model profile. These settings describe the host. They do not change privileged hardware controls. The baseline uses standard scalar FP and NZCV behavior. A discrepancy on a host with unknown controls warrants a profile check.
 
 The catalog fixes instruction encodings and operand registers. It samples data operands and flags, and has no whole-ISA proof or exhaustive encoding claim. Privileged exceptions and translation, GXF, Apple AFP arithmetic behavior, WKdm, Apple TSO and inter-core ordering, SVE/SME, arbitrary instruction sequences, and other forms absent from the catalogs require separate campaigns. A model execution error is retained as a coverage gap. Record the OS image and any custom kernel configuration alongside results.

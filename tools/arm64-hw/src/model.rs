@@ -25,6 +25,8 @@ use vector_alias::VectorAliases;
 
 const BASE: u64 = 0x8000;
 const MAC16: u32 = 0x0020_11c0;
+const GENLUT_INDICES_I32: u32 = 0x0020_12c0;
+const GENLUT_LOOKUP_U32: u32 = 0x0020_12c1;
 const FLAGS: [u32; 4] = [regmap::N, regmap::Z, regmap::C, regmap::V];
 
 pub struct Model {
@@ -34,6 +36,21 @@ pub struct Model {
     memory: bool,
     prsv: Option<bool>,
     apflg: Option<bool>,
+    amx_generation: Generation,
+}
+
+fn amx_generation(value: Option<&std::ffi::OsStr>) -> Result<Generation, String> {
+    let Some(value) = value else {
+        return Ok(Generation::M2);
+    };
+    match value.to_str() {
+        Some("1") => Ok(Generation::M1),
+        Some("2") => Ok(Generation::M2),
+        Some("3") => Ok(Generation::M3),
+        Some("4") => Ok(Generation::M4),
+        Some("5") => Ok(Generation::M5),
+        _ => Err("ARM64_HW_AMX_GENERATION must be 1, 2, 3, 4 or 5".into()),
+    }
 }
 
 fn configured_flag(name: &str) -> Result<Option<bool>, String> {
@@ -100,6 +117,7 @@ impl Model {
             memory: crate::is_memory(word),
             prsv,
             apflg,
+            amx_generation: amx_generation(std::env::var_os("ARM64_HW_AMX_GENERATION").as_deref())?,
         })
     }
 
@@ -108,8 +126,8 @@ impl Model {
         if word == crate::afpcr::READ {
             return crate::afpcr::roundtrip(self, input);
         }
-        if word == MAC16 {
-            return amx_mac16(input, word);
+        if matches!(word, MAC16 | GENLUT_INDICES_I32 | GENLUT_LOOKUP_U32) {
+            return amx_sequence(input, word, self.amx_generation);
         }
         let mut bindings = self.bindings.clone();
         bindings.fpcr = input[10] as u32;
@@ -416,7 +434,7 @@ impl amx::Memory for Rows {
     }
 }
 
-fn amx_mac16(input: &[u64; 12], word: u32) -> Result<[u64; 5], String> {
+fn amx_sequence(input: &[u64; 12], word: u32, generation: Generation) -> Result<[u64; 5], String> {
     let Some(apple::Operation::Amx(op)) = apple::Operation::decode(word) else {
         return Err("invalid AMX opcode".into());
     };
@@ -428,17 +446,19 @@ fn amx_mac16(input: &[u64; 12], word: u32) -> Result<[u64; 5], String> {
         }
     }
     let mut state = amx::State::default();
-    for (op, operand) in [
-        (17, 0),
-        (0, 0),
-        (1, 64),
-        (4, 128),
-        (op, 1 << 63),
-        (5, 128),
-        (17, 1),
-    ] {
+    // Row selectors occupy bits 63:56 of load/store operands. The virtual
+    // backing rows at 0, 64 and 128 correspond to the adapter's private arrays.
+    let y3 = (3 << 56) | 64;
+    let x2 = (2 << 56) | 128;
+    let body = match word {
+        MAC16 => [(1, 64), (4, 128), (op, 1 << 63), (5, 128)],
+        GENLUT_INDICES_I32 => [(1, y3), (0, x2), (op, 0x3860_0000_0020_0000), (2, x2)],
+        GENLUT_LOOKUP_U32 => [(1, y3), (0, x2), (op, 0x3960_0000_0020_0000), (2, x2)],
+        _ => return Err(format!("unknown AMX sequence {word:#010x}")),
+    };
+    for (op, operand) in [(17, 0), (0, 0)].into_iter().chain(body).chain([(17, 1)]) {
         state
-            .execute(Generation::M2, op, operand, &mut memory)
+            .execute(generation, op, operand, &mut memory)
             .map_err(|e| format!("AMX operation {op}: {e:?}"))?;
     }
     let row = &memory.0[2];
@@ -454,6 +474,22 @@ fn amx_mac16(input: &[u64; 12], word: u32) -> Result<[u64; 5], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amx_generation_selects_index_generation_and_active_lookup() {
+        assert_eq!(amx_generation(None), Ok(Generation::M2));
+        assert_eq!(amx_generation(Some("5".as_ref())), Ok(Generation::M5));
+        assert!(amx_generation(Some("0".as_ref())).is_err());
+        let mut input = [0; 12];
+        input[3..5].fill(0xaaaa_aaaa_aaaa_aaaa);
+        input[7..9].fill(0x1234_5678_1234_5678);
+        let row = |word, generation| amx_sequence(&input, word, generation).unwrap()[1];
+        assert_eq!(row(GENLUT_INDICES_I32, Generation::M5), input[3]);
+        assert_ne!(row(GENLUT_INDICES_I32, Generation::M4), input[3]);
+        for generation in [Generation::M4, Generation::M5] {
+            assert_eq!(row(GENLUT_LOOKUP_U32, generation), input[7]);
+        }
+    }
 
     #[test]
     fn nzcv_readback_obeys_effective_apple_flag_mode() {
