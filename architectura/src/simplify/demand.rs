@@ -53,7 +53,7 @@ pub struct DemandMask {
 }
 
 impl DemandMask {
-    /// No bit of a `width`-bit value is demanded. `None` outside `1..=512`.
+    /// No bit of a `width`-bit value is demanded. `None` outside `1..=MAX_BITS`.
     pub fn none(width: u16) -> Option<Self> {
         valid_width(width).then_some(Self {
             width,
@@ -61,7 +61,7 @@ impl DemandMask {
         })
     }
 
-    /// Every bit of a `width`-bit value is demanded. `None` outside `1..=512`.
+    /// Every bit of a `width`-bit value is demanded. `None` outside `1..=MAX_BITS`.
     pub fn all(width: u16) -> Option<Self> {
         valid_width(width).then(|| Self {
             width,
@@ -132,7 +132,7 @@ impl OutputDemand {
 
     /// Demand exactly `mask` (parent-register bit coordinates, little-endian
     /// limbs) of `register`'s parent, replacing any earlier entry. Bits at or
-    /// above 512 are ignored.
+    /// above [`MAX_BITS`] are ignored.
     pub fn set_register(&mut self, register: RegisterId, mask: &[u64]) -> &mut Self {
         self.registers
             .insert(parent_key(register), from_slice(mask));
@@ -1092,7 +1092,7 @@ fn not(a: &Limbs) -> Limbs {
     std::array::from_fn(|index| !a[index])
 }
 
-/// Shift toward higher bit positions; bits beyond 512 are dropped.
+/// Shift toward higher bit positions, dropping bits outside the mask.
 fn shl(a: &Limbs, count: u32) -> Limbs {
     let words = (count / 64) as usize;
     let bits = count % 64;

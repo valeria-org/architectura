@@ -1816,6 +1816,50 @@ fn arm64_reciprocal_status_boundaries_expose_trace_and_guarded_sticky_write() {
 }
 
 #[test]
+fn aarch64_scalar_writes_support_optimization_and_full_z_bit_effects() {
+    let raw = Lifter::new(abi::ARCH_AARCH64, 0);
+    let optimized = Lifter::new(abi::ARCH_AARCH64, abi::LIFTER_OPTIMIZE);
+    for word in [
+        0x1e6e_9008_u32, // FMOV D8, #1.25
+        0x1e60_2900,     // FADD D0, D8, D0
+        0x1e43_f500,     // UCVTF D0, W8, #3
+    ] {
+        let bytes = word.to_le_bytes();
+        let fragment = raw.lift(&bytes, 0x1000).unwrap();
+        assert!(fragment.value_bits().contains(&2048));
+        optimized.lift(&bytes, 0x1000).unwrap();
+
+        let mut analysis = ptr::null_mut();
+        let status =
+            unsafe { archsem_fragment_bit_analysis(fragment.0, &mut analysis, ptr::null_mut()) };
+        assert_eq!(status, abi::STATUS_OK, "{word:08x}");
+        unsafe { archsem_bit_analysis_free(analysis) };
+
+        let mut effects = ptr::null_mut();
+        let status = unsafe {
+            archsem_fragment_bit_effects(fragment.0, ptr::null(), &mut effects, ptr::null_mut())
+        };
+        assert_eq!(status, abi::STATUS_OK, "{word:08x}");
+        let mut count = 0;
+        let writes = unsafe { archsem_bit_effects_writes(effects, &mut count) };
+        assert!(count > 0);
+        let writes = unsafe { std::slice::from_raw_parts(writes, count) };
+        assert!(writes
+            .iter()
+            .any(|w| w.reg.bits == 2048 && w.limb_count == 32));
+        // The guest may preserve lanes above its current vector length.
+        // That makes the old register's top limb a real input to the write.
+        let reads = unsafe { archsem_bit_effects_reads(effects, &mut count) };
+        assert!(count > 0);
+        let reads = unsafe { std::slice::from_raw_parts(reads, count) };
+        let parent = reads.iter().find(|r| r.reg.bits == 2048).unwrap();
+        assert_eq!(parent.limb_count, 32);
+        assert_eq!(unsafe { *parent.demanded.add(31) }, u64::MAX);
+        unsafe { archsem_bit_effects_free(effects) };
+    }
+}
+
+#[test]
 fn bit_facts_expose_zeroing_idioms_narrowed_demand_and_repeats() {
     let lifter = Lifter::new(abi::ARCH_X86_64, 0);
 
