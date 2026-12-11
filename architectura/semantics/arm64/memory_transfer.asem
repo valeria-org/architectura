@@ -3,6 +3,8 @@ module arm64.memory_transfer;
 import "registers.asem";
 import "memory_address.asem";
 
+register V0 = physical 256 arch 1;
+
 // AArch64 single-register LDR/STR transfers (immediate, register-offset,
 // unscaled and literal forms). The decoder supplies the memory operand with its
 // exact access width and PC-relative literal address. The guest checks the
@@ -68,7 +70,15 @@ fragment commit_single_base(updated: value) -> () {
 
 fragment load_plain {
     expand read_single(dst_width) -> (value, updated);
-    write operand 0 <- value;
+    static if operand_register_in_range(0, V0, 32) {
+        static if operand_width(0) >= 128 {
+            write operand 0 <- value;
+        } else {
+            write decoded operand 0 <- value : bits<dst_width> parent bits<128> zero_extend;
+        }
+    } else {
+        write operand 0 <- value;
+    }
     expand commit_single_base(updated) -> ();
 }
 
