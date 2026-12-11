@@ -263,6 +263,19 @@ opaque intrinsic fnmsub_effects {
     };
 }
 
+register V0 = physical 256 arch 1;
+
+// Scalar SIMD writes replace the low Q, clearing everything above H/S/D.
+// General-purpose writes retain their ordinary W/X destination behavior.
+fragment fmov_scalar_write(value: value) {
+    static if operand_register_in_range(0, V0, 32) {
+        let full = zext(value) : bits<128>;
+        write decoded operand 0 <- full : bits<128> parent bits<128> zero_extend;
+    } else {
+        write operand 0 <- value;
+    }
+}
+
 // `FMOV` is a bit-preserving move, not an FP conversion. One mnemonic covers
 // scalar register/immediate forms, GP<->FP transfers, lane-1 D<->X transfers,
 // and AdvSIMD floating immediates; farm64 retains lane metadata and
@@ -277,7 +290,7 @@ pattern FMOV {
             finish fallthrough;
         } else {
             let source = const imm_of_operand(1) : bits<dst_width>;
-            write operand 0 <- source;
+            expand fmov_scalar_write(source);
             finish fallthrough;
         }
     } else {
@@ -307,8 +320,6 @@ pattern FMOV {
                     } else {
                         let value = read operand 1 : bits<dst_width>;
                     }
-                    write operand 0 <- value;
-                    finish fallthrough;
                 } else {
                     static if dst_width_eq(32) {
                         // ... and zero-extend when moving Hn back to Wd.
@@ -318,14 +329,12 @@ pattern FMOV {
                             let source = read operand 1 : bits<operand_width(1)>;
                             let value = zext(source) : bits<dst_width>;
                         }
-                        write operand 0 <- value;
-                        finish fallthrough;
                     } else {
                         let value = read operand 1 : bits<dst_width>;
-                        write operand 0 <- value;
-                        finish fallthrough;
                     }
                 }
+                expand fmov_scalar_write(value);
+                finish fallthrough;
             }
         }
     }
