@@ -6,7 +6,6 @@ For separate hosts, use 'inputs' to write the binary input stream to stdout,
 run control-flow on that stream, then pass its stdout file via --observations.
 """
 import argparse
-import ctypes as c
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -15,6 +14,9 @@ import re
 import struct
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from capi_machine import Machine
 
 CATALOG = Path(__file__).with_name("forms.def")
 MASK = (1 << 64) - 1
@@ -44,59 +46,17 @@ def inputs():
                     for name, word, _ in forms() for data, flags in samples(name))
 
 
-class Step(c.Structure):
-    _fields_ = [("exit", c.c_uint32), ("control", c.c_uint32), ("address", c.c_uint64),
-                ("instructions", c.c_uint64), ("detail", c.c_char_p), ("block", c.c_uint32),
-                ("has_address", c.c_uint8), ("has_error_code", c.c_uint8),
-                ("reserved", c.c_uint8 * 2), ("error_code", c.c_uint64)]
-
-
-def check_status(status):
-    if status != 0:
-        raise RuntimeError(f"Architectura returned status {status}")
-
-
-class Machine:
-    def __init__(self, path):
-        lib = c.CDLL(str(path.resolve()))
-        p, pp, q = c.c_void_p, c.POINTER(c.c_void_p), c.c_uint64
-        ptr = c.POINTER(q)
-
-        def bind(name, args, result=c.c_int):
-            fn = getattr(lib, "archsem_" + name)
-            fn.argtypes, fn.restype = args, result
-            return fn
-
-        self.free = bind("machine_free", [p], None)
-        self.free_lifter = bind("lifter_free", [p], None)
-        self.machine, self.lifter = p(), p()
-        check_status(bind("machine_new", [c.c_uint32, c.c_uint32, pp, pp])(3, 0, c.byref(self.machine), None))
-        check_status(bind("lifter_new", [c.c_uint32, c.c_uint32, pp, pp])(3, 0, c.byref(self.lifter), None))
-        self.set_reg = bind("machine_set_register", [p, c.c_char_p, ptr, c.c_size_t, pp])
-        self.get_reg = bind("machine_get_register", [p, c.c_char_p, ptr, c.c_size_t, c.POINTER(c.c_uint16), pp])
-        self.write = bind("machine_write_memory", [p, q, c.c_char_p, c.c_size_t, pp])
-        self.set_pc = bind("machine_set_pc", [p, q], None)
-        self.pc = bind("machine_pc", [p], q)
-        self.step = bind("machine_step", [p, p, c.POINTER(Step), pp])
-
-    def reg(self, name):
-        v = c.c_uint64()
-        check_status(self.get_reg(self.machine, name, c.byref(v), 1, None, None))
-        return v.value
-
+class BranchMachine(Machine):
     def load(self, word):
-        check_status(self.write(self.machine, PC, word.to_bytes(4, "little"), 4, None))
+        self.load_code(PC, word.to_bytes(4, "little"))
 
     def observe(self, data, flags, kind):
         flag_names = (b"n", b"z", b"c", b"v")
         for name, value in [(b"x0", X0), (b"x1", data), (b"x30", LR),
                             *((name, (flags >> (31-i)) & 1) for i, name in enumerate(flag_names))]:
-            check_status(self.set_reg(self.machine, name, c.byref(c.c_uint64(value)), 1, None))
+            self.set_limbs(name, value)
         self.set_pc(self.machine, PC)
-        step = Step()
-        check_status(self.step(self.machine, self.lifter, c.byref(step), None))
-        if step.exit != 0 or step.instructions != 1:
-            raise ValueError(f"exit={step.exit}, completed={step.instructions}, detail={step.detail!r}")
+        step = self.step_one()
         pc = self.pc(self.machine)
         assert step.has_address and step.address == pc
         base = PC if kind == 2 else (PC & ~4095) if kind == 3 else 0
@@ -104,9 +64,6 @@ class Machine:
         return ((pc - PC) & MASK, (self.reg(b"x0") - base) & MASK, self.reg(b"x1"),
                 nzcv, (self.reg(b"x30") - (PC if kind == 1 else 0)) & MASK)
 
-    def close(self):
-        self.free_lifter(self.lifter)
-        self.free(self.machine)
 
 
 def main():
@@ -132,7 +89,7 @@ def main():
     assert len(actual) == len(challenge) // 24 * 40, "truncated or unexpected observation stream"
     records = iter(struct.iter_unpack("<5Q", actual))
     results = {}
-    machine = Machine(args.library)
+    machine = BranchMachine(args.library)
     try:
         for name, word, kind in forms():
             machine.load(word)
