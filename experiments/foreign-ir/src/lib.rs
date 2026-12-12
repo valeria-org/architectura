@@ -6,6 +6,8 @@ pub mod borrowed;
 pub mod driver;
 #[cfg(feature = "emitter")]
 pub mod emitter;
+#[cfg(feature = "live-llvm")]
+pub mod live_llvm;
 #[cfg(feature = "typed-pcode")]
 pub mod typed_pcode;
 
