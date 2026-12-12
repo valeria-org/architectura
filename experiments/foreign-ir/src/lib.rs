@@ -101,6 +101,8 @@ pub enum Stop {
     Steps,
     Visits,
     Memory,
+    #[cfg(feature = "emitter")]
+    LiftLimit(architectura::core::LimitExceeded),
     MissingCoverage,
     MissingDefinition,
     StaleFrontier,

@@ -30,8 +30,9 @@ symbolic program for an instruction that needs no later replay.
 
 The [tests](tests/emitter.rs) show the complete calls. Parent updates use the
 manifest's alias map and explicit merge or extension policy. Guarding the
-entire parent update preserves upper bits on a suppressed write. Instruction
-keys correlate inside one emitter. Fresh observations stay independent.
+entire parent update preserves upper bits on a suppressed write, including
+unselected slots in an indexed register bank. Instruction keys correlate
+inside one emitter. Fresh observations stay independent.
 Persistent inputs must correspond explicitly across jobs. A missing register
 or persistent binding stops execution.
 
@@ -54,10 +55,12 @@ unsupported memory contracts. Keep the native path for analyses requiring
 its provenance, replay, policy adapters or validation artifacts.
 
 The host budget charges a visit per instruction, steps for value and effect
-callbacks and one memory operation per potentially active access. Polls
-include the final return. Checked lifting, each Bitwright operation, the
-host's classifier, control validation and state materialization are
-non-preemptible. A latched error suppresses subsequent symbolic work while
+callbacks, indexed slots and control edges, and one memory operation per
+potentially active access. A checked lift that exceeds its limits reports
+`Stop::LiftLimit`. Terminal guard, destination and link expressions must
+belong to this job. Polls include the final return. Checked lifting, each
+Bitwright operation, the host's classifier, control validation and state
+materialization are non-preemptible. A latched error suppresses subsequent symbolic work while
 the checked lifter unwinds through its remaining callbacks.
 
 ## Reproduce
@@ -96,14 +99,14 @@ alternating route order.
 
 | Instruction | Route | µs/job | Allocation calls | Peak live bytes | Arena nodes |
 | --- | --- | ---: | ---: | ---: | ---: |
-| ADD | Direct | 9.50 | 194 | 12,652 | 5 |
-| ADD | Native | 89.74 | 763 | 54,134 | 7 |
-| SUB | Direct | 9.54 | 194 | 12,652 | 5 |
-| SUB | Native | 85.99 | 761 | 54,134 | 7 |
-| EOR | Direct | 9.62 | 194 | 12,652 | 5 |
-| EOR | Native | 90.48 | 781 | 54,338 | 7 |
-| ADDS | Direct | 12.13 | 201 | 12,652 | 25 |
-| ADDS | Native | 249.19 | 2,097 | 135,224 | 34 |
+| ADD | Direct | 9.49 | 194 | 12,652 | 5 |
+| ADD | Native | 88.53 | 763 | 54,134 | 7 |
+| SUB | Direct | 9.26 | 194 | 12,652 | 5 |
+| SUB | Native | 84.19 | 761 | 54,134 | 7 |
+| EOR | Direct | 10.18 | 194 | 12,652 | 5 |
+| EOR | Native | 88.98 | 781 | 54,338 | 7 |
+| ADDS | Direct | 12.35 | 201 | 12,652 | 25 |
+| ADDS | Native | 248.32 | 2,097 | 135,224 | 34 |
 
 Allocation calls and peak live requested bytes come from a separate warmed
 job on the measuring thread. Node counts describe different representations,

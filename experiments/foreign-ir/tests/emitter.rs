@@ -151,6 +151,49 @@ fn flag_demand_suppresses_only_proven_dead_flags() {
 }
 
 #[test]
+fn indexed_word_write_preserves_the_unselected_parent() {
+    let mut cx = Context::new();
+    let mut mem = memory();
+    let mut state = State::new(mem.initial());
+    let roots = [parent(gpr(0, 64)), parent(gpr(1, 64))];
+    let initial = [0xaaaa_aaaa_0123_4567, 0x1122_3344_5566_7788];
+    for (root, value) in roots.into_iter().zip(initial) {
+        state
+            .registers
+            .insert(root, cx.constant_u64(Width::W64, value).unwrap());
+    }
+    let key = SymbolKey::U64(7);
+    let index = cx.symbol(key.clone(), Width::W1).unwrap();
+    let mut keep_going = |_: &Work| false;
+    let mut b = budget(&mut keep_going);
+    let mut e = Emitter::new(
+        &mut cx,
+        &mut b,
+        &ARM64_MANIFEST.register_file,
+        &mut mem,
+        &allow,
+        &state,
+    )
+    .unwrap();
+    e.begin_instruction();
+    let bank = IndexedRegisterBank::new(gpr(0, 32).id, 2, 1, 32).unwrap();
+    let word = e.imm(0xface, 32);
+    e.write_indexed_register(bank, index, word);
+    let out = e.finish(next()).unwrap();
+    let after = out.normal_state();
+    let values = roots.map(|root| after.registers[&root]);
+    for selector in [false, true] {
+        let model = [(key.clone(), BitVec::from_bool(selector))];
+        let result = cx.eval(&values, &model[..]).unwrap();
+        let mut expected = initial;
+        expected[usize::from(selector)] = 0xface;
+        for (value, wanted) in result.iter().zip(expected) {
+            assert_eq!(value.to_u64(), Some(wanted));
+        }
+    }
+}
+
+#[test]
 fn high_byte_snapshot_merge_and_predicated_eax_write() {
     let mut cx = Context::new();
     let mut mem = memory();
@@ -775,4 +818,112 @@ fn raw_pcode_and_direct_symbolic_outputs_agree_for_all_arithmetic_inputs() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn terminal_values_belong_to_the_job_and_lift_limits_keep_their_identity() {
+    let mut other = Context::new();
+    let alien = other.one(Width::W64).unwrap();
+    let pred = other.bool(true).unwrap();
+    let mut cx = Context::new();
+    let mut mem = memory();
+    let state = State::new(mem.initial());
+    let fidelity = SemanticFidelity::exact(ObservableFacets::ALL, DeterminismClass::Deterministic);
+    let preserve = DecodeTransitionIntent::Preserve;
+    let now = ControlSchedule::InstructionBoundary;
+    let direct = ControlTarget::Direct(0x1004);
+    let limit = LimitExceeded::new(ResourceKind::ProgramOps, 15, 16);
+    for (outcome, expected) in [
+        (
+            Err(LiftError::ResourceExhaustion(limit)),
+            Stop::LiftLimit(limit),
+        ),
+        (
+            Ok(
+                SemanticControl::jump(ControlTarget::Indirect(alien), preserve, now, fidelity)
+                    .unwrap(),
+            ),
+            Stop::Backend,
+        ),
+        (
+            Ok(SemanticControl::branch(
+                pred,
+                direct.clone(),
+                preserve,
+                ControlTarget::NextInstruction,
+                preserve,
+                ControlDelayPlan::None,
+                fidelity,
+            )
+            .unwrap()),
+            Stop::Backend,
+        ),
+        (
+            Ok(SemanticControl::call_target(
+                direct.clone(),
+                preserve,
+                None,
+                ControlLink::new(
+                    ControlLinkValue::Computed(alien),
+                    LinkTiming::BeforeTransfer,
+                ),
+                now,
+                fidelity,
+            )
+            .unwrap()),
+            Stop::Backend,
+        ),
+        (
+            Ok(SemanticControl::call_target(
+                direct,
+                preserve,
+                Some((ControlTarget::Indirect(alien), preserve, fidelity)),
+                ControlLink::new(
+                    ControlLinkValue::NextInstruction,
+                    LinkTiming::BeforeTransfer,
+                ),
+                now,
+                fidelity,
+            )
+            .unwrap()),
+            Stop::Backend,
+        ),
+    ] {
+        let mut poll = |_: &Work| false;
+        let mut b = budget(&mut poll);
+        let mut e = Emitter::new(
+            &mut cx,
+            &mut b,
+            &ARM64_MANIFEST.register_file,
+            &mut mem,
+            &allow,
+            &state,
+        )
+        .unwrap();
+        e.begin_instruction();
+        e.imm(42, 64);
+        assert_eq!(e.finish(outcome).unwrap_err(), expected);
+        assert_eq!(b.work.expressions, cx.len());
+    }
+}
+
+#[test]
+fn initialization_charges_even_an_exhausted_arena() {
+    let mut cx = Context::new();
+    cx.set_max_nodes(1);
+    let mut mem = memory();
+    let state = State::new(mem.initial());
+    let mut poll = |_: &Work| false;
+    let mut b = budget(&mut poll);
+    let error = Emitter::new(
+        &mut cx,
+        &mut b,
+        &ARM64_MANIFEST.register_file,
+        &mut mem,
+        &allow,
+        &state,
+    )
+    .err();
+    assert_eq!(error, Some(Stop::Expressions));
+    assert_eq!(b.work.expressions, cx.len());
 }

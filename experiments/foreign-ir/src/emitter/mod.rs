@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 
 use architectura::core::{
     BinOp, ChoiceBindingError, ChoiceDomain, ChoiceKey, ChoiceRequest, ChoiceScope, CmpOp,
-    ControlDestination, ControlGuard, DecodeTransitionIntent, FaultClass, FaultKind, FlagDemand,
-    IrEmitter, LiftError, MemoryAccessRequest, MemoryEventKind, OpaqueIntrinsic, ProgressModel,
-    RegisterDesc, RegisterFile, RegisterWritePolicy, ResourceLimits, SemanticControl,
-    SemanticCoverage, SemanticFidelity, SuccessorDecodeContext, TransactionModel, TrapPayload,
-    UnOp,
+    ControlDestination, ControlGuard, ControlLinkValue, ControlTarget, ControlValidationError,
+    DecodeTransitionIntent, FaultClass, FaultKind, FlagDemand, IndexedRegisterBank, IrEmitter,
+    LiftError, MemoryAccessRequest, MemoryEventKind, OpaqueIntrinsic, ProgressModel, RegisterDesc,
+    RegisterFile, RegisterWritePolicy, ResourceLimits, SemanticControl, SemanticCoverage,
+    SemanticFidelity, SuccessorDecodeContext, TransactionModel, TrapPayload, UnOp,
 };
 use architectura::ir::{register_view, ParentReg, WriteKind};
 use architectura::symex::guarded::Value;
@@ -175,8 +175,12 @@ impl<'a, 's, 'b> Emitter<'a, 's, 'b> {
         entry: &'s State,
     ) -> Result<Self, Stop> {
         budget.visit(cx)?;
-        let one = cx.one(Width::W1)?;
-        let zero = cx.zero(Width::W1)?;
+        let constants = cx
+            .one(Width::W1)
+            .and_then(|one| cx.zero(Width::W1).map(|zero| (one, zero)));
+        let poll = budget.poll(cx);
+        let (one, zero) = constants?;
+        poll?;
         Ok(Self {
             cx,
             budget,
@@ -204,10 +208,34 @@ impl<'a, 's, 'b> Emitter<'a, 's, 'b> {
         mut self,
         result: Result<SemanticControl<Expr>, LiftError>,
     ) -> Result<Execution<'s>, Stop> {
+        let control = self.check_control(result);
+        // Charge even a failed lift, preserving the first deferred error.
+        let poll = self.budget.poll(self.cx);
+        let control = control?;
+        poll?;
+        Ok(Execution {
+            entry: self.entry,
+            events: self.events,
+            failures: self.failures,
+            normal: self.normal,
+            control,
+        })
+    }
+
+    fn check_control(
+        &mut self,
+        result: Result<SemanticControl<Expr>, LiftError>,
+    ) -> Result<SemanticControl<Expr>, Stop> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        let control = result.map_err(|_| Stop::Unsupported)?;
+        let control = result.map_err(|error| match error {
+            LiftError::ResourceExhaustion(limit)
+            | LiftError::MalformedControl(ControlValidationError::LimitExceeded(limit)) => {
+                Stop::LiftLimit(limit)
+            }
+            _ => Stop::Unsupported,
+        })?;
         if !self.started {
             return Err(Stop::Backend);
         }
@@ -215,11 +243,22 @@ impl<'a, 's, 'b> Emitter<'a, 's, 'b> {
             .validate_with_widths(&ResourceLimits::STANDARD, |e| {
                 self.cx.width(*e).ok().map(Width::bits)
             })
-            .map_err(|_| Stop::Backend)?;
+            .map_err(|err| match err {
+                ControlValidationError::LimitExceeded(limit) => Stop::LiftLimit(limit),
+                _ => Stop::Backend,
+            })?;
+        // Width validation permits unknown widths and treats destinations
+        // as opaque. Verify membership in this job for every control use.
         let edges = if let Some(edges) = control.edges() {
             edges.successors()
         } else if let Some(call) = control.call() {
+            if let ControlLinkValue::Computed(link) = call.link().return_address() {
+                self.cx.width(*link)?;
+            }
             if let Some(continuation) = call.continuation() {
+                if let ControlTarget::Indirect(target) = continuation.target() {
+                    self.cx.width(*target)?;
+                }
                 if !exact(continuation.fidelity()) {
                     return Err(Stop::Unsupported);
                 }
@@ -233,6 +272,14 @@ impl<'a, 's, 'b> Emitter<'a, 's, 'b> {
             return Err(Stop::Unsupported);
         };
         for edge in edges {
+            self.budget.step(self.cx)?;
+            if let Some(guard) = edge.guard().value() {
+                self.cx.width(*guard)?;
+            }
+            if let ControlDestination::Target(ControlTarget::Indirect(target)) = edge.destination()
+            {
+                self.cx.width(*target)?;
+            }
             if !exact(edge.fidelity()) || edge.schedule().delay_slots() != 0 {
                 return Err(Stop::Unsupported);
             }
@@ -264,14 +311,7 @@ impl<'a, 's, 'b> Emitter<'a, 's, 'b> {
                 _ => {}
             }
         }
-        self.budget.poll(self.cx)?;
-        Ok(Execution {
-            entry: self.entry,
-            events: self.events,
-            failures: self.failures,
-            normal: self.normal,
-            control,
-        })
+        Ok(control)
     }
 
     // IrEmitter's infallible callbacks need a well-formed placeholder on
@@ -611,6 +651,25 @@ impl IrEmitter for Emitter<'_, '_, '_> {
 
     fn preserves_guarded_register_writes(&self) -> bool {
         true
+    }
+
+    fn write_indexed_register(&mut self, bank: IndexedRegisterBank, index: Expr, value: Expr) {
+        // Selecting between the old and new subregister first would also
+        // apply zero-extension to every unselected parent. Guard the write.
+        self.emit((), |s| {
+            bank.validate().map_err(|_| Stop::Backend)?;
+            s.check(index, bank.index_bits())?;
+            s.check(value, bank.element_bits())?;
+            let bits = width(bank.index_bits())?;
+            for slot in 0..bank.count() {
+                s.budget.step(s.cx)?;
+                let candidate = s.cx.constant_u64(bits, u64::from(slot))?;
+                let selected = s.cx.eq(index, candidate)?;
+                let register = bank.register(slot).ok_or(Stop::Backend)?;
+                s.write(register, value, selected, RegisterWritePolicy::Default)?;
+            }
+            Ok(())
+        });
     }
 
     fn write_reg(&mut self, reg: RegisterDesc, value: Expr) {
