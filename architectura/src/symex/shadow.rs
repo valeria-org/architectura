@@ -78,6 +78,8 @@ pub(crate) struct Shadow {
     /// operation and its position in `mapped`.
     pub(crate) semantics:
         std::collections::HashMap<crate::symex::SemanticOpId, (bitwright::ext::ExtId, usize)>,
+    /// Custom extension contracts verified in this context, including refusals.
+    pub(super) checked: Vec<(crate::symex::SemanticOpDescriptor, bool)>,
     /// The registry epoch `semantics` reflects and how many invocations it has seen under
     /// it (see `ExprArena::sync_semantics`).
     pub(crate) semantic_key: Option<(u64, usize)>,

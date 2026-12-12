@@ -9,7 +9,7 @@
 //! - `simplify` *(feature `simplify`, default)* — Effect-aware integer simplification, known-bits, and demanded-bits passes.
 //! - `record` *(feature `record`, default)* — Deterministic action-stream recorder (`ActionRecorder`).
 //! - `reference` *(feature `reference`, default)* — Concrete reference interpreter (`ConcreteEnvironment`).
-//! - `symex` *(feature `symex`, default)* — Bounded symbolic and concolic execution.
+//! - `symex` *(feature `symex`, opt-in)* — Bounded symbolic and concolic execution with Bitwright.
 //! - `llvm` *(feature `llvm`)* — LLVM 21 IR emission backend.
 //! - **ISA & VM frontends:** `x86` (`x86` / `x86-semantics`), `arm64` (`arm64` / `arm64-semantics`), `wasm`, `evm`, `cil`, `lua` (+ `lua-runtime`), and `python`.
 
@@ -26,7 +26,10 @@ pub mod lifter;
 #[cfg(feature = "simplify")]
 pub mod simplify;
 
-#[cfg(feature = "record")]
+// The conformance dev-dependency activates x86 semantics. Its in-crate
+// fixtures use ActionRecorder even in a minimal library test binary.
+// Normal builds, including integration-test dependencies, still need record.
+#[cfg(any(feature = "record", all(test, feature = "x86-semantics")))]
 pub mod record;
 
 #[cfg(feature = "reference")]

@@ -28,11 +28,11 @@ Instead of coupling instruction semantics to a single compiler or analysis IR, A
 
 ### Rust: Lift and Simplify x86-64 Machine Code
 
-Add `architectura` to your `Cargo.toml` (its default features include `ir`, `simplify`, `record`, `reference`, and `symex`):
+The Rust defaults in 0.5 are `ir`, `simplify`, `record` and `reference`. Add `symex` explicitly if you use it. See the [migration guide](docs/symbolic-execution.md).
 
 ```toml
 [dependencies]
-architectura = { version = "0.4", features = ["x86"] }
+architectura = { version = "0.5", features = ["x86"] }
 ```
 
 Decode `[0x48, 0x01, 0xd8]` (`add rax, rbx`), lift it into typed neutral RTL, validate, and simplify with [`architectura::lifter::Lifter`](architectura/src/lifter.rs):
@@ -131,7 +131,7 @@ Key properties of the semantic contract:
 | `architectura::simplify` | `simplify` *(default)* | Known-bits, demanded-bits, flag-demand narrowing, and effect-aware integer simplification |
 | `architectura::record` | `record` *(default)* | Deterministic, serializable semantic action-stream recorder |
 | `architectura::reference` | `reference` *(default)*, `arm64-guest` | Independent bounded concrete reference execution (with optional AArch64 guest services) |
-| `architectura::symex` | `symex` *(default)*, `transform-check` | Bounded symbolic and concolic execution, dependency slicing, and solver-neutral proof obligations |
+| `architectura::symex` | `symex`, `transform-check`, `symex-interop` (experimental) | Bounded symbolic and concolic execution, dependency slicing, and solver-neutral proof obligations |
 | `architectura::llvm` | `llvm` | LLVM 21 IR backend (`IrEmitter` and Register-SSA replay sink over `llvm-sys`) |
 | `architectura::x86` | `x86` (`iced-x86`), `x86-semantics` | x86 / x86-64 (`REAL16`, `PROT32`, `LONG64`, x87, MMX, SSE–AVX-512, MVEX, system) |
 | `architectura::arm64` | `arm64` (`fARM64`), `arm64-semantics` | AArch64 (`A64`, FP/SIMD, SVE/SME scalable vectors, PAuth, MOPS, MTE, AMX) |
@@ -140,7 +140,7 @@ Key properties of the semantic contract:
 | `architectura::cil` | `cil` | ECMA-335 (.NET CIL) method bodies and structured exception regions (`cildec`, `fNET`) |
 | `architectura::lua` | `lua`, `lua-runtime` | PUC-Rio Lua (5.1–5.4) and LuaJIT 2.1 bytecode chunks + optional suspensible runtime (`fLUA`) |
 | `architectura::python` | `python` | Experimental CPython 3.11.9 baseline wordcode prototype |
-| *(cross-cutting)* | `serde`, `full` | `serde` enables JSON/RON artifacts; `full` enables all portable modules, ISAs/VMs, `symex`, and `serde` |
+| *(cross-cutting)* | `serde`, `full` | `serde` enables JSON/RON artifacts; `full` enables portable lifting, ISAs/VMs, `symex` and `serde`. Select `transform-check` and `symex-interop` separately |
 
 ### Native FFI, CLI Tools & Internal Workspace Crates (`publish = false`)
 

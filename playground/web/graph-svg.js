@@ -13,7 +13,7 @@ export function esc(str) {
 }
 
 const PALETTE = [
-  "#a66ee8", // amethyst
+  "#a66ee8", // violet
   "#7aa2f7", // slate blue
   "#5fc495", // sage
   "#67b7d1", // teal
@@ -328,7 +328,7 @@ export function renderSingleFlowGraph(container, insn, opts) {
                       <span class="ed-op-kind k-${esc(st.kind)} mono" style="min-width:auto">${esc(st.kind)}</span>
                     </div>
                     <div class="flow-expr mono">${esc(st.expr)}</div>
-                    ${st.status_reason ? `<div class="flow-card-sub" style="color:${isElim ? "var(--am-red)" : "var(--am-accent)"}">${esc(st.status_reason)}</div>` : ""}
+                    ${st.status_reason ? `<div class="flow-card-sub" style="color:${isElim ? "var(--arch-red)" : "var(--arch-accent)"}">${esc(st.status_reason)}</div>` : ""}
                   </div>`;
                       })
                       .join("")
@@ -354,7 +354,7 @@ export function renderSingleFlowGraph(container, insn, opts) {
                     <div class="flow-expr mono">${esc(out.formula)}</div>
                     ${out.previous_formula ? `<div class="effect-prev mono">was: ${esc(out.previous_formula)}</div>` : ""}
                     ${delta ? `<div class="live-inline">${esc(delta.old_hex)} → ${esc(delta.new_hex)}</div>` : ""}
-                    ${out.status_reason ? `<div class="flow-card-sub" style="color:${isElim ? "var(--am-red)" : "var(--am-accent)"}">${esc(out.status_reason)}</div>` : ""}
+                    ${out.status_reason ? `<div class="flow-card-sub" style="color:${isElim ? "var(--arch-red)" : "var(--arch-accent)"}">${esc(out.status_reason)}</div>` : ""}
                   </div>`;
                       })
                       .join("")
@@ -560,7 +560,7 @@ export function renderSequenceFlowGraph(container, stage, opts) {
                 <div class="seq-col-header" data-drill-idx="${idx}" title="Inspect I${idx} alone">
                   <div class="seq-col-top mono">
                     <span>I${idx} · BB#${insn.block_id} · ${esc(insn.address)}</span>
-                    <span>${isActivePC ? `<span style="color:var(--am-green)">● PC</span>` : `${insn.raw_node_count} ops`}</span>
+                    <span>${isActivePC ? `<span style="color:var(--arch-green)">● PC</span>` : `${insn.raw_node_count} ops`}</span>
                   </div>
                   <div class="seq-col-disasm mono">${esc(insn.disassembly)}</div>
                 </div>
@@ -937,8 +937,8 @@ export function renderRtlDagSvg(container, rtlNodes) {
       <span class="mono" style="color:var(--text-primary)">${esc(n.rtl_line || n.label)}</span>
       <span class="mono muted">
         ${n.bits ? `i${n.bits}` : "effect"}
-        ${n.known_pattern ? ` · known <span style="color:var(--am-teal)">${esc(n.known_pattern)}</span>` : ""}
-        ${n.demanded_pattern ? ` · demanded <span style="color:var(--am-amber)">${esc(n.demanded_pattern)}</span>` : ""}
+        ${n.known_pattern ? ` · known <span style="color:var(--arch-teal)">${esc(n.known_pattern)}</span>` : ""}
+        ${n.demanded_pattern ? ` · demanded <span style="color:var(--arch-amber)">${esc(n.demanded_pattern)}</span>` : ""}
       </span>
     `;
   }
@@ -1138,7 +1138,7 @@ export function renderSequenceRtlDagSvg(container, stage, opts = {}) {
                     ${
                       multiBlock
                         ? `<div class="srtl-block-head mono">
-                            <span><strong style="color:var(--am-accent)">BB#${bid}</strong> · ${esc(startAddr)}</span>
+                            <span><strong style="color:var(--arch-accent)">BB#${bid}</strong> · ${esc(startAddr)}</span>
                             <span>${bInsns.length} insn${bInsns.length === 1 ? "" : "s"}</span>
                           </div>`
                         : ""
@@ -1155,7 +1155,7 @@ export function renderSequenceRtlDagSvg(container, stage, opts = {}) {
                           <div class="srtl-insn-head" data-frame-focus="${idx}" title="Click to focus camera · Double-click for single-instruction view">
                             <span class="srtl-insn-disasm mono"><span class="muted">I${idx}</span> ${esc(ins.disassembly)}</span>
                             <span class="srtl-insn-meta mono">
-                              ${isPc ? `<span style="color:var(--am-green)">●</span>` : ""}
+                              ${isPc ? `<span style="color:var(--arch-green)">●</span>` : ""}
                               <span>${ins.fully_eliminated ? "dead" : `${ins.raw_node_count} ops`}</span>
                             </span>
                           </div>
@@ -1163,7 +1163,7 @@ export function renderSequenceRtlDagSvg(container, stage, opts = {}) {
                             ins.fully_eliminated
                               ? `<div class="srtl-elim-note mono">folded / dead</div>`
                               : nodes.length === 0
-                              ? `<div class="srtl-elim-note mono" style="color:var(--am-ink4)">fall-through</div>`
+                              ? `<div class="srtl-elim-note mono" style="color:var(--arch-ink4)">fall-through</div>`
                               : `<div class="srtl-layers">
                                   ${cols
                                     .map(
@@ -1363,14 +1363,14 @@ export function renderSequenceRtlDagSvg(container, stage, opts = {}) {
     const { insn, node } = info;
     insp.innerHTML = `
       <span class="mono">
-        <span style="color:var(--am-accent)">I${insn.insn_index} ${esc(insn.disassembly)}</span>
+        <span style="color:var(--arch-accent)">I${insn.insn_index} ${esc(insn.disassembly)}</span>
         <span class="muted"> · </span>
         <span style="color:var(--text-primary)">${esc(node.rtl_line || node.label)}</span>
       </span>
       <span class="mono muted">
         ${node.bits ? `i${node.bits}` : "effect"}
-        ${node.known_pattern ? ` · known <span style="color:var(--am-teal)">${esc(node.known_pattern)}</span>` : ""}
-        ${node.demanded_pattern ? ` · demanded <span style="color:var(--am-amber)">${esc(node.demanded_pattern)}</span>` : ""}
+        ${node.known_pattern ? ` · known <span style="color:var(--arch-teal)">${esc(node.known_pattern)}</span>` : ""}
+        ${node.demanded_pattern ? ` · demanded <span style="color:var(--arch-amber)">${esc(node.demanded_pattern)}</span>` : ""}
       </span>
     `;
   }

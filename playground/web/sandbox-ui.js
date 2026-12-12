@@ -167,15 +167,15 @@ export function renderStepperPanel(container, execution, stepIndex, opts, callba
 
   const outcomeColor =
     step.outcome === "Fault" || step.outcome === "Boundary"
-      ? "var(--am-red)"
+      ? "var(--arch-red)"
       : step.outcome === "BranchTaken" ||
         step.outcome === "Return" ||
         step.outcome === "ExitSequence" ||
         step.outcome === "Stop"
-      ? "var(--am-green)"
+      ? "var(--arch-green)"
       : step.outcome === "BranchNotTaken"
-      ? "var(--am-amber)"
-      : "var(--am-accent)";
+      ? "var(--arch-amber)"
+      : "var(--arch-accent)";
 
   const scenarioLinks = statePresets
     .map(

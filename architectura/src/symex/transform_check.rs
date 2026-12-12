@@ -36,7 +36,8 @@ use architectura_core::{
 use bitwright::engine::{Allowance, Budget, Engine, Run};
 use bitwright::{BitVec, Context, Expr, Query, SymbolKey, Truth, Width};
 
-use crate::symex::shadow::{binary, compare, unary};
+use crate::symex::guarded::Value as Meaning;
+use crate::symex::shadow::{compare, unary};
 
 /// Limits of one check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,13 +164,6 @@ pub fn check_fragment_transform(
         }
     }
     report
-}
-
-/// A value and its invalidity guard (1 exactly where it is invalid; `None` when never).
-#[derive(Clone, Copy, Debug)]
-struct Meaning {
-    value: Expr,
-    invalid: Option<Expr>,
 }
 
 fn either(cx: &mut Context, a: Option<Expr>, b: Option<Expr>) -> Result<Option<Expr>, Stop> {
@@ -333,12 +327,7 @@ impl<'f> Side<'f> {
             Node::WideConst { limbs, .. } => valid(cx.constant(&BitVec::from_limbs(w, limbs)?)?),
             Node::BinOp { op, a, b, .. } => {
                 let (a, b) = (get(a)?, get(b)?);
-                let inner = either(cx, a.invalid, b.invalid)?;
-                let (value, trap) = binary(cx, *op, a.value, b.value)?.ok_or(Stop)?;
-                Meaning {
-                    value,
-                    invalid: either(cx, inner, trap)?,
-                }
+                Meaning::architectural_binary(cx, *op, a, b)?.ok_or(Stop)?
             }
             Node::UnOp { op, a, .. } => {
                 let a = get(a)?;
@@ -378,18 +367,7 @@ impl<'f> Side<'f> {
                 ..
             } => {
                 let (c, t, f) = (get(cond)?, get(if_true)?, get(if_false)?);
-                // Lazy: the arm not chosen is not observed.
-                let arm = match (t.invalid, f.invalid) {
-                    (None, None) => None,
-                    (gt, gf) => {
-                        let no = cx.zero(Width::W1)?;
-                        Some(cx.select(c.value, gt.unwrap_or(no), gf.unwrap_or(no))?)
-                    }
-                };
-                Meaning {
-                    value: cx.select(c.value, t.value, f.value)?,
-                    invalid: either(cx, c.invalid, arm)?,
-                }
+                Meaning::merge(cx, c, t, f)?
             }
             Node::ExtractElement {
                 vector,
@@ -613,13 +591,12 @@ impl Prover {
             .iter()
             .filter_map(|&s| Some((cx.symbol_key(s)?.clone(), cx.symbol_width(s)?)))
             .collect();
-        let total: u32 = widths.iter().map(|(_, w)| u32::from(w.bits())).sum();
         let differs = |cx: &mut Context, values: &[(SymbolKey, BitVec)]| -> Result<bool, Stop> {
             let out = cx.eval(&[a, b], values)?;
             Ok(out[0] != out[1])
         };
-        if total <= self.config.max_exhaustive_bits {
-            for k in 0..(1u64 << total) {
+        if let Some(cases) = super::exhaustive_cases(&widths, self.config.max_exhaustive_bits) {
+            for k in 0..cases {
                 let mut at = 0;
                 let values: Vec<(SymbolKey, BitVec)> = widths
                     .iter()
@@ -1036,21 +1013,7 @@ fn run_block<'f>(
                             Some(&meaning) => meaning,
                             None => unwritten(cx, inputs, id, view.parent, claims, clobber)?,
                         };
-                        let invalid = match (next.invalid, prior.invalid) {
-                            (None, None) => None,
-                            (taken, suppressed) => {
-                                let zero = cx.zero(Width::W1)?;
-                                Some(cx.select(
-                                    guard.value,
-                                    taken.unwrap_or(zero),
-                                    suppressed.unwrap_or(zero),
-                                )?)
-                            }
-                        };
-                        Meaning {
-                            value: cx.select(guard.value, next.value, prior.value)?,
-                            invalid: either(cx, guard.invalid, invalid)?,
-                        }
+                        Meaning::merge(cx, guard, next, prior)?
                     } else {
                         next
                     };
