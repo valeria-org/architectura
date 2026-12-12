@@ -12,6 +12,9 @@ use bitwright::{
 pub enum Decision {
     Equal,
     Different(Input),
+    /// A replayed observation differs, but at least one search is open.
+    /// This is evidence for discovery, never a whole-program verdict.
+    InconclusiveWithOpenEdge(Input),
     Unknown(Stop),
 }
 
@@ -161,6 +164,7 @@ fn run(
     let start = times.start();
     let answer = solve(cx, diff, b);
     times.proof += Timings::elapsed(start);
+    let incomplete = !left.open.is_empty() || !right.open.is_empty();
     if let Some(model) = answer? {
         let start = times.start();
         let i = Input::try_from(model)?;
@@ -176,9 +180,13 @@ fn run(
             return Err(Stop::BadWitness);
         }
         times.replay += Timings::elapsed(start);
-        return Ok(Decision::Different(i));
+        return Ok(if incomplete {
+            Decision::InconclusiveWithOpenEdge(i)
+        } else {
+            Decision::Different(i)
+        });
     }
-    if !left.open.is_empty() || !right.open.is_empty() {
+    if incomplete {
         return Err(Stop::Unresolved);
     }
     Ok(Decision::Equal)

@@ -39,6 +39,7 @@ fn sample(name: &str, l: &Program, r: &Program, mode: Mode, trial: usize) {
     match (&expected.decision, name) {
         (Decision::Unknown(Stop::Cancelled), "cancel")
         | (Decision::Unknown(Stop::Unresolved), "open")
+        | (Decision::InconclusiveWithOpenEdge(_), "partial")
         | (Decision::Unknown(Stop::Unsupported), "unsupported")
         | (Decision::Equal, "identity" | "swaps" | "sparse" | "dense" | "discovery" | "selected")
         | (
@@ -136,7 +137,10 @@ fn sample(name: &str, l: &Program, r: &Program, mode: Mode, trial: usize) {
             expected.decision,
             Decision::Unknown(Stop::Unsupported)
         )),
-        u128::from(matches!(expected.decision, Decision::Unknown(_))),
+        u128::from(matches!(
+            expected.decision,
+            Decision::Unknown(_) | Decision::InconclusiveWithOpenEdge(_)
+        )),
     ];
     print!("{trial},{name},{mode:?}");
     for n in metrics {

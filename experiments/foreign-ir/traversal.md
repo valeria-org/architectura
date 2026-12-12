@@ -72,10 +72,14 @@ must reproduce every reported difference.
 The pilot keeps paths separate, including after joins. Bitwright
 `Assumptions` only removes proved contradictions. An open edge carries
 its predecessor, destination, guard, live bindings, choice history, ordered
-trace and actual memory version. An equal cut is inconclusive. Discovery
-can append one block to the same immutable prefix. It discards stale cut
-observations, runs the waiting paths and repeats the comparison. A changed
-prefix requires a fresh job. The [tests](src/borrowed/tests.rs) compare
+trace and actual memory version. An open search is always inconclusive. If the
+observations differ, `InconclusiveWithOpenEdge` retains the replayed input
+so the host can investigate the frontier. For example, an undiscovered
+block and a return in its discovered version differ at the cut for
+`d = 1`. The two graphs agree once that block becomes available.
+Discovery can append one block to the same immutable prefix. It discards
+stale cut observations, runs the waiting paths and repeats the comparison.
+A changed prefix requires a fresh job. The [tests](src/borrowed/tests.rs) compare
 resumed and fresh results and prove agreement with the handwritten visitor
 on matched graphs. The fixture set includes a three-visit back-edge swap,
 overlapping stores, loads across a write, partial division, changed
@@ -113,34 +117,37 @@ cargo test --locked
 cargo test --locked --no-default-features
 cargo test --locked --features emitter,typed-pcode
 cargo run --locked --release --bin measure-traversal > comparison.csv
+cargo run --locked --release --bin measure-traversal --no-default-features > direct.csv
 cargo test --locked --all-features
 ```
 
 The [release driver](src/bin/measure-traversal.rs) rotates the mode order
 over three trials on Linux x86-64, AMD Ryzen 9 7950X3D. The host was shared.
-[All 126 rows](traversal.csv) include the decision, witness when present,
+[All 135 rows](traversal.csv) include the decision, witness when present,
 work, allocation and timing probes. Each table entry is the median across
 trials of the median of 21 batch means of 16 jobs, in µs per comparison.
-Timings include context creation and teardown. No CI timing threshold applies.
+Timings include context creation and teardown. The direct and shared builds
+matched on every non-timing column. No CI timing threshold applies.
 
 | Query | Handwritten | Eager | Lazy | Result |
 | --- | ---: | ---: | ---: | --- |
-| Diamond | 154.70 | 154.69 | 154.36 | Equal |
-| Sparse | 34.91 | 36.79 | 6.34 | Equal |
-| Dense | 35.25 | 36.86 | 36.22 | Equal |
-| Loop swaps | 15.24 | 15.66 | 15.30 | Equal |
-| Discovered successor | 158.73 | 159.77 | 158.65 | Equal |
-| Aliasing stores reversed | 158.96 | 158.81 | 159.08 | Different |
-| Changed domain | 160.75 | 159.88 | 159.90 | Different |
-| Truncated count | 201.41 | 201.69 | 200.23 | Different |
-| Open successor | 154.09 | 154.37 | 155.95 | Unresolved |
+| Diamond | 159.64 | 162.16 | 160.60 | Equal |
+| Sparse | 35.75 | 37.84 | 6.77 | Equal |
+| Dense | 36.13 | 38.10 | 37.68 | Equal |
+| Loop swaps | 15.99 | 16.53 | 16.24 | Equal |
+| Discovered successor | 162.44 | 165.88 | 165.34 | Equal |
+| Aliasing stores reversed | 161.84 | 164.78 | 164.18 | Different |
+| Changed domain | 164.13 | 166.38 | 165.95 | Different |
+| Truncated count | 206.42 | 209.11 | 207.88 | Different |
+| Both successors open | 159.29 | 160.78 | 159.74 | Unresolved |
+| One successor open | 162.49 | 167.08 | 165.76 | Inconclusive with witness |
 
-Each mode had six equal, five replayed differences and three inconclusive
-outcomes per trial. Those three were an open edge, an unsupported call and
-a cancelled request. Steps and other semantic counters repeated across
+Each mode had six equal, five replayed differences and four inconclusive
+outcomes per trial. The latter were two open graphs, an unsupported call
+and a cancelled request. Steps and other semantic counters repeated across
 trials and worker counts. Four-worker throughput includes spawning and
-joining the host threads. For the eager diamond the median was 6,453 jobs/s
-serially and 22,110 jobs/s with four workers. Each worker used a separate
+joining the host threads. For the eager diamond the median was 5,979 jobs/s
+serially and 21,501 jobs/s with four workers. Each worker used a separate
 job. No library thread pool or global result cache participates.
 
 The sparse and dense queries differ only in which end of a 97-definition
@@ -174,8 +181,8 @@ including transient reallocations. Stack, allocator overhead and resident
 process size are excluded.
 
 The cancellation fixture stops on step 14. Its median total time was
-20.49 µs in eager mode. A separate probe includes setup, every poll and
-teardown. The largest observed gap across all runs was 85.52 µs. Individual
+21.02 µs in eager mode. A separate probe includes setup, every poll and
+teardown. The largest observed gap across all runs was 80.43 µs. Individual
 backend calls, assumption propagation, state clones, circuit construction
 and solver slices cannot be interrupted mid-call. These observations imply
 no hard deadline. Hosts must impose their own byte ceiling, cancellation

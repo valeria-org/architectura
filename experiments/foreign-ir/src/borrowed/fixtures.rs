@@ -98,7 +98,8 @@ pub fn cases() -> Vec<(&'static str, Program, Program)> {
     open.successor = None;
     let mut cases = vec![
         ("identity", base.clone(), base.clone()),
-        ("open", open.clone(), open),
+        ("open", open.clone(), open.clone()),
+        ("partial", open, base.clone()),
     ];
     for (name, p) in [
         ("sparse", chain(false)),

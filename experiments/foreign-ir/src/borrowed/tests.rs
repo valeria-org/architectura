@@ -27,6 +27,23 @@ fn same_graph_same_observations_and_replayed_models() {
                     assert_eq!(report.decision, Decision::Equal, "{mode:?} {name}")
                 }
                 "open" => assert_eq!(report.decision, Decision::Unknown(Stop::Unresolved)),
+                "partial" => {
+                    let Decision::InconclusiveWithOpenEdge(i) = report.decision else {
+                        panic!("{mode:?} {name} {report:?}")
+                    };
+                    assert_eq!(i.d, 1);
+                    assert_eq!(
+                        interpret(l.graph(), &i, 32).unwrap().destination,
+                        Destination::Cut(5)
+                    );
+                    assert_eq!(
+                        interpret(r.graph(), &i, 32).unwrap().destination,
+                        Destination::Return(1)
+                    );
+                    let mut complete = l.clone();
+                    complete.successor = r.successor.clone();
+                    assert_eq!(check(&complete, &r, mode).decision, Decision::Equal);
+                }
                 "unsupported" => assert_eq!(report.decision, Decision::Unknown(Stop::Unsupported)),
                 _ => {
                     let Decision::Different(i) = report.decision else {
