@@ -32,4 +32,4 @@ architectura = { version = "0.3", features = ["x86", "arm64"] }
 
 ## License
 
-Licensed under the [MIT License](LICENSE). All workspace crates and dependencies—including `bitwright`—are MIT-licensed (`evm-disassembler` is `MIT OR Apache-2.0`).
+The `architectura` crate is available under the [MIT License](LICENSE). Dependencies retain their own licenses and notices.

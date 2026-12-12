@@ -69,5 +69,6 @@ cargo check --locked --target wasm32-unknown-unknown -p architectura-core -p arc
 
 | Scope | License | Notes |
 | --- | --- | --- |
-| Workspace crates & dependencies (including `bitwright`) | **MIT License** (`Copyright (c) 2026 valeria-org`) | Permissive open-source use (`evm-disassembler` is `MIT OR Apache-2.0`) |
+| Architectura workspace crates | [MIT License](https://github.com/valeria-org/architectura/blob/main/LICENSE) | Includes libraries, tools and bindings |
+| Dependencies | Varies by package | `bitwright` uses MIT. `evm-disassembler` offers MIT or Apache-2.0. Preserve third-party notices. |
 | Formal proofs (`formal/`) | MIT | Pinned to Lean `4.32.0`, stdlib-only |

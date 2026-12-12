@@ -209,4 +209,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [CLA.md](CLA.md), and [CODE_OF_CONDUCT.m
 
 ## License
 
-Architectura is released under the [MIT License](LICENSE) (`Copyright (c) 2026 valeria-org`). Every workspace crate and dependency—including [`bitwright`](https://crates.io/crates/bitwright)—is MIT-licensed (with `evm-disassembler` dual-licensed under `MIT OR Apache-2.0`).
+Architectura and its workspace crates are released under the [MIT License](LICENSE). Dependencies retain their own licenses and notices. [`bitwright`](https://crates.io/crates/bitwright) uses MIT, and `evm-disassembler` offers a choice of MIT or Apache-2.0.
