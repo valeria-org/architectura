@@ -4,6 +4,8 @@
 
 pub mod borrowed;
 pub mod driver;
+#[cfg(feature = "typed-pcode")]
+pub mod typed_pcode;
 
 use bitwright::memory::{Endian, Memory, Version};
 use bitwright::prove::{Config, Limits as Search, Outcome, Question, Unknown};
