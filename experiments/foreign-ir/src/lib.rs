@@ -4,6 +4,8 @@
 
 pub mod borrowed;
 pub mod driver;
+#[cfg(feature = "emitter")]
+pub mod emitter;
 #[cfg(feature = "typed-pcode")]
 pub mod typed_pcode;
 
