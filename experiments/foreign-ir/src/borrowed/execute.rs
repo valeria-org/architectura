@@ -17,6 +17,9 @@ struct Path {
     version: Version,
     trace: Vec<Access<Expr>>,
     choices: Vec<u64>,
+    // Indexed by the byte-sized choice site. History remains in encounter
+    // order for cut observations, without scanning it at every new choice.
+    epochs: Vec<u32>,
 }
 
 impl Path {
@@ -218,7 +221,13 @@ impl Eval<'_, '_> {
         match inst {
             Call => return Err(Stop::Unsupported),
             Choice(site) => {
-                let key = choice_key(site, &path.choices)?;
+                let slot = usize::from(site);
+                if path.epochs.len() <= slot {
+                    path.epochs.resize(slot + 1, 0);
+                }
+                let epoch = &mut path.epochs[slot];
+                let key = ((u64::from(site) + 1) << 32) | u64::from(*epoch);
+                *epoch = epoch.checked_add(1).ok_or(Stop::Visits)?;
                 path.choices.push(key);
                 let bits = self.cx.symbol(SymbolKey::U64(key), Width::W8)?;
                 self.bind(id, Value::total(bits))?;
@@ -259,15 +268,6 @@ fn guarded(cx: &Context, bits: Expr, bad: Option<Expr>) -> Result<Value, Stop> {
         Some(g) => Value::partial(cx, bits, g)?,
         None => Value::total(bits),
     })
-}
-
-pub(super) fn choice_key(site: u8, history: &[u64]) -> Result<u64, Stop> {
-    let base = (u64::from(site) + 1) << 32;
-    let visit = history
-        .iter()
-        .filter(|key| **key >> 32 == base >> 32)
-        .count();
-    Ok(base + u64::from(u32::try_from(visit).map_err(|_| Stop::Visits)?))
 }
 
 pub(super) struct Exit {
@@ -423,6 +423,15 @@ impl<'a> Visitor<'a> {
                 let nt = ev.args(n)?;
                 let zero = cx.zero(Width::W8)?;
                 let pred = cx.ne(cond.bits(), zero)?;
+                // A fixed trip count can otherwise leave a clone of the
+                // entire trace on the worklist for every loop iteration.
+                if let Some(flag) = cx.as_const(pred)? {
+                    let (to, args) = if flag.is_zero() { (no, nt) } else { (yes, yt) };
+                    s.path.args = args;
+                    s.frame = Frame::default();
+                    *c = Cursor::enter(from, to);
+                    return Ok(Transition::Continue);
+                }
                 let mut other = s.path.clone();
                 other.args = nt;
                 let not = cx.not(pred)?;
@@ -521,6 +530,7 @@ impl<'a> Visitor<'a> {
             version,
             trace: vec![],
             choices: vec![],
+            epochs: vec![],
         };
         self.run(Cursor::enter(None, 0), State::new(path), cx, b)
     }

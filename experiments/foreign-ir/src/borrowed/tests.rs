@@ -169,6 +169,7 @@ fn simultaneous_back_edges_and_fresh_correlated_choices() {
         };
         let p = v.start(args, initial, &mut cx, &mut b).unwrap();
         assert_eq!(p.exits.len(), 1);
+        assert_eq!(b.work.forks, 0, "fixed trip counts require no path copies");
         let result = p.exits[0].observation.live.unwrap();
         assert_eq!(
             result.map(|v| cx.as_const(v.bits()).unwrap().unwrap().to_u64().unwrap()),
@@ -487,5 +488,26 @@ fn invalid_branch_conditions_cannot_hide_missing_edge_arguments() {
                 Decision::Unknown(Stop::MissingDefinition)
             );
         }
+    }
+}
+
+#[test]
+fn choice_epochs_are_local_to_each_site_and_each_path() {
+    for mode in MODES {
+        let mut p = diamond();
+        // Diverging arms encounter distinct extra sites. The next occurrence
+        // of site 1 still has the same epoch on both paths after the join.
+        p.blocks[0].code.push(Inst::Choice(1));
+        p.blocks[1].code.push(Inst::Choice(255));
+        p.blocks[2].code.push(Inst::Choice(0));
+        p.blocks[3].code[2] = Inst::Choice(1);
+        let mut same = p.clone();
+        same.blocks[1].code.pop();
+        same.blocks[2].code.pop();
+        assert_eq!(check(&p, &same, mode).decision, Decision::Equal);
+        p.blocks[1].code.push(Inst::Choice(1));
+        assert!(
+            matches!(check(&p, &same, mode).decision, Decision::Different(i) if i.x < 128 && i.d == 1)
+        );
     }
 }
