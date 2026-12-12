@@ -10,9 +10,9 @@ use architectura::arm64::{
 use architectura::core::{
     AddrSpace, BinaryMode, CmpOp, ControlDelayPlan, ControlDestination, ControlGuard,
     ControlTarget, DecodeContext, DecodeTransitionIntent, Decoder, EnabledFeatures, FaultClass,
-    FaultKind, FaultTrigger, FlowClass, InsnView, IrEmitter, LiftCtx, LiftError,
-    MemoryAccessRequest, MemoryEndian, NoDecodeState, NoState, ResourceLimits, SemanticControl,
-    SemanticFidelity, ValidatedInsn,
+    FaultKind, FaultTrigger, FlowClass, IndexedRegisterBank, InsnView, IrEmitter, LiftCtx,
+    LiftError, MemoryAccessRequest, MemoryEndian, NoDecodeState, NoState, ResourceLimits,
+    SemanticControl, SemanticFidelity, ValidatedInsn,
 };
 use architectura::pcode::{InstructionBatch, Language, PcodeEmitter, Space, Varnode};
 use architectura::reference::{
@@ -232,6 +232,12 @@ fn sample(
         let mut sink = PcodeEmitter::new(Language::AARCH64_LE);
         let control = emit(&mut sink, input, decoded.as_ref())
             .unwrap_or_else(|e| panic!("{input:x?}: {e:?}"));
+        if matches!(input, Input::GuardedParent) {
+            let bank = IndexedRegisterBank::new(regmap::gpr(3, 32).id, 2, 1, 32).unwrap();
+            let index = sink.reg(regmap::flag(regmap::Z));
+            let value = sink.imm(0xdead_beef, 32);
+            sink.write_indexed_register(bank, index, value);
+        }
         sink.finish(PC, 4, control)
             .unwrap_or_else(|e| panic!("{input:x?}: {e}"))
     };
@@ -267,8 +273,14 @@ fn sample(
                 .unwrap();
         }
     }
-    for (i, v) in initial[32..].iter_mut().enumerate() {
-        *v = seed ^ (i as u64 & 1);
+    // Exercise both EQ outcomes and distinguish Z from every other flag.
+    let nzcv = if seed == 0 {
+        [0, 1, 1, 0]
+    } else {
+        [0, 0, 1, 1]
+    };
+    initial[32..].copy_from_slice(&nzcv);
+    for (i, v) in nzcv.iter().enumerate() {
         env.set_register(regmap::flag(regmap::N + i as u32), bv(*v, 1))
             .unwrap();
     }
@@ -281,6 +293,16 @@ fn sample(
     let mut env = FaultInjectingEnvironment::new(env, injection);
     let mut reference = ReferenceEmitter::new(&mut env, ReferenceEmitterConfig::default());
     let control = emit(&mut reference, input, decoded.as_ref());
+    if matches!(input, Input::GuardedParent) {
+        // Select a concrete destination independently of the scatter expansion.
+        let value = reference.imm(0xdead_beef, 32);
+        reference.write_reg_with_parent(
+            regmap::gpr(3 + nzcv[1] as u32, 32),
+            value,
+            64,
+            architectura::core::FormRegisterWriteExtension::ZeroExtend,
+        );
+    }
     let execution = reference.finish_vm(control);
     let (pc, fault) = match execution
         .completion

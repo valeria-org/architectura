@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::{
-    AddrSpace, AnnulRule, BinOp, CmpOp, IrEmitter, MemoryAccessRequest, MemoryEndian,
-    MemoryOrdering, RegisterWritePolicy, Target, TransactionModel,
+    AddrSpace, AnnulRule, BinOp, CmpOp, IndexedRegisterBank, IrEmitter, MemoryAccessRequest,
+    MemoryEndian, MemoryOrdering, RegisterWritePolicy, Target, TransactionModel,
 };
 
 fn emitter() -> PcodeEmitter {
@@ -37,6 +37,46 @@ fn alias_reads_survive_a_parent_write() {
     assert_eq!(ops[4].opcode, Opcode::IntZext);
     assert_eq!(ops[5].output, Some(ops[0].inputs[0]));
     assert_eq!(ops[6].inputs[0], ops[0].output.unwrap());
+}
+
+#[test]
+fn indexed_w_write_skips_the_unselected_parent_update() {
+    let bank = IndexedRegisterBank::new(gpr(0, 32).id, 2, 1, 32).unwrap();
+    let mut e = emitter();
+    let index = e.imm(1, 1);
+    let value = e.imm(0x8765_4321, 32);
+    e.write_indexed_register(bank, index, value);
+    let ops = finish(e).unwrap().ops;
+    assert_eq!(ops.len(), 10);
+    let (writes, _) = ops.as_chunks::<5>();
+    for (slot, [eq, negate, skip, extend, copy]) in writes.iter().enumerate() {
+        assert_eq!(eq.opcode, Opcode::IntEqual);
+        assert_eq!(
+            eq.inputs.as_slice(),
+            &[index.node, constant(slot as u64, 1)]
+        );
+        assert_eq!(negate.opcode, Opcode::BoolNegate);
+        assert_eq!(negate.inputs[0], eq.output.unwrap());
+        assert_eq!(skip.opcode, Opcode::Cbranch);
+        assert_eq!(
+            skip.inputs.as_slice(),
+            &[constant(3, 32), negate.output.unwrap()]
+        );
+        assert_eq!(extend.opcode, Opcode::IntZext);
+        assert_eq!(extend.inputs[0], value.node);
+        assert_eq!(copy.opcode, Opcode::Copy);
+        assert_eq!(copy.inputs[0], extend.output.unwrap());
+        assert_eq!(
+            copy.output,
+            Language::AARCH64_LE.register(gpr(slot as u32, 64))
+        );
+    }
+
+    let mut e = emitter();
+    let wide_index = e.imm(1, 8);
+    let value = e.imm(0, 32);
+    e.write_indexed_register(bank, wide_index, value);
+    assert_eq!(finish(e), Err(ExportError::Width));
 }
 
 #[test]

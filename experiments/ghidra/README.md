@@ -56,10 +56,11 @@ register layout, RAM ID 433, byte addressing, endianness and pointer size
 against the installed language. Inputs use exact logical widths from 1 to 64.
 A register read snapshots the current value in unique storage. Register writes
 apply the parent policy, so a W write normally clears the upper half of X.
-A false conditional write also suppresses this clearing. Narrow values are
-masked and signed operations extend from the logical sign bit. The emitter
-requires a statically in-range shift count because an out-of-range shift is
-partial in the source vocabulary.
+A false conditional write also suppresses this clearing. Indexed writes
+require a verified in-range selector and guard the entire update for each
+bank member. Narrow values are masked and signed operations extend from
+the logical sign bit. The emitter requires a statically in-range shift
+count because an out-of-range shift is partial in the source vocabulary.
 
 The guest has flat ordinary little-endian data RAM, 64-bit addresses,
 no concurrent observer, no pointer checks or address masking, and no MMIO.
@@ -84,10 +85,16 @@ operations. SLEIGH generation and decompiler injection are outside its scope.
 The 40 machine cases use 16 independently selected instruction words, two
 initial states each, plus injected data aborts on four memory forms. They cover
 W/X aliases, arithmetic with NZCV, conditional selection, direct and indirect
-branches, calls, return, and byte and doubleword loads and stores. The 16
-additional callback cases cover guarded accesses with attempted faults,
-guarded parent writes, a swap, five-bit sign extension and a load followed by
-a store. Only machine cases have an independent SLEIGH encoding.
+branches, calls, return, and byte and doubleword loads and stores. Initial
+NZCV values `0110` and `0011` exercise both EQ outcomes and distinguish Z
+from each other flag across the pair.
+
+The 16 additional callback cases cover guarded accesses with attempted
+faults, guarded and indexed parent writes, a swap, five-bit sign extension
+and a load followed by a store. For an indexed write to W3 or W4, the
+reference writes only the selected register directly. Both X registers
+start with nonzero upper halves so a spurious clear of the unselected
+parent is observable. Only machine cases have an independent SLEIGH encoding.
 
 `APC1` is a versioned test format. One file contains a count, base address,
 initial 16-byte RAM image and the instruction batches. Each carries the PC,
@@ -120,9 +127,9 @@ is reported separately. Startup, compilation and the initial file write are
 outside these measurements. These small fixtures are sensitive to JVM
 compilation, garbage collection and host load.
 
-Across the five runs the median machine execution times were 7.67 µs for
-exported operations and 5.50 µs for independent SLEIGH operations. Median
-export was 6.64 µs over all 56 batches. These numbers characterize this pilot
+Across the five runs the median machine execution times were 8.11 µs for
+exported operations and 5.98 µs for independent SLEIGH operations. Median
+export was 6.53 µs over all 56 batches. These numbers characterize this pilot
 only. They provide no evidence of an execution speedup.
 
 Keep the bridge optional. It demonstrates that a consumer can execute the

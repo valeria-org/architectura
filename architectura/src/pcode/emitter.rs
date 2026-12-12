@@ -1,8 +1,8 @@
 use super::{bytes, constant, ExportError, Opcode, PcodeEmitter, Space, Value, Varnode};
 use crate::core::{
-    BackendCapabilityError, BinOp, ChoiceRequest, CmpOp, FaultKind, IrEmitter, MemoryAccessRequest,
-    OpaqueIntrinsic, ProgressModel, RegisterDesc, RegisterId, RegisterWritePolicy,
-    TransactionModel, UnOp,
+    BackendCapabilityError, BinOp, ChoiceRequest, CmpOp, FaultKind, IndexedRegisterBank, IrEmitter,
+    MemoryAccessRequest, OpaqueIntrinsic, ProgressModel, RegisterDesc, RegisterId,
+    RegisterWritePolicy, TransactionModel, UnOp,
 };
 use smallvec::SmallVec;
 
@@ -277,6 +277,28 @@ impl IrEmitter for PcodeEmitter {
         policy: RegisterWritePolicy,
     ) {
         self.guarded(cond, |e| e.write_reg_with_policy(reg, value, policy));
+    }
+
+    fn write_indexed_register(&mut self, bank: IndexedRegisterBank, index: Value, value: Value) {
+        if bank.validate().is_err() {
+            self.fail(ExportError::Unsupported("invalid indexed register bank"));
+            return;
+        }
+        if index.bits != bank.index_bits() || value.bits != bank.element_bits() {
+            self.fail(ExportError::Width);
+            return;
+        }
+        // Checked programs prove the index is in range. Guard each complete
+        // write, since even rewriting an unchanged W would clear X[63:32].
+        for slot in 0..bank.count() {
+            if self.error.is_some() {
+                return;
+            }
+            let reg = bank.register(slot).expect("validated bank member");
+            let id = self.imm(u64::from(slot), index.bits);
+            let selected = self.compare(CmpOp::Eq, index, id);
+            self.write_reg_cond_with_policy(reg, value, selected, RegisterWritePolicy::Default);
+        }
     }
 
     fn load(&mut self, addr: Value, request: MemoryAccessRequest) -> Value {
