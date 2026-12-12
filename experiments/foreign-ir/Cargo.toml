@@ -6,11 +6,27 @@ name = "foreign-ir"
 version = "0.0.0"
 edition = "2024"
 publish = false
+default-run = "foreign-ir"
 
 [features]
 default = ["interop"]
 interop = ["dep:architectura"]
+emitter = ["interop", "architectura/reference", "architectura/arm64", "architectura/x86", "dep:smallvec"]
+live-llvm = ["interop", "architectura/llvm", "dep:llvm-sys"]
+typed-pcode = ["interop", "architectura/pcode", "architectura/arm64"]
+
+[[bin]]
+name = "measure-llvm"
+path = "src/bin/measure-llvm.rs"
+required-features = ["live-llvm"]
+
+[[bin]]
+name = "measure-emitter"
+path = "src/bin/measure-emitter.rs"
+required-features = ["emitter"]
 
 [dependencies]
+smallvec = { version = "1", optional = true }
+llvm-sys = { version = "211", features = ["disable-alltargets-init", "prefer-dynamic"], optional = true }
 architectura = { path = "../../architectura", default-features = false, features = ["symex-interop"], optional = true }
 bitwright = { version = "0.32.50", default-features = false, features = ["prove", "eqsat", "mba"] }

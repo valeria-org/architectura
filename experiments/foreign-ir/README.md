@@ -1,4 +1,12 @@
-# A symbolic comparison in a foreign IR
+# Symbolic execution experiments
+
+Start with the [borrowed traversal comparison](traversal.md) for the
+handwritten, eager and lazy visitors, supported contracts and adoption
+guidance. See the [direct instruction emitter](emitter.md), [live LLVM
+refinement](live-llvm.md) and [raw P-Code interoperability](../ghidra/README.md)
+for independent comparisons. The original guarded scalar control follows.
+
+## Guarded scalar comparison
 
 **Finding.** A host that already lowers to Bitwright can reuse a guarded
 scalar value with one context and no second lift. On these fixtures the
@@ -100,7 +108,7 @@ set bits. It required four solver slices. The shift witness used a count of
 the shift into a no-op. Both implementations detected a changed domain
 with `x = 0, d = 0`, even though the totalized result bits match.
 
-[Allocation instrumentation](src/main.rs) wraps the system allocator in
+[Allocation instrumentation](src/meter/mod.rs) wraps the system allocator in
 the measurement binary only. A separate warm call measures successful
 allocations and peak live requested bytes on the calling thread, including
 temporary storage during resizing. It asserts zero retained bytes at

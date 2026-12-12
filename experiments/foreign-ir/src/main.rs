@@ -1,54 +1,8 @@
 //! Offline measurement binary. Neither library installs an allocator or pool.
 use foreign_ir::{compare, Diamond, Limits, Op, Stop, Verdict, Work, BASE};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+mod meter;
 use std::hint::black_box;
 use std::time::Instant;
-
-#[derive(Clone, Copy, Default)]
-struct Heap {
-    calls: usize,
-    live: usize,
-    peak: usize,
-}
-
-thread_local! {
-    static METER: Cell<Option<Heap>> = const { Cell::new(None) };
-}
-
-fn account(up: usize, down: usize) {
-    // No locks, formatting or allocation inside allocator hooks.
-    let _ = METER.try_with(|m| {
-        if let Some(mut stats) = m.get() {
-            stats.calls = stats.calls.wrapping_add(usize::from(up != 0));
-            stats.live = stats.live.saturating_sub(down).saturating_add(up);
-            stats.peak = stats.peak.max(stats.live);
-            m.set(Some(stats));
-        }
-    });
-}
-
-struct Meter;
-
-// SAFETY: Layout and pointers pass directly to System. Each successful
-// allocation is counted on this thread. The standard realloc fallback uses
-// the same hooks, including the transient overlap of old and new storage.
-unsafe impl GlobalAlloc for Meter {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            account(layout.size(), 0);
-        }
-        p
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        account(0, layout.size());
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Meter = Meter;
 
 const RUNS: usize = 100;
 const BATCHES: usize = 21;
@@ -60,9 +14,7 @@ fn measure(label: &str, left: Diamond, right: Diamond, cancel: fn(&Work) -> bool
         !matches!(expected.verdict, Verdict::Unknown(s) if s != Stop::Cancelled && s != Stop::Unresolved && s != Stop::Unsupported),
         "{label} {expected:?}"
     );
-    METER.set(Some(Heap::default()));
-    let result = run();
-    let heap = METER.replace(None).unwrap();
+    let (result, heap) = meter::measure(run);
     assert_eq!(expected, result);
     assert_eq!(heap.live, 0, "unexpected retained storage");
     let mut samples = [0; BATCHES];

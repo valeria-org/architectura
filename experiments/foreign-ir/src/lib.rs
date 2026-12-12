@@ -1,6 +1,15 @@
-//! A deliberately tiny foreign SSA diamond. The host owns the meaning of its
-//! operations and its edges. There is no Architectura Function or ExprArena.
-//! The baseline build changes only the scalar implementation in direct.rs.
+//! Independent symbolic execution experiments. The host owns operations,
+//! edges and validation. The original diamond below remains the control
+//! for scalar interop. See [borrowed] for the traversal comparison.
+
+pub mod borrowed;
+pub mod driver;
+#[cfg(feature = "emitter")]
+pub mod emitter;
+#[cfg(feature = "live-llvm")]
+pub mod live_llvm;
+#[cfg(feature = "typed-pcode")]
+pub mod typed_pcode;
 
 use bitwright::memory::{Endian, Memory, Version};
 use bitwright::prove::{Config, Limits as Search, Outcome, Question, Unknown};
@@ -46,11 +55,13 @@ pub const BASE: Diamond = Diamond {
     successor: Some(1),
 };
 
-/// Deterministic limits for the fixed-shape traversal, expression context and
-/// prover. The model has exactly two byte addresses, one join and no loops.
+/// Shared deterministic job limits. The host also sets the expression
+/// context cap and enforces a separate memory ceiling.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub steps: u32,
+    pub visits: u32,
+    pub memory_ops: u32,
     pub expressions: u32,
     pub circuit_nodes: usize,
     pub solver_slices: u32,
@@ -60,6 +71,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             steps: 64,
+            visits: 256,
+            memory_ops: 512,
             expressions: 1024,
             circuit_nodes: 8192,
             solver_slices: 64,
@@ -70,6 +83,9 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     pub steps: u32,
+    pub visits: u32,
+    pub memory_ops: u32,
+    pub forks: u32,
     pub expressions: usize,
     pub questions: u32,
     pub slices: u32,
@@ -83,6 +99,13 @@ pub struct Work {
 pub enum Stop {
     Cancelled,
     Steps,
+    Visits,
+    Memory,
+    #[cfg(feature = "emitter")]
+    LiftLimit(architectura::core::LimitExceeded),
+    MissingCoverage,
+    MissingDefinition,
+    StaleFrontier,
     Expressions,
     Circuit,
     Search,
@@ -173,22 +196,43 @@ pub fn interpret(ir: Diamond, input: Input) -> Result<Observation, Stop> {
     })
 }
 
-struct Budget<'a> {
-    limits: Limits,
-    work: Work,
-    cancelled: &'a mut dyn FnMut(&Work) -> bool,
+pub struct Budget<'a> {
+    pub limits: Limits,
+    pub work: Work,
+    pub cancelled: &'a mut dyn FnMut(&Work) -> bool,
 }
 
 impl Budget<'_> {
-    fn poll(&mut self, cx: &Context) -> Result<(), Stop> {
+    pub fn poll(&mut self, cx: &Context) -> Result<(), Stop> {
         self.work.expressions = cx.len();
+        if self.work.expressions > self.limits.expressions as usize {
+            return Err(Stop::Expressions);
+        }
         if (self.cancelled)(&self.work) {
             return Err(Stop::Cancelled);
         }
         Ok(())
     }
 
-    fn step(&mut self, cx: &Context) -> Result<(), Stop> {
+    pub fn visit(&mut self, cx: &Context) -> Result<(), Stop> {
+        self.poll(cx)?;
+        if self.work.visits >= self.limits.visits {
+            return Err(Stop::Visits);
+        }
+        self.work.visits += 1;
+        Ok(())
+    }
+
+    pub fn memory(&mut self, cx: &Context) -> Result<(), Stop> {
+        self.poll(cx)?;
+        if self.work.memory_ops >= self.limits.memory_ops {
+            return Err(Stop::Memory);
+        }
+        self.work.memory_ops += 1;
+        Ok(())
+    }
+
+    pub fn step(&mut self, cx: &Context) -> Result<(), Stop> {
         self.poll(cx)?;
         if self.work.steps >= self.limits.steps {
             return Err(Stop::Steps);
@@ -390,17 +434,21 @@ impl Frontier {
     }
 }
 
-fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict, Stop> {
+pub type Model = Vec<(SymbolKey, bitwright::BitVec)>;
+
+/// Return a counterexample to agreement, or None after a completed proof.
+/// The host must replay the model against its own concrete semantics.
+pub fn solve(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Option<Model>, Stop> {
     b.step(cx)?;
-    if b.limits.circuit_nodes == 0 {
+    if b.work.circuit_nodes >= b.limits.circuit_nodes {
         return Err(Stop::Circuit);
     }
-    if b.limits.solver_slices == 0 {
+    if b.work.slices >= b.limits.solver_slices {
         return Err(Stop::Search);
     }
     // Construction is one non-preemptible unit. Disable speculative pre-solving.
     let mut cfg = Config::default();
-    cfg.max_nodes = b.limits.circuit_nodes;
+    cfg.max_nodes = b.limits.circuit_nodes - b.work.circuit_nodes;
     cfg.simplify = false;
     cfg.samples = 0;
     cfg.early_enumeration_bits = 0;
@@ -414,8 +462,9 @@ fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict
     let property = cx.not(mismatch)?;
     b.work.questions += 1;
     let mut question = Question::valid(cx, property, &cfg)?;
-    b.work.circuit_nodes = question.stats().nodes;
-    for _ in 0..b.limits.solver_slices {
+    let previous = b.work;
+    b.work.circuit_nodes += question.stats().nodes;
+    while b.work.slices < b.limits.solver_slices {
         b.poll(cx)?;
         b.work.slices += 1;
         let answer = question.solve(
@@ -426,35 +475,40 @@ fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict
             },
         )?;
         let stats = question.stats();
-        b.work.circuit_nodes = stats.nodes;
-        b.work.propagations = stats.propagations;
-        b.work.conflicts = stats.conflicts;
-        b.work.decisions = stats.decisions;
+        b.work.circuit_nodes = previous.circuit_nodes + stats.nodes;
+        b.work.propagations = previous.propagations + stats.propagations;
+        b.work.conflicts = previous.conflicts + stats.conflicts;
+        b.work.decisions = previous.decisions + stats.decisions;
         b.poll(cx)?;
         match answer {
-            Outcome::Proved(_) => return Ok(Verdict::Equal),
-            Outcome::Refuted(model) => {
-                let mut input = Input::default();
-                for (key, v) in model {
-                    let n = v.limbs()[0];
-                    match key {
-                        SymbolKey::U64(0) => input.x = n as u8,
-                        SymbolKey::U64(1) => input.d = n as u8,
-                        SymbolKey::U64(2) => input.count = n as u16,
-                        _ => return Err(Stop::BadWitness),
-                    }
-                }
-                return Ok(Verdict::Different(input));
-            }
+            Outcome::Proved(_) => return Ok(None),
+            Outcome::Refuted(model) => return Ok(Some(model)),
             Outcome::Unknown(reason) if reason.is_budget() => continue,
             Outcome::Unknown(Unknown::TooLarge { nodes }) => {
-                b.work.circuit_nodes = b.work.circuit_nodes.max(nodes);
+                b.work.circuit_nodes = previous.circuit_nodes + nodes;
                 return Err(Stop::Circuit);
             }
             _ => return Err(Stop::Unsupported),
         }
     }
     Err(Stop::Search)
+}
+
+fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict, Stop> {
+    let Some(model) = solve(cx, mismatch, b)? else {
+        return Ok(Verdict::Equal);
+    };
+    let mut input = Input::default();
+    for (key, v) in model {
+        let n = v.limbs()[0];
+        match key {
+            SymbolKey::U64(0) => input.x = n as u8,
+            SymbolKey::U64(1) => input.d = n as u8,
+            SymbolKey::U64(2) => input.count = n as u16,
+            _ => return Err(Stop::BadWitness),
+        }
+    }
+    Ok(Verdict::Different(input))
 }
 
 fn run(cx: &mut Context, l: Diamond, r: Diamond, b: &mut Budget<'_>) -> Result<Verdict, Stop> {
