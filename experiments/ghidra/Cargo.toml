@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "ghidra-batches"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+architectura = { path = "../../architectura", default-features = false, features = ["arm64-guest", "pcode"] }
