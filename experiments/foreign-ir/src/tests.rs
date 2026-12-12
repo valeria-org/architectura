@@ -86,14 +86,21 @@ fn incomplete_cfg_exposes_cut_and_reuses_the_join_when_resumed() {
         run_pair(partial, partial).verdict,
         Verdict::Unknown(Stop::Unresolved)
     );
-    assert_eq!(witness(partial, BASE).d, 1);
-    witness(
-        partial,
+    for other in [
+        BASE,
         Diamond {
             swap_stores: true,
             ..partial
         },
-    );
+    ] {
+        let Verdict::InconclusiveWithOpenEdge(w) = run_pair(partial, other).verdict else {
+            panic!("a cut cannot establish a whole-program difference")
+        };
+        assert_ne!(interpret(partial, w).unwrap(), interpret(other, w).unwrap());
+        if other.successor.is_some() {
+            assert_eq!(w.d, 1);
+        }
+    }
 
     let mut budget = Budget {
         work: Work::default(),
@@ -102,7 +109,7 @@ fn incomplete_cfg_exposes_cut_and_reuses_the_join_when_resumed() {
     };
     let mut cx = Context::new();
     let mut mem = Memory::new("bytes", Width::W8, Width::W8, Endian::Little).zeroed();
-    let i = Inputs::new(&mut cx, &mut mem).unwrap();
+    let i = Inputs::new(&mut cx, &mut mem, &mut budget).unwrap();
     let mut saved = Frontier::lower(&mut cx, &mut mem, &i, partial, &mut budget).unwrap();
     let steps = budget.work.steps;
     saved.extend(&mut cx, 1, &mut budget).unwrap();
@@ -110,6 +117,50 @@ fn incomplete_cfg_exposes_cut_and_reuses_the_join_when_resumed() {
     let fresh = Frontier::lower(&mut cx, &mut mem, &i, BASE, &mut budget).unwrap();
     let diff = saved.mismatch(&mut cx, &i, fresh, &mut budget).unwrap();
     assert_eq!(prove(&mut cx, diff, &mut budget).unwrap(), Verdict::Equal);
+}
+
+#[test]
+fn scalar_comparison_charges_initialization_edges_memory_and_replay() {
+    let run = |visits, memory_ops| {
+        compare(
+            BASE,
+            BASE,
+            Limits {
+                visits,
+                memory_ops,
+                ..Limits::default()
+            },
+            |_| false,
+        )
+    };
+    for cap in 0..12 {
+        let report = run(4, cap);
+        assert_eq!(report.verdict, Verdict::Unknown(Stop::Memory));
+        assert_eq!(report.work.memory_ops, cap);
+    }
+    for cap in 0..4 {
+        let report = run(cap, 12);
+        assert_eq!(report.verdict, Verdict::Unknown(Stop::Visits));
+        assert_eq!(report.work.visits, cap);
+    }
+    let report = run(4, 12);
+    assert_eq!(report.verdict, Verdict::Equal);
+    assert_eq!((report.work.memory_ops, report.work.visits), (12, 4));
+    let swap = Diamond {
+        swap_stores: true,
+        ..BASE
+    };
+    let stopped = compare(
+        BASE,
+        swap,
+        Limits {
+            memory_ops: 15,
+            ..Limits::default()
+        },
+        |_| false,
+    );
+    assert_eq!(stopped.verdict, Verdict::Unknown(Stop::Memory));
+    assert_eq!(stopped.work.memory_ops, 15);
 }
 
 #[test]
@@ -364,7 +415,7 @@ fn joined_payload_and_memory_match_independent_execution() {
         };
         let mut cx = Context::new();
         let mut memory = Memory::new("bytes", Width::W8, Width::W8, Endian::Little).zeroed();
-        let i = Inputs::new(&mut cx, &mut memory).unwrap();
+        let i = Inputs::new(&mut cx, &mut memory, &mut b).unwrap();
         let join = Frontier::lower(&mut cx, &mut memory, &i, ir, &mut b).unwrap();
         let clear = cx.bool(false).unwrap();
         let roots = [
@@ -404,4 +455,20 @@ fn joined_payload_and_memory_match_independent_execution() {
             }
         }
     }
+}
+
+#[test]
+fn the_scalar_prover_never_discards_an_array_witness() {
+    let mut cx = Context::new();
+    let mut memory = Memory::new("unknown", Width::W8, Width::W8, Endian::Little).lazy();
+    let addr = cx.symbol(SymbolKey::U64(0), Width::W8).unwrap();
+    let cell = memory.load(&mut cx, memory.initial(), addr, 1).unwrap();
+    let zero = cx.zero(Width::W8).unwrap();
+    let mismatch = cx.ne(cell, zero).unwrap();
+    let mut b = Budget {
+        work: Work::default(),
+        limits: Limits::default(),
+        cancelled: &mut |_| false,
+    };
+    assert_eq!(solve(&mut cx, mismatch, &mut b), Err(Stop::Unsupported));
 }

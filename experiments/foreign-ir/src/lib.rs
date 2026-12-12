@@ -145,6 +145,8 @@ pub struct Input {
 pub enum Verdict {
     Equal,
     Different(Input),
+    /// The replay differs at a partial observation. Discovery can change it.
+    InconclusiveWithOpenEdge(Input),
     Unknown(Stop),
 }
 
@@ -255,7 +257,7 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn new(cx: &mut Context, memory: &mut Memory) -> Result<Self, Stop> {
+    fn new(cx: &mut Context, memory: &mut Memory, b: &mut Budget<'_>) -> Result<Self, Stop> {
         let x = cx.symbol(SymbolKey::U64(0), Width::W8)?;
         let d = cx.symbol(SymbolKey::U64(1), Width::W8)?;
         let count = cx.symbol(SymbolKey::U64(2), Width::W16)?;
@@ -265,7 +267,9 @@ impl Inputs {
         let yes = cx.ult(x, high)?;
         let taken = cx.eq(d, one)?;
         let other = cx.not(taken)?;
+        b.memory(cx)?;
         let initial = memory.store(cx, memory.initial(), zero, x)?;
+        b.memory(cx)?;
         let initial = memory.store(cx, initial, one, d)?;
         Ok(Self {
             x,
@@ -358,6 +362,7 @@ impl Frontier {
         ir: Diamond,
         b: &mut Budget<'_>,
     ) -> Result<Self, Stop> {
+        b.visit(cx)?;
         b.step(cx)?;
         let yes = i.lower(cx, ir.yes)?;
         b.step(cx)?;
@@ -372,6 +377,7 @@ impl Frontier {
         let mut written = i.initial;
         for (addr, value) in writes {
             b.step(cx)?;
+            b.memory(cx)?;
             written = memory.store(cx, written, addr, value)?;
         }
         b.step(cx)?;
@@ -379,12 +385,13 @@ impl Frontier {
         b.step(cx)?;
         let value = Value::merge(cx, Value::total(i.yes), yes, no)?;
         b.step(cx)?;
+        b.memory(cx)?;
         let joined = memory.merge(cx, i.yes, written, i.initial)?;
         b.step(cx)?;
-        let cells = [
-            memory.load(cx, joined, i.zero, 1)?,
-            memory.load(cx, joined, i.one, 1)?,
-        ];
+        b.memory(cx)?;
+        let first = memory.load(cx, joined, i.zero, 1)?;
+        b.memory(cx)?;
+        let cells = [first, memory.load(cx, joined, i.one, 1)?];
         let mut state = Self {
             value,
             cells,
@@ -397,6 +404,7 @@ impl Frontier {
     }
 
     fn extend(&mut self, cx: &mut Context, add: u8, b: &mut Budget<'_>) -> Result<(), Stop> {
+        b.visit(cx)?;
         b.step(cx)?;
         let k = cx.constant_u64(Width::W8, u64::from(add))?;
         let bits = cx.add(self.value.bits(), k)?;
@@ -438,6 +446,8 @@ pub type Model = Vec<(SymbolKey, bitwright::BitVec)>;
 
 /// Return a counterexample to agreement, or None after a completed proof.
 /// The host must replay the model against its own concrete semantics.
+/// The scalar result cannot carry an array assignment, so a refutation
+/// requiring one is inconclusive.
 pub fn solve(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Option<Model>, Stop> {
     b.step(cx)?;
     if b.work.circuit_nodes >= b.limits.circuit_nodes {
@@ -482,6 +492,9 @@ pub fn solve(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Opt
         b.poll(cx)?;
         match answer {
             Outcome::Proved(_) => return Ok(None),
+            Outcome::Refuted(_) if question.array_model().is_some() => {
+                return Err(Stop::Unsupported)
+            }
             Outcome::Refuted(model) => return Ok(Some(model)),
             Outcome::Unknown(reason) if reason.is_budget() => continue,
             Outcome::Unknown(Unknown::TooLarge { nodes }) => {
@@ -517,14 +530,36 @@ fn run(cx: &mut Context, l: Diamond, r: Diamond, b: &mut Budget<'_>) -> Result<V
     // State outside this two-cell fixture is explicitly zero so a symbolic
     // read-through during a merge cannot invent additional model inputs.
     let mut memory = Memory::new("bytes", Width::W8, Width::W8, Endian::Little).zeroed();
-    let inputs = Inputs::new(cx, &mut memory)?;
+    let inputs = Inputs::new(cx, &mut memory, b)?;
     let left = Frontier::lower(cx, &mut memory, &inputs, l, b)?;
     let right = Frontier::lower(cx, &mut memory, &inputs, r, b)?;
     let mismatch = left.mismatch(cx, &inputs, right, b)?;
     let verdict = prove(cx, mismatch, b)?;
+    let incomplete = l.successor.is_none() || r.successor.is_none();
     match verdict {
-        Verdict::Different(w) if interpret(l, w)? == interpret(r, w)? => Err(Stop::BadWitness),
-        Verdict::Equal if l.successor.is_none() || r.successor.is_none() => Err(Stop::Unresolved),
+        Verdict::Different(w) => {
+            let mut replay = |graph: Diamond| {
+                b.visit(cx)?;
+                b.step(cx)?;
+                if w.x < 128 {
+                    b.memory(cx)?;
+                    b.memory(cx)?;
+                }
+                if w.d == 1 && graph.successor.is_some() {
+                    b.visit(cx)?;
+                }
+                interpret(graph, w)
+            };
+            if replay(l)? == replay(r)? {
+                return Err(Stop::BadWitness);
+            }
+            Ok(if incomplete {
+                Verdict::InconclusiveWithOpenEdge(w)
+            } else {
+                verdict
+            })
+        }
+        Verdict::Equal if incomplete => Err(Stop::Unresolved),
         _ => Ok(verdict),
     }
 }
@@ -544,8 +579,8 @@ pub fn compare(
     };
     let mut cx = Context::new();
     cx.set_max_nodes(limits.expressions);
-    let verdict = run(&mut cx, l, r, &mut b).unwrap_or_else(Verdict::Unknown);
-    b.work.expressions = cx.len();
+    let answer = run(&mut cx, l, r, &mut b);
+    let verdict = b.poll(&cx).and(answer).unwrap_or_else(Verdict::Unknown);
     Report {
         verdict,
         work: b.work,

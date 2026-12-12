@@ -53,7 +53,8 @@ at `d == 1` transfers the argument to a successor that can be missing.
 The comparison observes the appropriate payload, whether the successor
 is unresolved, and both bytes. A missing successor on both sides still
 requires comparing the live argument and memory. Agreement at an open
-cut yields `Unknown(Unresolved)`. Discovering the successor extends the
+cut yields `Unknown(Unresolved)`. A difference with an open edge returns
+`InconclusiveWithOpenEdge` with its replayed input. Discovery extends the
 saved frontier by one step. A test proves agreement with a fresh lowering.
 This is one acyclic region with one known cut identity. General CFG
 invalidation, cyclic joins and calls remain host responsibilities.
@@ -78,6 +79,9 @@ refinement on four LLVM functions. See the [LLVM review](../../docs/llvm-symboli
 for why an equality test alone is insufficient.
 
 ## Measurements
+
+These historical results predate the additional memory, visit and replay
+charges below. Use the same revision for both builds in a new comparison.
 
 Measured on 2026-12-12 with Rust 1.100.1, release profile, x86-64 Windows
 MSVC, Intel Core i5-9600KF, one calling thread. [Raw results](results.csv)
@@ -117,8 +121,12 @@ this measurement. The timing runs have accounting switched off.
 
 ## Resource contract
 
-The host sets limits of 64 steps, 1,024 context expressions, 8,192
-circuit nodes and 64 resumable solver slices. A slice requests at most
+The host sets limits of 64 steps, 256 visits, 512 memory operations,
+1,024 context expressions, 8,192 circuit nodes and 64 resumable solver
+slices. Count each diamond region and known successor as a visit.
+The comparison charges two initial stores and five operations per side
+(two stores, a merge and two loads). Concrete replay charges each visited
+region, a step per side and the stores on the path actually taken. A slice requests at most
 128 conflicts and 2,048 propagations. Use the actual counters, which can
 include setup work. The observed first slice reported 2,049 cumulative
 propagations. The probe checks the cancellation callback between lowering

@@ -191,6 +191,16 @@ impl Eval<'_, '_> {
         Ok(v.bits())
     }
 
+    fn validate_operand(&self, id: Id, before: usize) -> Result<(), Stop> {
+        if id >= 3 {
+            let index = usize::from(id) - 3;
+            if index >= before || matches!(self.code[index], Inst::Store(..)) {
+                return Err(Stop::MissingDefinition);
+            }
+        }
+        Ok(())
+    }
+
     fn scan(
         &mut self,
         pc: usize,
@@ -202,11 +212,8 @@ impl Eval<'_, '_> {
         let id = (pc + 3) as Id;
         let inst = self.code[pc];
         self.b.step(self.cx)?;
-        if inst
-            .inputs()
-            .any(|arg| arg >= id || (arg >= 3 && matches!(self.code[arg as usize - 3], Store(..))))
-        {
-            return Err(Stop::MissingDefinition);
+        for arg in inst.inputs() {
+            self.validate_operand(arg, pc)?;
         }
         match inst {
             Call => return Err(Stop::Unsupported),
@@ -279,7 +286,7 @@ pub(super) struct Visitor<'a> {
 type ResultStep = Result<Transition<Cursor, State, Exit>, Stop>;
 pub(super) type Paths = driver::Paths<Cursor, State, Exit>;
 
-impl Visitor<'_> {
+impl<'a> Visitor<'a> {
     fn observe(
         &mut self,
         path: &Path,
@@ -397,7 +404,12 @@ impl Visitor<'_> {
                 if !c.checked
                     && let Some(bad) = cond.invalid()
                 {
-                    // A fault is its own exit. Never use invalid bits as a guard.
+                    // Check both sets of bindings before pruning the normal
+                    // edge, without demanding their payloads on an invalid path.
+                    for arg in y.into_iter().chain(n) {
+                        ev.validate_operand(arg, block.code.len())?;
+                    }
+                    // Invalidity is its own exit. Never use invalid bits as a guard.
                     c.checked = true;
                     let mut failure = s.path.clone();
                     failure.restrict(cx, bad)?;
@@ -535,7 +547,7 @@ impl Visitor<'_> {
     pub fn discover(
         &mut self,
         paths: &mut Paths,
-        updated: Graph<'_>,
+        updated: Graph<'a>,
         cx: &mut Context,
         b: &mut Budget<'_>,
     ) -> Result<(), Stop> {
@@ -548,16 +560,12 @@ impl Visitor<'_> {
         paths
             .exits
             .retain(|e| !matches!(e.observation.destination, Destination::Cut(_)));
-        let mut resumed = Visitor {
-            graph: updated,
-            mode: self.mode,
-            memory: self.memory,
-            count: self.count,
-            times: self.times,
-        };
+        // Consume this graph revision before advancing any waiting path.
+        // On error the caller must discard the partial search.
+        self.graph = updated;
         for (c, s) in std::mem::take(&mut paths.open) {
             b.step(cx)?;
-            let more = resumed.run(c, s, cx, b)?;
+            let more = self.run(c, s, cx, b)?;
             paths.exits.extend(more.exits);
             paths.open.extend(more.open);
         }

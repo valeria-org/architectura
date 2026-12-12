@@ -87,6 +87,9 @@ fn saved_paths_reuse_real_memory_and_drop_stale_cut_observations() {
         let count = cx.symbol(SymbolKey::U64(3), Width::W16).unwrap();
         let initial = memory.initial();
         let mut times = Timings::default();
+        let other = diamond();
+        let mut replacement = graph.successor.clone().unwrap();
+        replacement.end = End::Fault(42);
         let partial = Graph {
             prefix: &graph.blocks,
             discovered: None,
@@ -110,7 +113,7 @@ fn saved_paths_reuse_real_memory_and_drop_stale_cut_observations() {
         assert!(cuts.iter().any(|e| e.observation.accesses.len() == 2));
         assert!(cuts.iter().all(|e| e.observation.open_choices.len() == 1));
         assert_eq!(
-            v.discover(&mut saved, diamond().graph(), &mut cx, &mut b),
+            v.discover(&mut saved, other.graph(), &mut cx, &mut b),
             Err(Stop::StaleFrontier)
         );
         let before = b.work.visits;
@@ -118,7 +121,16 @@ fn saved_paths_reuse_real_memory_and_drop_stale_cut_observations() {
             .unwrap();
         assert_eq!(b.work.visits - before, 2);
         assert!(saved.open.is_empty());
-        v.graph = graph.graph();
+        // A second discovery cannot silently preserve the exits from the
+        // old successor while changing the meaning of its block identity.
+        let changed = Graph {
+            prefix: &graph.blocks,
+            discovered: Some(&replacement),
+        };
+        assert_eq!(
+            v.discover(&mut saved, changed, &mut cx, &mut b),
+            Err(Stop::StaleFrontier)
+        );
         let fresh = v.start(args, initial, &mut cx, &mut b).unwrap();
         assert_eq!(fresh.exits.len(), saved.exits.len());
         let delta = compare::mismatch(
@@ -461,4 +473,19 @@ fn longest_local_chain_polls_during_demand_and_rejects_larger_blocks() {
         check(&p, &p, Mode::Lazy).decision,
         Decision::Unknown(Stop::Unsupported)
     );
+}
+
+#[test]
+fn invalid_branch_conditions_cannot_hide_missing_edge_arguments() {
+    for mode in MODES {
+        let mut p = diamond();
+        p.blocks[0].code = vec![Inst::PartialDiv(0, 2), Inst::Store(0, 1)];
+        for bad in [4, 255] {
+            p.blocks[0].end = End::If(3, Edge(1, [bad, 1, 2]), Edge(1, [0, 1, 2]));
+            assert_eq!(
+                check(&p, &p, mode).decision,
+                Decision::Unknown(Stop::MissingDefinition)
+            );
+        }
+    }
 }
