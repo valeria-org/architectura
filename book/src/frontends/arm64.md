@@ -4,10 +4,10 @@
 
 ```toml
 # Pure semantic data only (no decoder dependency):
-architectura = { version = "0.3", default-features = false, features = ["arm64-semantics"] }
+architectura = { version = "0.4", default-features = false, features = ["arm64-semantics"] }
 
 # With fARM64 decoder adapter and default IR/simplify/record/reference/symex modules:
-architectura = { version = "0.3", features = ["arm64"] }
+architectura = { version = "0.4", features = ["arm64"] }
 ```
 
 ## Execution Mode & NZCV Carry Polarity

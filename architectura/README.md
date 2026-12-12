@@ -9,7 +9,7 @@ Standalone, IR-agnostic instruction-semantics framework for lifting, executing, 
 
 ```toml
 [dependencies]
-architectura = { version = "0.3", features = ["x86", "arm64"] }
+architectura = { version = "0.4", features = ["x86", "arm64"] }
 ```
 
 ### Cargo Features

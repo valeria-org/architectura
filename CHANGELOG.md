@@ -7,12 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+
+### Added
+
+- The Apple AMX model now supports `architectura::arm64::apple::Generation::M5` and generation 5 in the C binding. M5 Pro measurements show that GENLUT selectors 0–6 preserve the register file and selectors 7–15 perform lookups. Operations without a measured difference use the M4 model.
+
 ### Changed
 
+- Upgrade direct dependencies on `architectura`, `architectura-core` and `architectura-lang` together to `0.4`. Rust code that exhaustively matches the Apple `Generation` enum must handle `M5`.
+- Known-bit analysis now covers widths through 2,048 bits. For widths above 512, use `KnownBits::from_full_masks`, `unsigned_min_full_limbs` and `unsigned_max_full_limbs`. The original eight-limb getters return only the low 512 bits. The `ExactBitVec` limit remains 512 bits.
+- Regenerate derived semantic tables and review snapshot changes. The ARM64 export preserves all 11,388 record keys and changes 154 semantic definitions.
 - **Default AArch64 decode features (`architectura::lifter`, C API):** A lifter built without an explicit extension list no longer enables the opt-in `gcs`, `apple_apflg`, `apple_prsv`, `apple_afp`, `apple_afp_fmul` and `apple_afp_minmax` features (`arm64::ARM64_OPT_IN_FEATURES`). In 0.3.0 the default set enabled them, so ordinary `RET`, `ADDS`, `AXFLAG`, `FMIN` and similar instructions required guarded-stack or Apple guest state. Name these extensions explicitly to select those profiles.
 
 ### Fixed
 
+- AArch64 scalar SIMD writes, including FCSEL and FMOV, and narrow SIMD loads now clear inactive bits of the parent Q register. Memory indexing respects XZR and WZR. Indexed SME2 multiply broadcasts within each 128-bit segment.
+- Corrected AArch64 alternative floating-point denormal handling, Apple AMX default NaNs and reference execution of signed and unsigned atomic min/max operations.
 - **APX extended EVEX instructions (`architectura::x86`):** Existing EVEX (AVX-512, AVX10, FP16) instructions now decode with the Intel APX GPR extensions: EVEX.R4 for a GPR in ModRM.reg, EVEX.B4 for a GPR in ModRM.rm or the base, and EVEX.X4 (`~EVEX.U`) for the index. These encodings previously lifted as `#UD`. EVEX.U clear with a register ModRM.rm remains `#UD`; unused B4 and X4 bits are ignored, as the APX specification states.
 - **PCMPESTRI/PCMPESTRM/PCMPISTRI/PCMPISTRM activation checks (`architectura::x86`):** The legacy SSE4.2 forms now raise `#UD` when `CR0.EM` is set or `CR4.OSFXSR` is clear and `#NM` when `CR0.TS` is set, and the VEX forms apply the AVX `XCR0`/`CR4.OSXSAVE` check, matching the rest of the audited SSE and AVX instructions (Intel SDM Exceptions Type 4). Standalone consumers must initialize these control registers for the string-compare instructions too.
 
@@ -90,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native & bytecode frontends (`architectura`):** x86/x86-64 (`x86` / `x86-semantics`), AArch64 including SVE/SME scalable state (`arm64` / `arm64-semantics` / `arm64-guest`), WebAssembly (`wasm`), Ethereum Virtual Machine (`evm`), ECMA-335 CIL (`cil`), Lua 5.1–5.4 / LuaJIT 2.1 (`lua` / `lua-runtime`), and CPython 3.11.9 wordcode (`python`).
 - **Asem toolchain & native C/C++ API:** `.asem` source compiler and parallel `build.rs` generator (`architectura-lang`, `archsemc`), LSP server (`archsem-lsp`), Zed extension (`editors/zed/asem`), JSON table exporter (`archsem-export`), and C/C++17 native library (`archsem-capi`).
 
+[0.4.0]: https://github.com/valeria-org/architectura/tree/v0.4.0
 [0.3.0]: https://github.com/valeria-org/architectura/releases/tag/v0.3.0
 [0.2.0]: https://github.com/valeria-org/architectura/releases/tag/v0.2.0
 [0.1.1]: https://github.com/valeria-org/architectura/releases/tag/v0.1.1

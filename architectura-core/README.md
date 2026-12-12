@@ -20,7 +20,7 @@ target-neutral `IrEmitter` or manifest consumer without the rest of
 
 ```toml
 [dependencies]
-architectura-core = "0.3"
+architectura-core = "0.4"
 ```
 
 Optional Cargo features:
