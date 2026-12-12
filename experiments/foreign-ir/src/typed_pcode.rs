@@ -114,7 +114,9 @@ impl State {
             return Err(Stop::Unsupported);
         }
         let dst = match v.space {
-            Space::Register => &mut self.registers,
+            // The pinned AArch64 PC occupies register bytes 0..8. Only a
+            // transfer or fallthrough may update it in this profile.
+            Space::Register if v.offset >= 8 => &mut self.registers,
             Space::Unique => &mut self.unique,
             _ => return Err(Stop::Unsupported),
         };
@@ -294,6 +296,7 @@ impl Frontend for Reader<'_> {
             let pc = match *c {
                 Cursor::Op(i) => i,
                 Cursor::Exit(transfer, next) => {
+                    s.registers.write(cx, 0, next)?;
                     return Ok(Transition::Exit(Exit {
                         guard: s.guard,
                         next,
@@ -301,7 +304,7 @@ impl Frontend for Reader<'_> {
                         registers: std::mem::take(&mut s.registers),
                         memory: s.memory,
                         accesses: std::mem::take(&mut s.accesses),
-                    }))
+                    }));
                 }
             };
             if pc == self.batch.ops.len() {
@@ -352,9 +355,11 @@ impl Frontend for Reader<'_> {
 
 /// No P-Code transport or parser is involved. Each invocation gets fresh
 /// unique storage. Registers and RAM versions may flow into the next batch.
+/// The caller resolves the next address under the exit guard. The selected
+/// batch address supplies the PC on entry and every exit stores its next PC.
 pub fn execute(
     batch: &InstructionBatch,
-    registers: Bytes,
+    mut registers: Bytes,
     ram: &mut Memory,
     version: Version,
     cx: &mut Context,
@@ -368,6 +373,11 @@ pub fn execute(
     {
         return Err(Stop::Unsupported);
     }
+    let pc = cx.constant_u64(Width::W64, batch.address)?;
+    registers.write(cx, 0, pc).inspect_err(|_| {
+        let _ = b.poll(cx);
+    })?;
+    b.poll(cx)?;
     let state = State {
         guard: cx.bool(true)?,
         facts: Assumptions::new(),

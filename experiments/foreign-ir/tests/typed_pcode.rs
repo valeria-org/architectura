@@ -102,13 +102,13 @@ fn numeric_register_aliases_and_text_subset_agree_for_symbolic_inputs() {
     let text = bitwright::lift::pcode(
         &mut cx,
         "(unique, 0x10, 4) = INT_ADD (register, 0x8, 4), (register, 0xc, 4)
-         (register, 0, 8) = INT_ZEXT (unique, 0x10, 4)",
+         (register, 0x4000, 8) = INT_ZEXT (unique, 0x10, 4)",
     )
     .unwrap();
     let tmp = Varnode::new(Space::Unique, 16, 4);
     let insn = batch(vec![
         op(Opcode::IntAdd, Some(tmp), &[reg(8, 4), reg(12, 4)]),
-        op(Opcode::IntZext, Some(reg(0, 8)), &[tmp]),
+        op(Opcode::IntZext, Some(reg(0x4000, 8)), &[tmp]),
     ]);
     let mut regs = Bytes::default();
     for offset in [8, 12] {
@@ -127,15 +127,15 @@ fn numeric_register_aliases_and_text_subset_agree_for_symbolic_inputs() {
         .unwrap()
         .pop()
         .unwrap();
-    let result = exit.registers.read(&mut cx, 0, 8).unwrap();
-    let delta = cx.ne(result, text.register("reg_0x0").unwrap()).unwrap();
+    let result = exit.registers.read(&mut cx, 0x4000, 8).unwrap();
+    let delta = cx.ne(result, text.register("reg_0x4000").unwrap()).unwrap();
     assert!(solve(&mut cx, delta, &mut b).unwrap().is_none());
     let mut regs = exit.registers;
     let byte = cx.constant_u64(Width::W8, 0x4a).unwrap();
-    regs.write(&mut cx, 1, byte).unwrap();
-    let slice = regs.read(&mut cx, 1, 1).unwrap();
+    regs.write(&mut cx, 0x4001, byte).unwrap();
+    let slice = regs.read(&mut cx, 0x4001, 1).unwrap();
     assert_eq!(value(&cx, slice), 0x4a);
-    let high = regs.read(&mut cx, 4, 4).unwrap();
+    let high = regs.read(&mut cx, 0x4004, 4).unwrap();
     assert_eq!(value(&cx, high), 0);
 }
 
@@ -151,7 +151,7 @@ fn backward_internal_branch_fresh_unique_storage_and_transfer_kinds() {
         op(Opcode::Cbranch, None, &[constant(u32::MAX.into(), 4), n]),
         op(
             Opcode::IntLeft,
-            Some(reg(2, 1)),
+            Some(reg(0x4002, 1)),
             &[constant(1, 1), constant(256, 2)],
         ),
         op(Opcode::Call, None, &[Varnode::new(Space::Ram, 0xdead, 8)]),
@@ -164,11 +164,11 @@ fn backward_internal_branch_fresh_unique_storage_and_transfer_kinds() {
     let exit = paths.pop().unwrap();
     assert_eq!(exit.transfer, Transfer::Call);
     assert_eq!(value(&cx, exit.next), 0xdead);
-    let shifted = exit.registers.read(&mut cx, 2, 1).unwrap();
+    let shifted = exit.registers.read(&mut cx, 0x4002, 1).unwrap();
     assert_eq!(value(&cx, shifted), 0);
     for (op, stop) in [
         (
-            op(Opcode::Copy, Some(reg(2, 1)), &[n]),
+            op(Opcode::Copy, Some(reg(0x4002, 1)), &[n]),
             Stop::MissingDefinition,
         ),
         (
@@ -201,7 +201,7 @@ fn boolean_negate_matches_the_pinned_executor_for_all_byte_values() {
         let initial = m.initial();
         let instruction = batch(vec![op(
             Opcode::BoolNegate,
-            Some(reg(0, 1)),
+            Some(reg(0x4000, 1)),
             &[constant(n, 1)],
         )]);
         let exit = typed_pcode::execute(
@@ -215,7 +215,7 @@ fn boolean_negate_matches_the_pinned_executor_for_all_byte_values() {
         .unwrap()
         .pop()
         .unwrap();
-        let v = exit.registers.read(&mut cx, 0, 1).unwrap();
+        let v = exit.registers.read(&mut cx, 0x4000, 1).unwrap();
         assert_eq!(value(&cx, v), n ^ 1);
     }
 }
@@ -237,9 +237,9 @@ fn overlapping_little_endian_accesses_feed_a_return() {
             None,
             &[id, constant(10, 8), constant(0x1234, 2)],
         ),
-        op(Opcode::Load, Some(reg(0, 2)), &[id, constant(9, 8)]),
-        op(Opcode::IntZext, Some(reg(0, 8)), &[reg(0, 2)]),
-        op(Opcode::Return, None, &[reg(0, 8)]),
+        op(Opcode::Load, Some(reg(0x4000, 2)), &[id, constant(9, 8)]),
+        op(Opcode::IntZext, Some(reg(0x4000, 8)), &[reg(0x4000, 2)]),
+        op(Opcode::Return, None, &[reg(0x4000, 8)]),
     ]);
     let mut poll = |_: &Work| false;
     let mut b = budget(&mut poll);
@@ -254,4 +254,72 @@ fn overlapping_little_endian_accesses_feed_a_return() {
     ));
     assert_eq!(exit.transfer, Transfer::Return);
     assert_eq!(value(&cx, exit.next), 0x3402);
+}
+
+#[test]
+fn the_pc_tracks_transfers_and_fallthrough_between_batches() {
+    let mut m = ram();
+    let mut cx = Context::new();
+    let mut poll = |_: &Work| false;
+    let mut b = budget(&mut poll);
+    let pc = reg(0, 8);
+    let dst = reg(0x4000, 8);
+    let mut regs = Bytes::default();
+    let stale = cx.zero(Width::W64).unwrap();
+    regs.write(&mut cx, 0, stale).unwrap();
+    let mut version = m.initial();
+    for (address, next) in [(0x1000, 0x2000), (0x2000, 0x2004)] {
+        let mut insn = batch(vec![op(Opcode::Copy, Some(dst), &[pc])]);
+        insn.address = address;
+        if address == 0x1000 {
+            insn.ops.push(op(
+                Opcode::Branch,
+                None,
+                &[Varnode::new(Space::Ram, next, 8)],
+            ));
+        }
+        let exit = typed_pcode::execute(&insn, regs, &mut m, version, &mut cx, &mut b)
+            .unwrap()
+            .pop()
+            .unwrap();
+        regs = exit.registers;
+        version = exit.memory;
+        let observed = regs.read(&mut cx, dst.offset, 8).unwrap();
+        assert_eq!(value(&cx, observed), address);
+        let saved_pc = regs.read(&mut cx, 0, 8).unwrap();
+        assert_eq!(value(&cx, saved_pc), next);
+        assert_eq!(value(&cx, exit.next), next);
+    }
+    let partial = batch(vec![op(Opcode::Copy, Some(reg(7, 1)), &[constant(0, 1)])]);
+    assert_eq!(
+        typed_pcode::execute(&partial, regs, &mut m, version, &mut cx, &mut b).err(),
+        Some(Stop::Unsupported)
+    );
+}
+
+#[test]
+fn failed_operations_still_charge_the_arena() {
+    let mut m = ram();
+    let mut cx = Context::new();
+    let mut poll = |_: &Work| false;
+    let mut b = budget(&mut poll);
+    let initial = m.initial();
+    let malformed = batch(vec![op(
+        Opcode::Copy,
+        Some(reg(0x4000, 2)),
+        &[constant(123, 1)],
+    )]);
+    assert_eq!(
+        typed_pcode::execute(
+            &malformed,
+            Bytes::default(),
+            &mut m,
+            initial,
+            &mut cx,
+            &mut b
+        )
+        .err(),
+        Some(Stop::Unsupported)
+    );
+    assert_eq!(b.work.expressions, cx.len());
 }

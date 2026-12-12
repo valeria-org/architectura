@@ -210,8 +210,9 @@ pub fn refine(
     let mismatch = symbolic::mismatch(&pair.lhs, &pair.rhs, cx, b)?;
     p.lowering += start.elapsed();
     let start = Instant::now();
-    let answer = solve(cx, mismatch, b)?;
+    let answer = solve(cx, mismatch, b);
     p.proof += start.elapsed();
+    let answer = answer?;
     b.poll(cx)?;
     let Some(model) = answer else { return Ok(None) };
     let start = Instant::now();

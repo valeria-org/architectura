@@ -88,7 +88,11 @@ impl<C, S, E> Search<C, S, E> {
             return Ok(true);
         };
         let before = b.work.steps;
-        let result = f.advance(&mut cursor, &mut state, cx, b)?;
+        let result = f.advance(&mut cursor, &mut state, cx, b).inspect_err(|_| {
+            // A failed operation may have created expressions since the last
+            // poll. Keep the original cause of failure when charging them.
+            let _ = b.poll(cx);
+        })?;
         match result {
             Transition::Exit(e) => self.paths.exits.push(e),
             Transition::Unresolved => self.paths.open.push((cursor, state)),

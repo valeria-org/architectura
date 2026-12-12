@@ -302,3 +302,32 @@ fn live_builder_handles_can_yield_and_resume_without_text() {
     assert_eq!(budget.work.visits, 2);
     assert!(p.calls > 0);
 }
+
+#[test]
+fn an_interrupted_proof_keeps_its_cost() {
+    let source = Module::new(PAIRS[0].source);
+    let target = Module::new(PAIRS[0].target);
+    let mut budget = Budget {
+        limits: Limits::default(),
+        work: Work::default(),
+        cancelled: &mut |work| {
+            if work.questions == 0 {
+                return false;
+            }
+            // Make the interrupted interval observable even on coarse clocks.
+            // There is no performance threshold.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            true
+        },
+    };
+    let mut p = Profile::default();
+    let result = refine(
+        &source.borrow().unwrap(),
+        &target.borrow().unwrap(),
+        &mut Context::new(),
+        &mut budget,
+        &mut p,
+    );
+    assert_eq!(result, Err(Stop::Cancelled));
+    assert!(!p.proof.is_zero());
+}

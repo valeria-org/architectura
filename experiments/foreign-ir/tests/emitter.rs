@@ -151,6 +151,37 @@ fn flag_demand_suppresses_only_proven_dead_flags() {
 }
 
 #[test]
+fn indexed_read_has_no_choice_and_observes_the_previous_instruction() {
+    let mut cx = Context::new();
+    let mut mem = memory();
+    let mut state = State::new(mem.initial());
+    let file = &ARM64_MANIFEST.register_file;
+    let key = SymbolKey::U64(7);
+    let index = cx.symbol(key.clone(), Width::W1).unwrap();
+    let mut keep_going = |_: &Work| false;
+    let mut b = budget(&mut keep_going);
+    let mut first = Emitter::new(&mut cx, &mut b, file, &mut mem, &allow, &state).unwrap();
+    first.begin_instruction();
+    for i in [0, 1] {
+        let value = first.imm(0xaaaa_aaaa_0000_1234 + u64::from(i), 64);
+        first.write_reg(gpr(i, 64), value);
+    }
+    state = first.finish(next()).unwrap().normal_state();
+
+    let mut second = Emitter::new(&mut cx, &mut b, file, &mut mem, &allow, &state).unwrap();
+    second.begin_instruction();
+    let bank = IndexedRegisterBank::new(gpr(0, 32).id, 2, 1, 32).unwrap();
+    let word = second.read_indexed_register(bank, index);
+    let result = second.finish(next()).unwrap();
+    assert!(result.events.is_empty());
+    for selected in [false, true] {
+        let model = [(key.clone(), BitVec::from_bool(selected))];
+        let value = cx.eval(&[word], &model[..]).unwrap();
+        assert_eq!(value[0].to_u64(), Some(0x1234 + u64::from(selected)));
+    }
+}
+
+#[test]
 fn indexed_word_write_preserves_the_unselected_parent() {
     let mut cx = Context::new();
     let mut mem = memory();

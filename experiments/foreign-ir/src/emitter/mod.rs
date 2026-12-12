@@ -378,6 +378,15 @@ impl<'a, 's, 'b> Emitter<'a, 's, 'b> {
         Ok(value)
     }
 
+    fn read(&mut self, reg: RegisterDesc) -> Result<Expr, Stop> {
+        if self.file.zero_register == Some(reg.id) {
+            return Ok(self.cx.zero(width(reg.bits)?)?);
+        }
+        let view = register_view(reg, self.file);
+        let parent = self.parent(view.parent)?;
+        Ok(self.cx.extract(parent, view.offset, width(view.bits)?)?)
+    }
+
     fn write(
         &mut self,
         reg: RegisterDesc,
@@ -551,13 +560,33 @@ impl IrEmitter for Emitter<'_, '_, '_> {
     }
 
     fn reg(&mut self, reg: RegisterDesc) -> Expr {
+        self.scalar(|s| s.read(reg))
+    }
+
+    fn read_indexed_register(&mut self, bank: IndexedRegisterBank, index: Expr) -> Expr {
         self.scalar(|s| {
-            if s.file.zero_register == Some(reg.id) {
-                return Ok(s.cx.zero(width(reg.bits)?)?);
+            bank.validate().map_err(|_| Stop::Backend)?;
+            s.check(index, bank.index_bits())?;
+            if let Some(constant) = s.cx.as_const(index)? {
+                let reg = constant
+                    .to_u64()
+                    .and_then(|i| u16::try_from(i).ok())
+                    .and_then(|i| bank.register(i))
+                    .ok_or(Stop::Unsupported)?;
+                return s.read(reg);
             }
-            let view = register_view(reg, s.file);
-            let parent = s.parent(view.parent)?;
-            Ok(s.cx.extract(parent, view.offset, width(view.bits)?)?)
+            // Checked VM execution proves the selector is in range. The
+            // trait's default unreachable choice would add a spurious event.
+            let mut selected = s.read(bank.register(0).ok_or(Stop::Backend)?)?;
+            let bits = width(bank.index_bits())?;
+            for slot in 1..bank.count() {
+                s.budget.step(s.cx)?;
+                let candidate = s.cx.constant_u64(bits, u64::from(slot))?;
+                let hit = s.cx.eq(index, candidate)?;
+                let value = s.read(bank.register(slot).ok_or(Stop::Backend)?)?;
+                selected = s.cx.select(hit, value, selected)?;
+            }
+            Ok(selected)
         })
     }
 

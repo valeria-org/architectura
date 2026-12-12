@@ -94,7 +94,10 @@ overlapping slices up to eight bytes. Each batch starts with empty unique
 storage. Undeclared reads stop the job. A conditional branch splits
 symbolically, and signed operation-relative jumps can stay within a batch.
 Calls, returns and external branches terminate the batch with an explicit
-transfer kind and next PC. The caller handles the callee and the next batch.
+transfer kind and next PC. The caller handles the callee and chooses the next
+batch under the exit guard. Register bytes 0 through 7 reflect the batch
+address on entry and the next PC on exit. Explicit writes to these bytes
+are unsupported.
 
 [Reader tests](tests/typed_pcode.rs) include guarded memory, a backward
 internal branch, overlapping stores followed by a load, a count of 256
