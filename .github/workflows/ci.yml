@@ -31,7 +31,9 @@ jobs:
           rustup default 1.100.0
       - name: Check formatting
         working-directory: architectura
-        run: cargo fmt --all -- --check
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path experiments/foreign-ir/Cargo.toml -- --check
 
   lean-verification:
     name: Lean IR-simplifier proof
@@ -106,6 +108,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: Symbolic execution feature isolation
+            command: >-
+              python3 scripts/check-symex-features.py &&
+              cargo check --locked -p architectura --no-default-features --features symex --lib &&
+              cargo test --locked -p architectura --no-default-features --features symex --lib symex:: &&
+              cargo test --locked -p architectura --features x86,transform-check,symex-interop --lib symex::
+          - name: Foreign IR symbolic comparison
+            command: >-
+              cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml &&
+              cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml --no-default-features
           - name: Core and recorder serde
             command: cargo test --locked -p architectura-core --all-features && cargo test --locked -p architectura --lib --features record,serde
           - name: iced-x86 adapter
@@ -155,7 +167,7 @@ jobs:
         working-directory: architectura
         run: >-
           cargo clippy --locked --workspace --all-targets
-          --features architectura/full,architectura-core/serde,architectura-lang/serde,archsem-capi/symex
+          --features architectura/full,architectura/symex-interop,architectura-core/serde,architectura-lang/serde,archsem-capi/symex
           -- -D warnings
 
   cmake-consumer:
@@ -249,7 +261,7 @@ jobs:
         working-directory: architectura
         run: >-
           cargo doc --locked --workspace --no-deps
-          --features architectura/full,architectura-core/serde,architectura-lang/serde
+          --features architectura/full,architectura/symex-interop,architectura-core/serde,architectura-lang/serde
 
   semver:
     name: Public API compatibility
@@ -293,6 +305,11 @@ jobs:
           chmod +x llvm.sh
           sudo ./llvm.sh 21
           sudo apt-get install --yes libedit-dev libffi-dev libpolly-21-dev libxml2-dev libzstd-dev zlib1g-dev
+      - name: Check the LLVM adapter with and without Rust defaults
+        working-directory: architectura
+        run: |
+          cargo check --locked -p architectura --no-default-features --features llvm --lib
+          cargo check --locked -p architectura --features llvm --lib
       - name: Test the LLVM adapter
         working-directory: architectura
         run: cargo test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance

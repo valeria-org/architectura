@@ -1,5 +1,4 @@
-//! Concrete long-mode checks for three x86-64 lift defects found by a
-//! downstream (Amethyst) review against the host CPU:
+//! Long-mode regression tests for three x86-64 lifting defects observed on hardware.
 //!
 //! * 32-bit `CMPXCHG` committed the accumulator on both compare paths. A
 //!   32-bit GPR write zero-extends, so a successful compare cleared

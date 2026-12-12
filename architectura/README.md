@@ -9,12 +9,14 @@ Standalone, IR-agnostic instruction-semantics framework for lifting, executing, 
 
 ```toml
 [dependencies]
-architectura = { version = "0.4", features = ["x86", "arm64"] }
+architectura = { version = "0.5", features = ["x86", "arm64"] }
 ```
 
 ### Cargo Features
 
-- **Default (`ir`, `simplify`, `record`, `reference`, `symex`):** Target-neutral RTL/SSA IR, integer/known-bits simplification, deterministic action recording, concrete reference evaluation, and bounded symbolic & concolic execution (`bitwright`; `wasm32`-compatible, zero decoder dependencies).
+- The Rust defaults for 0.5 are `ir`, `simplify`, `record` and `reference`. They provide target-neutral RTL/SSA, simplification, recording and concrete execution without Bitwright or decoders.
+- The 0.4 series also enables `symex` by default. To retain bounded symbolic execution, concolic execution and proof obligations, add `symex` explicitly before upgrading. The `full` feature includes it.
+- `symex-interop` is an experimental opt-in for comparing scalar observations in a caller-owned Bitwright context. It enables `symex`.
 - **Native ISAs:**
   - `x86` — x86 / x86-64 semantics + `iced-x86` decoder (`x86-semantics` for decoder-free tables)
   - `arm64` — AArch64 / SVE / SME semantics + `fARM64` decoder (`arm64-semantics` for decoder-free tables; `arm64-guest` for `reference` guest state)
@@ -28,7 +30,7 @@ architectura = { version = "0.4", features = ["x86", "arm64"] }
   - `transform-check` — Translation-validation helpers for IR and function rewrites (over `symex`)
   - `llvm` — LLVM 21 IR backend (`llvm-sys`)
   - `serde` — JSON / RON serialization across core, record, and symex artifacts
-  - `full` — Enables all pure-Rust modules, ISAs/VMs, `symex`, and `serde`
+  - `full` — Enables portable lifting, ISAs/VMs, `symex`, and `serde`
 
 ## License
 

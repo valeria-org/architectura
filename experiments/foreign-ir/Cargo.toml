@@ -1,0 +1,16 @@
+# A standalone host. It must not enable symbolic reasoning for workspace users.
+[workspace]
+
+[package]
+name = "foreign-ir"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["interop"]
+interop = ["dep:architectura"]
+
+[dependencies]
+architectura = { path = "../../architectura", default-features = false, features = ["symex-interop"], optional = true }
+bitwright = { version = "0.32.50", default-features = false, features = ["prove", "eqsat", "mba"] }

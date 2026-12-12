@@ -9,7 +9,7 @@ This chapter walks through four complete, runnable Rust workflows using Architec
 
 > [!IMPORTANT]
 > **MSRV & Feature Flags:** Architectura requires **Rust 1.100+** (Edition 2024).
-> - `architectura`'s default features enable `ir`, `simplify`, `record`, `reference`, and `symex` (plus `architectura::core`, which is always available).
+> - With 0.5 the defaults are `ir`, `simplify`, `record` and `reference`. The 0.4 release also includes `symex` by default. Request `symex` explicitly for symbolic execution across both versions. `architectura::core` is always available.
 > - `features = ["x86"]` enables x86 semantics + the `iced-x86` decoder (`x86-semantics` provides decoder-free tables).
 > - `features = ["arm64"]` enables AArch64 semantics + the `fARM64` decoder (`arm64-semantics` provides decoder-free tables; `arm64-guest` enables concrete AArch64 guest services).
 > - Bytecode VM frontends are opt-in features on `architectura`: `wasm`, `evm`, `cil`, `lua` (`lua-runtime`), and `python`.
@@ -20,7 +20,7 @@ Add `architectura` (with `x86`) to `Cargo.toml`:
 
 ```toml
 [dependencies]
-architectura = { version = "0.4", features = ["x86"] }
+architectura = { version = "0.5", features = ["x86"] }
 ```
 
 The bytes `[0x48, 0x01, 0xd8]` encode `add rax, rbx` in 64-bit mode:

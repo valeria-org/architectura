@@ -1,0 +1,81 @@
+trial,mode,fixture,median_ns,p95_ns,p95_max_poll_gap_ns,allocations,peak_bytes,steps,expressions,questions,slices,aig_nodes,conflicts,propagations,decisions,runs,verdict
+1,direct,identity,26864,29959,13200,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+1,direct,arithmetic,1009175,1074008,294200,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+1,direct,zero,315679,353976,232600,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+1,direct,domain,48302,50793,16900,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+1,direct,shift,482848,492760,279700,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+1,direct,alias,227730,233018,123900,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+1,direct,open,27007,28466,10600,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+1,direct,unsupported,16961,19071,12400,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+1,direct,cancel_lower,1672,1710,1300,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+1,direct,cancel_solve,363559,380628,229500,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)
+2,shared,identity,27580,29883,11200,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+2,shared,arithmetic,1052351,1852531,1083800,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+2,shared,zero,385194,1060527,280100,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+2,shared,domain,49412,54744,16900,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+2,shared,shift,524184,586105,404200,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+2,shared,alias,242850,543082,141800,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+2,shared,open,26748,30435,12100,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+2,shared,unsupported,17501,21683,10600,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+2,shared,cancel_lower,1667,1717,1300,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+2,shared,cancel_solve,391688,504321,502200,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)
+3,shared,identity,26974,30497,11300,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+3,shared,arithmetic,1050261,1234695,390000,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+3,shared,zero,315249,356451,271600,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+3,shared,domain,51263,61769,39400,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+3,shared,shift,508600,574026,261600,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+3,shared,alias,230913,233577,119300,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+3,shared,open,25988,28924,11300,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+3,shared,unsupported,17455,19162,11000,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+3,shared,cancel_lower,1631,1729,1300,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+3,shared,cancel_solve,371503,417123,287300,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)
+4,direct,identity,29261,38281,11100,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+4,direct,arithmetic,1058598,1432715,327700,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+4,direct,zero,325755,369235,320600,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+4,direct,domain,47984,55032,16300,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+4,direct,shift,494598,519507,347800,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+4,direct,alias,229152,268335,1311800,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+4,direct,open,29228,46163,32800,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+4,direct,unsupported,18632,29701,17200,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+4,direct,cancel_lower,1899,3347,1300,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+4,direct,cancel_solve,372008,407680,232000,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)
+5,shared,identity,28632,32547,10900,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+5,shared,arithmetic,1023143,1134842,386100,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+5,shared,zero,312509,325219,334400,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+5,shared,domain,50416,56767,16400,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+5,shared,shift,524727,972450,424900,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+5,shared,alias,230856,240761,124700,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+5,shared,open,26950,28105,11100,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+5,shared,unsupported,17135,19949,11800,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+5,shared,cancel_lower,1648,1771,1300,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+5,shared,cancel_solve,382786,417751,249100,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)
+6,direct,identity,26766,30238,11200,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+6,direct,arithmetic,1273839,2641610,1117400,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+6,direct,zero,344756,390647,409600,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+6,direct,domain,57897,69959,41800,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+6,direct,shift,542747,592138,330100,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+6,direct,alias,232748,244692,128300,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+6,direct,open,25666,29025,12000,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+6,direct,unsupported,17122,18954,12100,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+6,direct,cancel_lower,1645,2021,1300,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+6,direct,cancel_solve,448839,523299,246000,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)
+7,direct,identity,26523,29759,11200,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+7,direct,arithmetic,1005195,1121011,378000,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+7,direct,zero,320268,332282,372300,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+7,direct,domain,51192,53602,27300,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+7,direct,shift,512572,527866,366500,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+7,direct,alias,236488,244063,161100,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+7,direct,open,26397,28661,14200,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+7,direct,unsupported,18529,22478,11700,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+7,direct,cancel_lower,1672,2167,1300,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+7,direct,cancel_solve,371373,381895,227700,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)
+8,shared,identity,27417,32964,12100,183,5047,24,30,1,1,0,0,0,0,2100,Equal
+8,shared,arithmetic,1009622,1105846,357600,1228,124042,24,41,1,4,382,291,7112,559,2100,Equal
+8,shared,zero,336867,355674,326600,1705,267345,24,39,1,1,1117,8,610,56,2100,"Different(Input { x: 126, d: 0, count: 1 })"
+8,shared,domain,50383,55762,19100,402,21663,24,35,1,1,35,0,12,1,2100,"Different(Input { x: 0, d: 0, count: 0 })"
+8,shared,shift,496479,510369,339800,1747,266882,24,37,1,2,1102,44,2627,149,2100,"Different(Input { x: 254, d: 84, count: 256 })"
+8,shared,alias,257787,272783,126800,933,98796,24,38,1,1,264,29,1630,207,2100,"Different(Input { x: 98, d: 50, count: 0 })"
+8,shared,open,26568,33153,11300,183,5047,22,29,1,1,0,0,0,0,2100,Unknown(Unresolved)
+8,shared,unsupported,18811,23905,10600,123,4467,15,28,0,0,0,0,0,0,2100,Unknown(Unsupported)
+8,shared,cancel_lower,1664,2348,1400,16,1977,4,13,0,0,0,0,0,0,2100,Unknown(Cancelled)
+8,shared,cancel_solve,362640,380833,243500,1084,124042,24,41,1,1,382,97,2049,228,2100,Unknown(Cancelled)

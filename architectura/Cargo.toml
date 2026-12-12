@@ -1,6 +1,6 @@
 [package]
 name = "architectura"
-version = "0.4.0"
+version = "0.5.0"
 description = "Standalone, IR-agnostic instruction semantics for lifting, executing, simplifying, and verifying machine code and VM bytecode."
 edition.workspace = true
 license.workspace = true
@@ -23,10 +23,10 @@ autoexamples = false
 autobenches = false
 
 [package.metadata.docs.rs]
-features = ["full"]
+features = ["full", "symex-interop"]
 
 [features]
-default = ["ir", "simplify", "record", "reference", "symex"]
+default = ["ir", "simplify", "record", "reference"]
 ir = ["dep:sha2"]
 simplify = ["ir"]
 record = []
@@ -43,6 +43,7 @@ lua = ["ir", "dep:flua"]
 lua-runtime = ["lua", "reference"]
 python = []
 symex = ["ir", "simplify", "dep:bitwright"]
+symex-interop = ["symex"]
 transform-check = ["symex"]
 llvm = ["ir", "dep:llvm-sys"]
 serde = [

@@ -453,6 +453,9 @@ void frontends() {
 }
 
 void symbolic() {
+#ifdef ARCHSEM_EXPECT_SYMEX
+    CHECK(archsem::symex_available() == (ARCHSEM_EXPECT_SYMEX != 0));
+#endif
     archsem::Lifter lifter(archsem::Arch::X86_64);
     const std::uint8_t code[] = {0x83, 0xff, 0x05, 0x77, 0x06, 0xb8, 0x01, 0x00, 0x00,
                                  0x00, 0xc3, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3};

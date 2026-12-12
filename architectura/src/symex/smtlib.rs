@@ -13,7 +13,8 @@ use architectura_core::{BinOp, ChoiceKey, ChoiceKind, ChoiceScope, CmpOp, ExactB
 use bitwright::engine::{Allowance, Budget, Engine, Run};
 use bitwright::{BitVec, Context, Expr, Query, SymbolKey, Truth, Width};
 
-use crate::symex::shadow::{binary, compare, unary};
+use crate::symex::guarded::Value as Meaning;
+use crate::symex::shadow::{compare, unary};
 use crate::symex::{
     InstructionValidationChoiceQuantifier, InstructionValidationObligation, ProofChoice,
     ProofChoiceDomain, ProofObligation, ProofObligationError, ProofObligationLimits,
@@ -1615,6 +1616,15 @@ struct BwMeaning {
     bits: u16,
 }
 
+impl From<BwMeaning> for Meaning {
+    fn from(v: BwMeaning) -> Self {
+        Self {
+            value: v.value,
+            invalid: v.invalid,
+        }
+    }
+}
+
 #[derive(Default)]
 struct BwSymbolTable {
     by_name: HashMap<String, (u64, u16, Expr)>,
@@ -1801,7 +1811,7 @@ fn translate_term_bw(
         ProofTermOp::Binary { op, left, right } => {
             let a = get(left)?;
             let b = get(right)?;
-            let Some((value, trap)) = binary(cx, *op, a.value, b.value)
+            let Some(result) = Meaning::architectural_binary(cx, *op, a.into(), b.into())
                 .map_err(|e| BwStop::Unsupported(e.to_string()))?
             else {
                 return Err(BwStop::Smt(SmtLibError::UnsupportedBinOp {
@@ -1809,10 +1819,9 @@ fn translate_term_bw(
                     op: *op,
                 }));
             };
-            let inner = bw_either(cx, a.invalid, b.invalid)?;
             BwMeaning {
-                value,
-                invalid: bw_either(cx, inner, trap)?,
+                value: result.value,
+                invalid: result.invalid,
                 bits: term.bits,
             }
         }
@@ -1895,11 +1904,11 @@ fn translate_term_bw(
             let c = get(condition)?;
             let t = get(if_true)?;
             let f = get(if_false)?;
-            let val = cx.select(c.value, t.value, f.value).map_err(bw)?;
-            let inner = bw_either(cx, c.invalid, t.invalid)?;
+            let result = Meaning::strict_select(cx, c.into(), t.into(), f.into())
+                .map_err(|e| BwStop::Unsupported(e.to_string()))?;
             BwMeaning {
-                value: val,
-                invalid: bw_either(cx, inner, f.invalid)?,
+                value: result.value,
+                invalid: result.invalid,
                 bits: term.bits,
             }
         }
@@ -2079,14 +2088,13 @@ impl BwProver<'_> {
             .iter()
             .filter_map(|&s| Some((cx.symbol_key(s)?.clone(), cx.symbol_width(s)?)))
             .collect();
-        let total: u32 = widths.iter().map(|(_, w)| u32::from(w.bits())).sum();
         let differs = |cx: &mut Context, values: &[(SymbolKey, BitVec)]| -> Result<bool, String> {
             let out = cx.eval(&[sa, sb], values).map_err(bw)?;
             Ok(out[0] != out[1])
         };
 
-        if total <= self.config.max_exhaustive_bits {
-            for k in 0..(1u64 << total) {
+        if let Some(cases) = super::exhaustive_cases(&widths, self.config.max_exhaustive_bits) {
+            for k in 0..cases {
                 let mut at = 0;
                 let values: Vec<(SymbolKey, BitVec)> = widths
                     .iter()

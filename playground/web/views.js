@@ -277,7 +277,7 @@ function renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved
               ${
                 showRemoved && deadOuts.length
                   ? `<div class="ed-dead-summary">
-                      <span class="ed-meta-key" style="color:var(--am-red);opacity:0.8">dead</span>
+                      <span class="ed-meta-key" style="color:var(--arch-red);opacity:0.8">dead</span>
                       ${deadOuts
                         .map(
                           (o) =>
@@ -453,7 +453,7 @@ function renderSingleStoryboard(container, insn, showRemoved, activeStep) {
                 <div class="effect-formula mono">${esc(out.formula)}</div>
                 ${out.previous_formula ? `<div class="effect-prev mono">was: ${esc(out.previous_formula)}</div>` : ""}
                 ${liveD ? `<div class="live-inline">live: ${esc(liveD.old_hex)} → ${esc(liveD.new_hex)}</div>` : ""}
-                ${out.status_reason ? `<div class="hint" style="color:${isElim ? "var(--am-red)" : "var(--am-accent)"}">${esc(out.status_reason)}</div>` : ""}
+                ${out.status_reason ? `<div class="hint" style="color:${isElim ? "var(--arch-red)" : "var(--arch-accent)"}">${esc(out.status_reason)}</div>` : ""}
                 <div class="ed-meta-line" style="padding-left:0">
                   <span class="ed-meta-key">uses</span>
                   ${renderDepTokens(out.deps, insn.inputs)}
@@ -704,7 +704,7 @@ function renderMatrixShell(container, specLines, reads, rows) {
                     ${reads
                       .map((r) => {
                         const has = row.deps.includes(r.name) || row.deps.includes(r.parent);
-                        if (!has) return `<td style="text-align:center;color:var(--am-ink4);opacity:0.25">·</td>`;
+                        if (!has) return `<td style="text-align:center;color:var(--arch-ink4);opacity:0.25">·</td>`;
                         const role = row.roles[r.name] || row.roles[r.parent] || "uses";
                         const col = toneColorForName(r.parent, r.is_flag);
                         return `<td style="text-align:center"><span class="mx-cell-mark"><i class="port-dot" style="background:${col}"></i>${esc(role)}</span></td>`;
@@ -946,7 +946,7 @@ function renderMicroarchDetails(container, report, insnReport, selectedInsnGraph
             ${report.cfg_blocks
               .map(
                 (b) =>
-                  `<span><strong style="color:var(--am-accent)">BB#${b.block_id}</strong> <span class="muted">${esc(b.start_address)} · ${esc(formatTerminator(b.terminator))}</span></span>`
+                  `<span><strong style="color:var(--arch-accent)">BB#${b.block_id}</strong> <span class="muted">${esc(b.start_address)} · ${esc(formatTerminator(b.terminator))}</span></span>`
               )
               .join("")}
           </div>

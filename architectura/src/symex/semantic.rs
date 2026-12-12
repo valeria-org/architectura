@@ -1770,15 +1770,19 @@ mod tests {
             .borrow_mut()
             .semantics
             .contains_key(&refusing.id));
-        assert!(crate::symex::semantic_ext::remembered(&refusing) == Some(false));
+        assert_eq!(
+            arena.expressions().shadow.borrow_mut().checked,
+            [(refusing, false)]
+        );
     }
 
-    /// A consumer operation is checked once per process, not once per arena.
+    /// Separate requests never inherit each other’s descriptor results.
     #[test]
-    fn a_consumer_check_is_remembered_across_arenas() {
+    fn a_consumer_check_is_local_to_each_arena() {
         let op = fixtures::consumer("consumer", "remembered_funnel");
         for _ in 0..2 {
             let mut arena = SemanticExprArena::default();
+            assert!(arena.expressions().shadow.borrow_mut().checked.is_empty());
             arena.registry_mut().register(op).unwrap();
             let x = arena.expressions_mut().named_symbol("x", 8).unwrap();
             let four = imm8(&mut arena, 4);
@@ -1790,7 +1794,10 @@ mod tests {
                 .borrow_mut()
                 .semantics
                 .contains_key(&op.id));
-            assert_eq!(crate::symex::semantic_ext::remembered(&op), Some(true));
+            assert_eq!(
+                arena.expressions().shadow.borrow_mut().checked,
+                [(op, true)]
+            );
         }
     }
 

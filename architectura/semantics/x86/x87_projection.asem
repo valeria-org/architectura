@@ -4,7 +4,7 @@ import "registers.asem";
 
 // The x87 forms in the *native projection* shape: programs for consumers that
 // lift x87 rows through `run_program_with_limits` and keep the stack as
-// TOP-relative virtual slots (Amethyst, ADR-1060). They are not a dispatch
+// TOP-relative virtual slots. They are not a dispatch
 // route. `archsem_x86::programs::program_for` stays `None` for every x87
 // mnemonic, because `x87_exact.rs` owns the default lift. A consumer finds
 // these programs by iced `Code` through `archsem_x86::x87_projection`.

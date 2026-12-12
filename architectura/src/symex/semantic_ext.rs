@@ -6,7 +6,7 @@
 //! projections then have exact values, the descriptor's known bits as facts, and take part in
 //! constraints, instead of being opaque. A built-in qualifies as it is (a test checks its
 //! contract); any other descriptor must also pass [`check_extension_contract`], whose result is
-//! remembered for the process. Other operations stay opaque (`ExprFactDb` still applies their
+//! remembered in this arena. Other operations stay opaque (`ExprFactDb` still applies their
 //! known-bits transfer).
 //!
 //! The mapping follows the registry: operations are appended to the bitwright registry as they
@@ -240,37 +240,24 @@ pub fn check_extension_contract(descriptor: &SemanticOpDescriptor) -> Result<(),
     Ok(())
 }
 
-/// Contract-check results by descriptor, for the whole process. The check is a deterministic
-/// function of the descriptor (plain data and plain functions), so remembering its result
-/// changes no answer; it keeps the check, milliseconds per operation, from running in every
-/// arena. Past `CHECK_MEMO_CAP` descriptors a result is not remembered.
-static CHECKED: Mutex<Vec<(SemanticOpDescriptor, bool)>> = Mutex::new(Vec::new());
+/// Bound the work retained for custom descriptors to the lifetime of this arena.
+/// A failed check is cached too. Built-ins are checked by the test suite.
 const CHECK_MEMO_CAP: usize = 1024;
 
-/// The remembered contract-check result for `d`, if any.
-#[cfg(test)]
-pub(crate) fn remembered(d: &SemanticOpDescriptor) -> Option<bool> {
-    let memo = CHECKED.lock().ok()?;
-    memo.iter().find(|(e, _)| e == d).map(|&(_, holds)| holds)
-}
-
-/// Whether `d` may be mapped: a built-in, or a descriptor that passes the contract check.
-fn contract_holds(d: &SemanticOpDescriptor) -> bool {
-    if is_builtin(d) {
-        return true;
+impl super::shadow::Shadow {
+    fn contract_holds(&mut self, d: &SemanticOpDescriptor) -> bool {
+        if is_builtin(d) {
+            return true;
+        }
+        if let Some(&(_, holds)) = self.checked.iter().find(|(e, _)| e == d) {
+            return holds;
+        }
+        let holds = check_extension_contract(d).is_ok();
+        if self.checked.len() < CHECK_MEMO_CAP {
+            self.checked.push((*d, holds));
+        }
+        holds
     }
-    if let Ok(memo) = CHECKED.lock()
-        && let Some(&(_, holds)) = memo.iter().find(|(e, _)| e == d)
-    {
-        return holds;
-    }
-    let holds = check_extension_contract(d).is_ok();
-    if let Ok(mut memo) = CHECKED.lock()
-        && memo.len() < CHECK_MEMO_CAP
-    {
-        memo.push((*d, holds));
-    }
-    holds
 }
 
 impl ExprArena {
@@ -325,7 +312,7 @@ impl ExprArena {
             .collect();
         candidates.sort_by_key(|d| d.id);
         candidates.dedup_by_key(|d| d.id);
-        candidates.retain(contract_holds);
+        candidates.retain(|d| sh.contract_holds(d));
         let room = bitwright::ext::MAX_OPS.saturating_sub(mapped.len());
         candidates.truncate(room);
         if !candidates.is_empty() {

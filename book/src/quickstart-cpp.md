@@ -99,7 +99,7 @@ int main() {
 
 ### Symbolic Execution in C++ (`ARCHSEM_SYMEX=ON` by default)
 
-Symbolic execution is enabled by default in both Cargo (`default = ["symex"]`) and CMake (`ARCHSEM_SYMEX=ON`; pass `-DARCHSEM_SYMEX=OFF` or `--no-default-features` to omit):
+The C wrapper keeps symbolic execution on by default in both Cargo and CMake. In 0.5 a standalone `archsem-capi` build with `--no-default-features` or `-DARCHSEM_SYMEX=OFF` excludes Bitwright. Build this target separately from verification tools that request `symex` in the same Cargo graph.
 
 ```cpp
 archsem::SymexOptions options;

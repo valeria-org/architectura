@@ -50,11 +50,10 @@ else()
     set(_archsem_shared "${_archsem_out}/libarchsem.so")
 endif()
 
-# Cargo tracks its own inputs, so always invoking it is cheap and never stale.
+# Select the C API feature explicitly in both modes, independently of Cargo defaults.
+set(_archsem_features --no-default-features)
 if(ARCHSEM_SYMEX)
-    set(_archsem_features)
-else()
-    set(_archsem_features --no-default-features)
+    list(APPEND _archsem_features --features symex)
 endif()
 
 set(_archsem_byproducts "${_archsem_static}" "${_archsem_shared}")
@@ -96,6 +95,10 @@ if(NOT ARCHSEM_SHARED)
     if(WIN32)
         target_link_libraries(archsem INTERFACE
             kernel32 advapi32 ntdll userenv ws2_32 bcrypt dbghelp)
+        # The Rust MSVC standard library uses WaitOnAddress and WakeByAddress*.
+        if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+            target_link_libraries(archsem INTERFACE synchronization)
+        endif()
     elseif(APPLE)
         target_link_libraries(archsem INTERFACE
             Threads::Threads "-framework CoreFoundation" iconv m)
@@ -114,6 +117,7 @@ if(ARCHSEM_BUILD_EXAMPLES)
     target_link_libraries(archsem-emulate PRIVATE archsem::archsem)
     add_executable(archsem-smoke tests/cpp/smoke.cpp)
     target_compile_definitions(archsem-smoke PRIVATE
+        ARCHSEM_EXPECT_SYMEX=$<BOOL:${ARCHSEM_SYMEX}>
         ARCHSEM_CIL_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/../architectura/tests/cil/fixtures/Features.dll")
     target_link_libraries(archsem-smoke PRIVATE archsem::archsem Threads::Threads)
 
