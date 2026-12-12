@@ -55,4 +55,4 @@ Architectura adopts the Remill/Anvill split between instruction semantics and pr
 
 ## License
 
-Architectura is open-source software licensed under the **MIT License** (`Copyright (c) 2026 valeria-org`). Every workspace crate and dependency—including `bitwright`—is MIT-licensed (with `evm-disassembler` dual-licensed under `MIT OR Apache-2.0`).
+Architectura and its workspace crates are available under the [MIT License](https://github.com/valeria-org/architectura/blob/main/LICENSE). Dependencies retain their own licenses and notices.

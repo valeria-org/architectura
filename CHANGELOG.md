@@ -76,7 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **MIT-licensed `bitwright` (`0.32.36`) & default-on `symex`:** Upgraded `bitwright` to `0.32.36` (MIT) and enabled bounded symbolic and concolic execution (`symex`) by default in both `architectura` and `archsem-capi` (`ARCHSEM_SYMEX=ON` in CMake). Every workspace crate and dependency is now MIT-licensed (`evm-disassembler` dual-licensed under `MIT OR Apache-2.0`).
+- Upgraded `bitwright` to the MIT-licensed `0.32.36` release and enabled bounded symbolic and concolic execution (`symex`) by default in both `architectura` and `archsem-capi` (`ARCHSEM_SYMEX=ON` in CMake).
 - **MSRV `1.100`:** Updated workspace Minimum Supported Rust Version to `1.100` to match `bitwright 0.32.36`.
 - **`architectura-lang` structured AST emitter:** Refactored generated Rust semantics rendering to construct structured `syn`/`quote` syntax trees formatted via `prettyplease`.
 

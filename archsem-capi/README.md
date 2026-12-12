@@ -347,6 +347,5 @@ releases: treat an unknown kind as unknown, not as an error.
 
 ## Licensing
 
-Licensed under the MIT License. All workspace crates and dependencies—including
-[`bitwright`](https://crates.io/crates/bitwright)—are MIT-licensed (with `evm-disassembler`
-dual-licensed under `MIT OR Apache-2.0`).
+The C API and C++ bindings are available under the [MIT License](../LICENSE).
+Dependencies retain their own licenses and notices.
