@@ -20,6 +20,8 @@ pub enum Generation {
     M2,
     M3,
     M4,
+    /// M5 Pro AMX value behavior. Unmeasured operations inherit the M4 model.
+    M5,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {

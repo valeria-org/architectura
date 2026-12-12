@@ -104,7 +104,8 @@ template multiply_array(bits: width, source_bits: width, groups: width, span: wi
                 let sum = snapshot(acc) : bits<bits>;
                 let a = vec_extract(first_source[g], add(mul(lane, div(bits, source_bits)), part)) : bits<source_bits>;
                 static if indexed {
-                    let position = const add(mul(div(lane, div(128, bits)), div(128, source_bits)), add(mul(operand_lane(add(1, first_count)), div(bits, source_bits)), part)) : bits<16>;
+                    // Broadcast one indexed source element in each 128-bit segment to all member rows.
+                    let position = const add(mul(div(lane, div(128, bits)), div(128, source_bits)), operand_lane(add(1, first_count))) : bits<16>;
                     expand storage_element(second_source[g], position, source_bits, 4) -> (b);
                 } else {
                     let b = vec_extract(second_source[g], add(mul(lane, div(bits, source_bits)), part)) : bits<source_bits>;

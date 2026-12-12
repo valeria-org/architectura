@@ -2240,7 +2240,8 @@ archsem_status archsem_machine_bind_arm64_bit_permute(archsem_machine *machine,
  * Both arguments accept 0 or 1. */
 archsem_status archsem_machine_bind_arm64_chkfeat(archsem_machine *machine,
     uint8_t implemented, uint8_t gcs_enabled, archsem_error **error);
-/* Select M1/M2/M3/M4 AMX value behavior (generation 1..4). SET enables AMX.
+/* Select M1 through M5 AMX value behavior (generation 1..5). SET enables AMX.
+ * M5 GENLUT modes 0..6 preserve the register file. Modes 7..15 perform lookups.
  * Its X/Y/Z state is available through the amx_x/amx_y/amx_z register banks.
  * Memory uses this machine's byte image; opaque handlers take priority. */
 archsem_status archsem_machine_bind_apple_amx(archsem_machine *machine, uint32_t generation,

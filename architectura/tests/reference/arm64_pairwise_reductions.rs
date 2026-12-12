@@ -2,8 +2,8 @@
 //! across-vector reductions.
 //!
 //! The integer expectations are computed directly from signed/unsigned lane
-//! values.  The deliberately small FP environment implements only binary32
-//! add/min/max behavior needed here, independently of the semantic programs.
+//! values. The binary32 add/min/max oracle is independent of the semantic
+//! programs. Scalar FADDP also checks binary16 and binary64 hardware witnesses.
 
 use architectura::arm64::{profile_of, programs, regmap, A64, ARM64_MANIFEST};
 use architectura::reference::{
@@ -100,6 +100,18 @@ impl FloatingPointEnvironment for PairwiseEnvironment {
         request: &FloatingPointRequest,
     ) -> Result<BitVector, EnvironmentError> {
         self.fp_calls.push(request.clone());
+        if matches!(
+            request,
+            FloatingPointRequest::Binary {
+                op: FpOp::Add,
+                bits: 16 | 64,
+                ..
+            }
+        ) {
+            let fpcr = self.concrete.read_register(regmap::REG_FPCR)?.low_u64() as u32;
+            return architectura::reference::aarch64::evaluate_fp(request, fpcr)
+                .map(|(bits, _)| bits);
+        }
         let FloatingPointRequest::Binary {
             op,
             left,
@@ -233,7 +245,7 @@ fn packed(register_bits: u16, element_bits: u16, elements: &[u64]) -> BitVector 
 
 fn execute(
     environment: &mut PairwiseEnvironment,
-    instruction: &VectorInsn,
+    instruction: &impl InsnView,
     mnemonic: &'static str,
 ) {
     arm64_fp_state::initialize(&mut environment.concrete);
@@ -357,14 +369,14 @@ fn scalar_addp_reduces_the_two_source_d_lanes() {
         .unwrap();
     execute(&mut environment, &instruction, "ADDP");
     assert_eq!(
-        environment.concrete.register(destination),
-        Some(&BitVector::from_u64(1, 64).unwrap()),
+        environment.concrete.register(vector(11, 128)),
+        Some(&BitVector::from_u64(1, 128).unwrap()),
         "scalar ADDP adds lanes modulo 64 bits"
     );
 }
 
 #[test]
-fn fp_pairwise_selects_scalar_or_vector_form_and_preserves_nan_family() {
+fn fp_vector_pairwise_preserves_nan_family() {
     let vector_destination = vector(4, 128);
     let left = vector(5, 128);
     let right = vector(6, 128);
@@ -440,35 +452,48 @@ fn fp_pairwise_selects_scalar_or_vector_form_and_preserves_nan_family() {
         ))
     );
     assert!(max_number.fp_calls.is_empty());
+}
 
-    let scalar_destination = vector(7, 32);
-    let scalar_source = vector(8, 128);
-    let scalar_instruction = VectorInsn {
-        operands: vec![
-            OperandView::Register(scalar_destination),
-            OperandView::Register(scalar_source),
-        ],
-        shape: (32, 2),
-    };
-    let mut scalar = PairwiseEnvironment::default();
-    scalar
-        .concrete
-        .set_register(
-            scalar_source,
-            packed(
-                128,
-                32,
-                &[u64::from(1.5f32.to_bits()), u64::from(2.25f32.to_bits())],
-            ),
-        )
-        .unwrap();
-    execute(&mut scalar, &scalar_instruction, "FADDP");
-    assert_eq!(
-        scalar.concrete.register(scalar_destination),
-        Some(&BitVector::from_u64(u64::from(3.75f32.to_bits()), 32).unwrap())
-    );
-    assert_eq!(scalar.fp_calls.len(), 1);
-    assert_eq!(scalar.opaque_calls, ["aarch64.faddp.scalar.effects"]);
+#[test]
+fn decoded_scalar_faddp_clears_the_rest_of_q_with_nep_off_and_on() {
+    // Each M5 Pro witness adds 1.5 + 2.25. Distinct dirty bits distinguish
+    // zero-extension from merging with either the source or old destination.
+    for (word, lo, hi, sum) in [
+        (0x5e30_d820_u32, 0x3333_3333_4080_3e00, 0x4444, 0x4380),
+        (0x7e30_d820, 0x4010_0000_3fc0_0000, 0x4444, 0x4070_0000),
+        (
+            0x7e70_d820,
+            0x3ff8_0000_0000_0000,
+            0x4002_0000_0000_0000,
+            0x400e_0000_0000_0000,
+        ),
+    ] {
+        let bytes = word.to_le_bytes();
+        let native = farm64::Decoder::new(&bytes, 0x1000, farm64::DecoderOptions::NONE).decode();
+        let instruction = architectura::arm64::decode::FarmInsn::try_from(native).unwrap();
+        for fpcr in [0, 1 << 2] {
+            let mut env = PairwiseEnvironment::default();
+            for (reg, value) in [
+                (regmap::REG_FPCR, BitVector::from_u64(fpcr, 32).unwrap()),
+                (vector(0, 128), packed(128, 64, &[u64::MAX; 2])),
+                (vector(1, 128), packed(128, 64, &[lo, hi])),
+                (vector(1, 64), BitVector::from_u64(lo, 64).unwrap()),
+                (
+                    vector(1, 32),
+                    BitVector::from_u64(u64::from(lo as u32), 32).unwrap(),
+                ),
+            ] {
+                env.concrete.set_register(reg, value).unwrap();
+            }
+            execute(&mut env, &instruction, "FADDP");
+            assert_eq!(
+                env.concrete.register(vector(0, 128)),
+                Some(&packed(128, 64, &[sum, 0]))
+            );
+            assert_eq!(env.fp_calls.len(), 1);
+            assert_eq!(env.opaque_calls, ["aarch64.faddp.scalar.effects"]);
+        }
+    }
 }
 
 #[test]

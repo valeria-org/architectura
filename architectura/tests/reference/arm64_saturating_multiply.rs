@@ -409,8 +409,8 @@ fn rounding_high_mac_uses_combined_accumulator_and_boundary_index() {
         ],
     );
     assert_eq!(
-        environment.register(scalar_destination),
-        Some(&BitVector::from_u64(expected, 32).unwrap())
+        environment.register(simd(6, 128)),
+        Some(&BitVector::from_u64(expected, 128).unwrap())
     );
     assert_eq!(fpsr(&environment), 1 << 27);
 }
@@ -498,8 +498,8 @@ fn multiply_long_observes_both_saturation_points_across_low_high_and_indexed_for
         ],
     );
     assert_eq!(
-        environment.register(dst64),
-        Some(&BitVector::from_u64(expected, 64).unwrap())
+        environment.register(simd(12, 128)),
+        Some(&BitVector::from_u64(expected, 128).unwrap())
     );
     assert_eq!(fpsr(&environment), 1 << 27);
 
@@ -524,8 +524,8 @@ fn multiply_long_observes_both_saturation_points_across_low_high_and_indexed_for
             ],
         );
         assert_eq!(
-            environment.register(dst64),
-            Some(&BitVector::from_u64(expected, 64).unwrap()),
+            environment.register(simd(12, 128)),
+            Some(&BitVector::from_u64(expected, 128).unwrap()),
             "scalar indexed {mnemonic}"
         );
         assert_eq!(fpsr(&environment), 1 << 27);

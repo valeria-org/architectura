@@ -213,8 +213,19 @@ fragment load_pair_plain(element_bits: const, signed: const) {
         let val1 = snapshot(data1) : bits<element_bits>;
         let val2 = snapshot(data2) : bits<element_bits>;
     }
-    write operand 0 <- val1;
-    write operand 1 <- val2;
+    static if operand_register_in_range(0, V0, 32) {
+        // The narrow SIMD forms define both complete V destinations.
+        static if operand_width(0) >= 128 {
+            write operand 0 <- data1;
+            write operand 1 <- data2;
+        } else {
+            write decoded operand 0 <- data1 : bits<element_bits> parent bits<128> zero_extend;
+            write decoded operand 1 <- data2 : bits<element_bits> parent bits<128> zero_extend;
+        }
+    } else {
+        write operand 0 <- val1;
+        write operand 1 <- val2;
+    }
     expand pair_writeback(transfer, updated) -> ();
 }
 

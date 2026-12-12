@@ -73,7 +73,7 @@ fn immediate(value: u64, bits: u16) -> OperandView {
     )
 }
 
-fn execute(insn: &FmovInsn, registers: &[(RegisterDesc, BitVector)]) -> ConcreteEnvironment {
+fn execute(insn: &impl InsnView, registers: &[(RegisterDesc, BitVector)]) -> ConcreteEnvironment {
     let mut environment = ConcreteEnvironment::new();
     for (register, value) in registers {
         environment
@@ -111,6 +111,40 @@ fn execute(insn: &FmovInsn, registers: &[(RegisterDesc, BitVector)]) -> Concrete
 }
 
 #[test]
+fn decoded_scalar_writes_clear_the_rest_of_q_and_lane_insert_keeps_low_d() {
+    let old_low = 0xaaaa_aaaa_aaaa_aaaa;
+    let source = 0xdead_beef_1234_5678;
+    let registers = [
+        (
+            vector(0, 128),
+            BitVector::from_limbs(128, &[old_low, u64::MAX]).unwrap(),
+        ),
+        (vector(1, 16), BitVector::from_u64(0x5678, 16).unwrap()),
+        (vector(1, 32), BitVector::from_u64(0x1234_5678, 32).unwrap()),
+        (vector(1, 64), BitVector::from_u64(source, 64).unwrap()),
+        (gpr(1, 64), BitVector::from_u64(source, 64).unwrap()),
+    ];
+    for (word, expected) in [
+        (0x1ee0_4020_u32, [0x5678, 0]),   // FMOV H0, H1
+        (0x1e20_4020, [0x1234_5678, 0]),  // FMOV S0, S1
+        (0x1e60_4020, [source, 0]),       // FMOV D0, D1
+        (0x1e2e_1000, [0x3f80_0000, 0]),  // FMOV S0, #1.0
+        (0x9e67_0020, [source, 0]),       // FMOV D0, X1
+        (0x9eaf_0020, [old_low, source]), // FMOV V0.D[1], X1
+    ] {
+        let bytes = word.to_le_bytes();
+        let native = farm64::Decoder::new(&bytes, 0x1000, farm64::DecoderOptions::NONE).decode();
+        let insn = architectura::arm64::decode::FarmInsn::try_from(native).unwrap();
+        let environment = execute(&insn, &registers);
+        assert_eq!(
+            environment.register(vector(0, 128)).unwrap().limbs(),
+            expected,
+            "FMOV {word:08x}",
+        );
+    }
+}
+
+#[test]
 fn scalar_and_vector_immediates_preserve_exact_ieee_payloads() {
     let scalar_destination = vector(2, 64);
     let scalar = FmovInsn {
@@ -124,8 +158,8 @@ fn scalar_and_vector_immediates_preserve_exact_ieee_payloads() {
     };
     let environment = execute(&scalar, &[]);
     assert_eq!(
-        environment.register(scalar_destination),
-        Some(&BitVector::from_u64(0x3ff8_0000_0000_0000, 64).unwrap())
+        environment.register(vector(2, 128)),
+        Some(&BitVector::from_u64(0x3ff8_0000_0000_0000, 128).unwrap())
     );
 
     let vector_destination = vector(0, 128);

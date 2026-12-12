@@ -1,4 +1,5 @@
 //! Explicit M1–M4 value model derived from corsix/amx hardware research.
+//! The M5 profile adds GENLUT index-generation behavior observed on an M5 Pro.
 //! Ported from <https://github.com/corsix/amx>, Copyright (c) 2022 Peter Cawley.
 //! The upstream MIT notice is retained in LICENSE-MIT-amx beside this module.
 //! All storage is bytes; numerical kernels use integer-only IEEE helpers.
@@ -42,6 +43,7 @@ fn version(g: Generation) -> u8 {
         Generation::M2 => 2,
         Generation::M3 => 3,
         Generation::M4 => 4,
+        Generation::M5 => 5,
     }
 }
 fn bit(v: u64, n: u32) -> bool {
@@ -748,6 +750,11 @@ impl State {
     }
     fn lookup(&mut self, g: Generation, v: u64) {
         let mode = (v >> 53 & 15) as usize;
+        // On M5 Pro, all seven generation selectors preserve the complete X/Y/Z
+        // register file. The nine indexed lookup selectors still write results.
+        if g == Generation::M5 && mode <= 6 {
+            return;
+        }
         let (ibits, ebits) = match mode {
             0 | 3 | 5 => (4, 32),
             1 | 4 | 6 => (5, 16),
@@ -1039,6 +1046,47 @@ mod tests {
         }
     }
     #[test]
+    fn m5_genlut_preserves_index_generation_destinations_and_performs_lookups() {
+        let word = 0x0020_12c0;
+        let Some(super::super::Operation::Amx(op)) = super::super::Operation::decode(word) else {
+            panic!("GENLUT must decode");
+        };
+        let base = (1_u64 << 59) | (3 << 60) | (2 << 20); // X0 source, Y3 table, X2 output
+        let mut initial = State {
+            enabled: true,
+            ..State::default()
+        };
+        initial.x[2] = [0x5a; 64];
+        for mode in 0..=6 {
+            for generation in [Generation::M4, Generation::M5] {
+                let mut actual = initial.clone();
+                actual
+                    .execute(generation, op, base | (mode << 53), &mut NoMemory)
+                    .unwrap();
+                let mut expected = initial.clone();
+                if generation == Generation::M4 {
+                    // All table entries equal the key. The generated index is the maximum.
+                    let (length, byte) = match mode {
+                        1 | 4 | 6 => (20, 0xff),
+                        2 => (4, 0x77),
+                        _ => (8, 0xff),
+                    };
+                    expected.x[2] = [0; 64];
+                    expected.x[2][..length].fill(byte);
+                }
+                assert_eq!(actual, expected, "{generation:?} mode {mode}");
+            }
+        }
+        initial.y[3] = [0x86; 64];
+        let mut expected = initial.clone();
+        expected.x[2] = initial.y[3];
+        initial
+            .execute(Generation::M5, op, base | (11 << 53), &mut NoMemory)
+            .unwrap();
+        assert_eq!(initial, expected);
+    }
+
+    #[test]
     fn extract_mixed_float_mode_copies_halfwords_on_m1() {
         for generation in [Generation::M1, Generation::M2] {
             for opcode in [8, 9] {
@@ -1081,6 +1129,84 @@ mod tests {
     }
 
     #[test]
+    fn floating_arithmetic_defaults_nans_and_raw_copies_preserve_the_payload() {
+        for (fma, bytes, payload, default_nan, one) in [
+            (15, 2, 0xfd15, 0x7e00, 0x3c00),
+            (12, 4, 0xff80_0115, 0x7fc0_0000, 0x3f80_0000),
+            (
+                10,
+                8,
+                0xfff0_0000_0000_0115,
+                0x7ff8_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+            ),
+        ] {
+            let sign = 1u64 << (bytes * 8 - 1);
+            for (opcode, skip, expected) in [
+                (fma, 0u64, default_nan),
+                (fma + 1, 0, default_nan),
+                (fma, 1, default_nan),
+                (fma, 2, default_nan),
+                (fma, 3, payload),
+                (fma + 1, 3, payload ^ sign),
+            ] {
+                let mut state = State {
+                    enabled: true,
+                    ..State::default()
+                };
+                write(&mut state.x[0], 0, bytes, payload);
+                write(&mut state.y[0], 0, bytes, one);
+                state
+                    .execute(
+                        Generation::M1,
+                        opcode,
+                        (1 << 63) | (skip << 27),
+                        &mut NoMemory,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    read(&state.z[0], 0, bytes),
+                    expected,
+                    "opcode {opcode}, mode {skip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_float_narrowing_defaults_nan_and_m1_copies_raw_halfwords() {
+        for (generation, expected) in [(Generation::M1, 0x4242), (Generation::M2, 0x7e00)] {
+            let mut state = State {
+                enabled: true,
+                ..State::default()
+            };
+            write(&mut state.z[0], 0, 4, 0xffc1_4242);
+            let control = (1 << 63) | (1 << 26) | (9 << 11);
+            state
+                .execute(generation, 8, control, &mut NoMemory)
+                .unwrap();
+            assert_eq!(read(&state.x[0], 0, 2), expected);
+        }
+    }
+
+    #[test]
+    fn vecfp_minimum_and_matfp_fused_arithmetic_return_default_nan() {
+        let fp32 = 4 << 42;
+        for (opcode, control) in [(19, fp32 | (5 << 47)), (21, fp32)] {
+            let mut state = State {
+                enabled: true,
+                ..State::default()
+            };
+            write(&mut state.x[0], 0, 4, 0xffc0_1122);
+            write(&mut state.y[0], 0, 4, 0x3f80_0000);
+            state
+                .execute(Generation::M2, opcode, control, &mut NoMemory)
+                .unwrap();
+            assert_eq!(read(&state.z[0], 0, 4), 0x7fc0_0000);
+        }
+    }
+
+    #[test]
     fn subtract_mixed_float_modes_negate_widened_nan_before_alu() {
         for (alu_mode, half_flag, from_y) in [(3u64, 1u64 << 61, false), (5, 1 << 60, true)] {
             for (opcode, operand) in [(13, (1 << 63) | half_flag), (16, 1 << 62)] {
@@ -1093,7 +1219,7 @@ mod tests {
                 } else {
                     &mut state.x[0]
                 };
-                row[..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+                row[..2].copy_from_slice(&0xfe15u16.to_le_bytes());
                 state
                     .execute(
                         Generation::M1,

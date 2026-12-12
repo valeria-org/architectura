@@ -46,6 +46,35 @@ impl ExprFacts {
     }
 }
 
+// This query covers bitwright's scalar widths. Retain its native facts per
+// arena slot and materialize the wider public representation at API boundaries.
+#[derive(Clone, Copy, Debug)]
+struct CachedFacts {
+    known: bitwright::KnownBits,
+    unsigned_range: Option<bitwright::URange>,
+    contains_choice: bool,
+    may_be_invalid: bool,
+}
+
+impl CachedFacts {
+    fn public_known(&self) -> KnownBits {
+        crate::symex::semantic_ext::to_arch_known(&self.known).unwrap_or_else(|| {
+            KnownBits::unknown(self.known.width().bits()).expect("expression widths are validated")
+        })
+    }
+
+    fn public(&self) -> ExprFacts {
+        ExprFacts {
+            known: self.public_known(),
+            unsigned_range: self.unsigned_range.as_ref().and_then(|u| {
+                UnsignedRange::from_limbs(self.known.width().bits(), u.lo().limbs(), u.hi().limbs())
+            }),
+            contains_choice: self.contains_choice,
+            may_be_invalid: self.may_be_invalid,
+        }
+    }
+}
+
 /// Resource rejected by a bounded expression-fact query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -93,7 +122,7 @@ impl From<ExprError> for ExprFactError {
 /// Query-local fact cache for an append-only [`ExprArena`].
 #[derive(Clone, Debug)]
 pub struct ExprFactDb {
-    cache: Vec<Option<ExprFacts>>,
+    cache: Vec<Option<CachedFacts>>,
     node_budget: usize,
     work_budget: usize,
     semantic_generation: Option<u64>,
@@ -165,7 +194,7 @@ impl ExprFactDb {
             self.semantic_generation = Some(semantic_generation);
         }
         if let Some(facts) = cached(&self.cache, root) {
-            return Ok(facts);
+            return Ok(facts.public());
         }
         let bits = arena.bits(root)?;
         if bits > bitwright::Width::MAX_BITS {
@@ -248,9 +277,11 @@ impl ExprFactDb {
             }
         }
 
-        cached(&self.cache, root).ok_or(ExprFactError::Expression(ExprError::InvalidExpr {
-            id: root,
-        }))
+        cached(&self.cache, root)
+            .map(CachedFacts::public)
+            .ok_or(ExprFactError::Expression(ExprError::InvalidExpr {
+                id: root,
+            }))
     }
 }
 
@@ -277,14 +308,13 @@ fn transfer<F>(
     arena: &ExprArena,
     id: ExprId,
     view: ExprView<'_>,
-    cache: &[Option<ExprFacts>],
+    cache: &[Option<CachedFacts>],
     semantic_transfer: &mut F,
-) -> Result<ExprFacts, ExprFactError>
+) -> Result<CachedFacts, ExprFactError>
 where
     F: FnMut(SemanticOpId, u16, u16, &[KnownBits]) -> Option<KnownBits>,
 {
     let bits = arena.bits(id)?;
-    let unknown = || KnownBits::unknown(bits).expect("expression widths are validated");
     let meaning = arena.meaning(id)?;
     let mut sh = arena.shadow.borrow_mut();
     let lift = |e: bitwright::Error| {
@@ -304,7 +334,8 @@ where
     // The value's facts hold wherever it is defined; a node never defined has no value to
     // describe.
     let (known, unsigned_range) = if never {
-        (unknown(), None)
+        let width = bitwright::Width::new(bits).expect("facts were requested at a scalar width");
+        (bitwright::KnownBits::unknown(width), None)
     } else {
         let value = meaning
             .value
@@ -319,7 +350,7 @@ where
             && !sh.semantics.contains_key(&op)
             && let Some(known_args) = args
                 .iter()
-                .map(|&a| cached(cache, a).map(|c| c.known))
+                .map(|&a| cached(cache, a).map(CachedFacts::public_known))
                 .collect::<Option<SmallVec<[KnownBits; 4]>>>()
             && let Some(kb) = semantic_transfer(op, bits, output, &known_args)
             && kb.width() == bits
@@ -328,14 +359,9 @@ where
         {
             f = met;
         }
-        let known = crate::symex::semantic_ext::to_arch_known(&f.known()).unwrap_or_else(unknown);
-        let u = f.urange();
-        (
-            known,
-            UnsignedRange::from_limbs(bits, u.lo().limbs(), u.hi().limbs()),
-        )
+        (f.known(), Some(f.urange()))
     };
-    Ok(ExprFacts {
+    Ok(CachedFacts {
         known,
         unsigned_range,
         contains_choice: arena.contains_choice(id)?,
@@ -343,8 +369,8 @@ where
     })
 }
 
-fn cached(cache: &[Option<ExprFacts>], id: ExprId) -> Option<ExprFacts> {
-    cache.get(id.index()).copied().flatten()
+fn cached(cache: &[Option<CachedFacts>], id: ExprId) -> Option<&CachedFacts> {
+    cache.get(id.index())?.as_ref()
 }
 
 #[cfg(test)]
@@ -353,6 +379,11 @@ mod tests {
 
     use super::{ExprFactDb, ExprFactError, ExprFactResource};
     use crate::symex::ExprArena;
+
+    #[test]
+    fn scalar_cache_slots_fit_four_512_bit_masks_and_metadata() {
+        assert!(size_of::<Option<super::CachedFacts>>() <= 4 * (512 / 8) + 64);
+    }
 
     #[test]
     fn derives_wide_bitwise_facts_without_allocating_per_bit() {
@@ -390,8 +421,17 @@ mod tests {
         let x = arena.named_symbol("x", 32).unwrap();
         let y = arena.named_symbol("y", 32).unwrap();
         let division = arena.binary(BinOp::UDiv, x, y).unwrap();
-        let facts = ExprFactDb::default().facts(&arena, division).unwrap();
+        let mut db = ExprFactDb::default();
+        let facts = db.facts(&arena, division).unwrap();
         assert!(facts.may_be_invalid);
+
+        let zero = arena.imm(0, 32).unwrap();
+        let never = arena.binary(BinOp::UDiv, x, zero).unwrap();
+        let facts = db.facts(&arena, never).unwrap();
+        assert!(facts.may_be_invalid);
+        assert_eq!(facts.known, super::KnownBits::unknown(32).unwrap());
+        assert_eq!(facts.unsigned_range, None);
+        assert_eq!(db.facts(&arena, never).unwrap(), facts);
     }
 
     #[test]

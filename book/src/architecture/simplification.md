@@ -12,9 +12,9 @@ All scratch state, known-bits facts, and telemetry live in a caller-owned `Simpl
 
 ## Known-Bits & Range Analysis (`architectura::simplify::analysis`)
 
-`analyze_known_bits` computes forward dataflow facts for 1–512-bit integer values using `architectura::core::known_bits`:
+`analyze_known_bits` computes forward dataflow facts for integer values from 1 to 2048 bits. This covers the full AArch64 Z register that can appear in the lift of a scalar FP or AdvSIMD write.
 
-- **`KnownBits`:** Separate `known_zero` and `known_one` bitmasks (`1..=512` bits).
+- **`KnownBits`** stores separate known-zero and known-one masks through 2048 bits. The C bit-effects API returns up to 32 little-endian 64-bit limbs per mask.
 - **`UnsignedRange` & `SmallUnsignedRange`:** Exact modular interval tracking for comparison proving (`prove_known_bits_compare`, `prove_known_bits_signed_greater`, `prove_unsigned_range_compare`).
 - **Shared Production Evaluator:** Constant folding and known-bit transfer share `architectura::core::bitvec` with `architectura::ir` and `architectura::symex`, guaranteeing identical 1–512-bit modular arithmetic, sign/zero extensions, and explicit invalid partial-operation tracking (division by zero, `INT_MIN / -1`, shift count `>= width`, out-of-bounds lanes).
 

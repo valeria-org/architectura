@@ -2633,6 +2633,26 @@ mod farm64_tests {
     }
 
     #[test]
+    fn zero_memory_indices_are_constants_in_tile_and_scalar_lifts() {
+        for (word, base) in [
+            (0xe01f_0207, 16), // LD1B {ZA0H.B[W12,7]}, P0/Z, [X16]
+            (0xf87f_7820, 1),  // LDR X0, [X1, XZR, LSL #3]
+            (0xf87f_5820, 1),  // LDR X0, [X1, WZR, UXTW #3]
+        ] {
+            let (_, fragment) = lift_word_ir(word);
+            assert!(fragment.nodes.iter().any(|node| matches!(
+                node, Node::ReadReg { reg, .. } if reg.id == regmap::gpr(base, 64).id
+            )));
+            assert!(
+                !fragment.nodes.iter().any(|node| matches!(
+                    node, Node::ReadReg { reg, .. } if reg.id == regmap::gpr(regmap::XZR, 64).id
+                )),
+                "{word:#010x} must materialize the zero index"
+            );
+        }
+    }
+
+    #[test]
     fn memory_index_extension_precedes_scaling() {
         for (word, expected_kind) in [
             (
@@ -3274,13 +3294,12 @@ mod farm64_tests {
     fn decode_and_lift_all_fmov_data_shapes() {
         // LLVM MC 21 encodings spanning scalar, immediate, GP↔FP, lane, and
         // AdvSIMD-immediate forms. Every one must select the compositional FMOV
-        // program while retaining the destination's exact architectural width;
-        // a W destination is written as its zero-extended X parent.
+        // program. A scalar SIMD write replaces Q. A W write replaces X.
         for (word, destination_bits) in [
-            (0x1E20_4020, 32),  // FMOV S0, S1
-            (0x1E6F_1002, 64),  // FMOV D2, #1.5
+            (0x1E20_4020, 128), // FMOV S0, S1
+            (0x1E6F_1002, 128), // FMOV D2, #1.5
             (0x1E26_0083, 64),  // FMOV W3, S4: the W write is the X3 write
-            (0x9E67_00C5, 64),  // FMOV D5, X6
+            (0x9E67_00C5, 128), // FMOV D5, X6
             (0x9EAE_0107, 64),  // FMOV X7, V8.D[1]
             (0x9EAF_0149, 128), // FMOV V9.D[1], X10
             (0x4F03_F700, 128), // FMOV V0.4S, #1.5

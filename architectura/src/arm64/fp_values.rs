@@ -599,12 +599,10 @@ fn operation_with(
         };
         return (result, status | u32::from(invalid));
     }
+    let denormal_input =
+        fpcr & 3 == 2 && (f.bits != 16 || bf) && raw.iter().any(|&r| subnormal(r, f));
     if matches!(selector, 4..=7) {
-        if fpcr & 2 != 0
-            && fpcr & 1 == 0
-            && (f.bits != 16 || bf)
-            && raw.iter().any(|&r| subnormal(r, f))
-        {
+        if denormal_input {
             status |= 128;
         }
         let maximum = selector == 4 || selector == 6;
@@ -655,6 +653,10 @@ fn operation_with(
         };
     if invalid {
         return (f.nan(fpcr & 2 != 0), status | 1);
+    }
+    // FPProcessDenorms also runs for valid operations that return infinity.
+    if denormal_input {
+        status |= 128;
     }
     let (mut sum, same_zero, sign_zero) = if product {
         if x.infinity || y.infinity {
@@ -708,13 +710,6 @@ fn operation_with(
         fpcr & (1 << 24) != 0
     };
     let (value, flags) = rounded_with(sum, f, fpcr, flush, odd, away);
-    if fpcr & 2 != 0
-        && fpcr & 1 == 0
-        && (f.bits != 16 || bf)
-        && raw.iter().any(|&r| subnormal(r, f))
-    {
-        status |= 128;
-    }
     (value, status | flags)
 }
 /// `aarch64.fp.half.dot`: fused two-way FP16 products, rounded to FP32 once.
@@ -1114,6 +1109,10 @@ pub fn ieee_binary(
         return Some(operation(2, f, false, fpcr, 0, a, b, false));
     }
     if op == O::Div {
+        // FPDiv skips FPProcessDenorms when the divisor is zero.
+        if !y.zero() && bits != 16 && fpcr & 3 == 2 && (subnormal(a, f) || subnormal(b, f)) {
+            status |= 128;
+        }
         if x.infinity && y.infinity || x.zero() && y.zero() {
             return Some((f.nan(fpcr & 2 != 0), status | 1));
         }
@@ -1136,9 +1135,6 @@ pub fn ieee_binary(
             magnitude: Magnitude::scaled(mantissa, x.quantum - y.quantum - scale),
         };
         let (value, flags) = rounded_with(sum, f, fpcr, flush_output(f, fpcr), odd, away);
-        if bits != 16 && fpcr & 3 == 2 && (subnormal(a, f) || subnormal(b, f)) {
-            status |= 128;
-        }
         return Some((value, status | flags));
     }
     if op == O::Rem {
@@ -1424,9 +1420,7 @@ pub fn ieee_to_fixed(
     } else {
         value as u64
     } & mask;
-    if from != 16 && fpcr & 3 == 2 && subnormal(raw, f) {
-        status |= 128;
-    }
+    // FPToFixed suppresses input-denormal exceptions in alternative FP mode.
     Some((result, status | if inexact { 16 } else { 0 }))
 }
 pub fn ieee_from_integer(
@@ -1548,17 +1542,11 @@ pub fn ieee_compare(
     Some((u64::from(value), status))
 }
 pub fn ieee_sign(bits: u16, fpcr: u32, negate: bool, raw: u64) -> Option<(u64, u32)> {
-    let fpcr = fpcr & !(1 << 26);
     let f = ieee_format(bits)?;
-    if fpcr & 2 != 0 {
-        let mut ignored = 0;
-        let n = unpack(raw, f, fpcr, false, &mut ignored);
-        if n.nan {
-            return Some((raw, 0));
-        }
-        if n.zero() {
-            return Some((if negate && !n.negative { f.sign() } else { 0 }, 0));
-        }
+    // FPAbs and FPNeg inspect the classification only to preserve a NaN in
+    // AH mode. Even a subnormal classified as zero under FIZ keeps its bits.
+    if fpcr & 2 != 0 && decode(raw, f).nan {
+        return Some((raw, 0));
     }
     Some((
         if negate {
@@ -1571,7 +1559,10 @@ pub fn ieee_sign(bits: u16, fpcr: u32, negate: bool, raw: u64) -> Option<(u64, u
 }
 pub(crate) fn vendor_alu(mode: u8, bits: u16, bf: bool, mut x: u64, y: u64, z: u64) -> u64 {
     let f = vendor_format(bits, bf);
-    let fpcr = if bf { 1 << 25 } else { 0 };
+    // The AMX arithmetic datapath returns a default NaN. The upstream
+    // M1–M4 oracle sets FPCR.DN on its scalar reference instructions.
+    // https://github.com/corsix/amx/blob/483714bb051da088d08a66724b22dd08a5db3c99/test.c#L152-L157
+    let fpcr = 1 << 25;
     match mode {
         0 | 1 => {
             if mode == 1 {
@@ -1605,16 +1596,7 @@ pub(crate) fn vendor_convert(raw: u64, from: u16, to: u16, from_bf: bool, to_bf:
     let output = vendor_format(to, to_bf);
     let n = decode(raw, input);
     if n.nan {
-        if from_bf || to_bf {
-            return output.nan(false);
-        }
-        let payload = raw & ((1 << input.fraction) - 1);
-        let payload = if output.fraction > input.fraction {
-            payload << (output.fraction - input.fraction)
-        } else {
-            payload >> (input.fraction - output.fraction)
-        };
-        return output.infinity(n.negative) | payload | 1 << (output.fraction - 1);
+        return output.nan(false);
     }
     if n.infinity {
         return output.infinity(n.negative);
@@ -1690,6 +1672,52 @@ mod tests {
         }
         assert_eq!(count, 1440);
     }
+    #[test]
+    fn alternative_fp_sign_operations_keep_subnormal_payloads() {
+        for (bits, sign, qnan) in [
+            (16, 0x8000, 0xfe01),
+            (32, 0x8000_0000, 0xffc0_0001),
+            (64, 1 << 63, 0xfff8_0000_0000_0001),
+        ] {
+            let fpcr = 3 | (1 << 19); // AH, FIZ and FZ16.
+            assert_eq!(ieee_sign(bits, fpcr, true, 1), Some((sign | 1, 0)));
+            assert_eq!(ieee_sign(bits, fpcr, false, sign | 1), Some((1, 0)));
+            assert_eq!(ieee_sign(bits, fpcr, false, qnan), Some((qnan, 0)));
+        }
+    }
+
+    #[test]
+    fn alternative_fp_denormal_status_for_integer_conversion_and_infinity() {
+        use architectura_core::{FpOp, RoundMode as R};
+        let infinity = f64::INFINITY.to_bits();
+        let ah = 2;
+        // A nonzero subnormal rounds up to 1 with IXC; FPToFixed skips IDC.
+        assert_eq!(ieee_to_integer(64, 32, false, ah, R::Up, 1), Some((1, 16)));
+        assert_eq!(
+            ieee_to_fixed(32, 64, 7, true, ah, R::Zero, 1),
+            Some((0, 16))
+        );
+        assert_eq!(
+            ieee_to_integer(32, 32, true, 1 << 24, R::Zero, 1),
+            Some((0, 128))
+        );
+        // Infinity results still process the denormal input in AH mode.
+        for op in [FpOp::Add, FpOp::Mul, FpOp::MulX, FpOp::Div] {
+            assert_eq!(
+                ieee_binary(op, 64, ah, R::Nearest, infinity, 1),
+                Some((infinity, 128))
+            );
+        }
+        assert_eq!(
+            ieee_binary(FpOp::Div, 64, ah, R::Nearest, 1, 0),
+            Some((infinity, 2))
+        );
+        assert_eq!(
+            ieee_fma(64, ah, R::Nearest, infinity, 1, 0),
+            Some((infinity, 128))
+        );
+    }
+
     #[test]
     fn ieee_half_controls_fusion_and_special_values() {
         use architectura_core::{FpOp, RoundMode as R};

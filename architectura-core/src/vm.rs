@@ -4441,7 +4441,7 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
                     unreachable!("verified MemBase operand must be memory");
                 };
                 let (v, bits) = match memory.base {
-                    Some(base) => (ctx.emitter.reg(base), base.bits),
+                    Some(base) => (ctx.read_address_register(base), base.bits),
                     None => (ctx.emitter.imm(0, env.addr_bits), env.addr_bits),
                 };
                 env.set(dst, v, bits);
@@ -4458,7 +4458,7 @@ fn exec_indexed<'p, E: IrEmitter, H: RuntimeHooks<'p, E>>(
             MicroOpRef::MemIndex { dst, op } => {
                 let (v, bits) = match insn.operand(op as usize) {
                     OperandView::Memory(mv) => match mv.index {
-                        Some((r, _)) => (ctx.emitter.reg(r), r.bits),
+                        Some((r, _)) => (ctx.read_address_register(r), r.bits),
                         None => (ctx.emitter.imm(0, env.addr_bits), env.addr_bits),
                     },
                     _ => unreachable!("verified MemIndex operand must be memory"),

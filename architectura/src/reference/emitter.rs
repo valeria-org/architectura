@@ -2884,9 +2884,8 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
     /// See that field's documentation for the assumption this makes; in short, it
     /// is exact when nothing else can observe memory and meaningless otherwise.
     ///
-    /// Ops whose lowering is not exactly one existing `BinOp`/`UnOp` — the min/max
-    /// family — stay refused rather than acquiring a hand-rolled signed comparison
-    /// here. A caller that needs them gets the typed boundary, not a guess.
+    /// The signed and unsigned min/max operations reuse the fixed-width
+    /// bitvector comparisons. Operations without a defined lowering stay refused.
     fn atomic_rmw(
         &mut self,
         op: AtomicOp,
@@ -2999,6 +2998,10 @@ impl<E: ReferenceEnvironment> IrEmitter for ReferenceEmitter<'_, E> {
             AtomicOp::And => evaluate_binop(BinOp::And, &previous, &operand),
             AtomicOp::Or => evaluate_binop(BinOp::Or, &previous, &operand),
             AtomicOp::Xor => evaluate_binop(BinOp::Xor, &previous, &operand),
+            AtomicOp::SMin => evaluate_binop(BinOp::SMin, &previous, &operand),
+            AtomicOp::SMax => evaluate_binop(BinOp::SMax, &previous, &operand),
+            AtomicOp::UMin => evaluate_binop(BinOp::UMin, &previous, &operand),
+            AtomicOp::UMax => evaluate_binop(BinOp::UMax, &previous, &operand),
             // `Clr` clears the operand's set bits: `previous & !operand`.
             AtomicOp::Clr => evaluate_unop(UnOp::Not, &operand)
                 .and_then(|mask| evaluate_binop(BinOp::And, &previous, &mask)),

@@ -18,7 +18,7 @@ Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.100
 | --- | --- | --- |
 | `architectura::core` | *(always enabled)* | Re-export of `architectura-core` |
 | `architectura::ir` | `ir` *(default)* | `RtlEmitter`, `Fragment`, `Function` CFG discovery, `OriginGraph` provenance, `SemanticFidelity`, backward slicing, effect summaries, register & memory SSA, replay |
-| `architectura::simplify` | `simplify` *(default)* | Self-contained 1–512-bit known-bits, demanded-bits, and effect-aware integer simplification over `architectura::ir` |
+| `architectura::simplify` | `simplify` *(default)* | Known-bit and demanded-bit analysis through 2048 bits and effect-aware integer simplification over `architectura::ir` |
 | `architectura::record` | `record` *(default)* | `IrEmitter` action-stream recorder producing validated `RecordedInstruction` traces (`serde` adds JSON/RON serialization) |
 | `architectura::reference` | `reference` *(default)* | Independent bounded concrete reference executor (`ConcreteEnvironment`, `ReferenceEmitter`; `arm64-guest` adds AArch64 guest services) |
 | `architectura::symex` | `symex` *(default)* | Bounded symbolic execution, concolic execution, proof obligations, and validation artifacts (`transform-check` adds rewrite translation validation) |
