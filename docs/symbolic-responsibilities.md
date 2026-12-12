@@ -4,7 +4,10 @@
 
 Keep `architectura::symex` as an opt-in module. Its native executor is a good fit for architectural register SSA, fault visibility, replay and instruction validation. An application that already owns SSA and a Bitwright context should lower each operation once, keep its graph and memory policy, and share only the operations on symbolic values that have the same contract. The first public interface worth testing is guarded scalar values in a caller-owned Bitwright context.
 
-This audit uses [Architectura v0.4.0](https://github.com/valeria-org/architectura/tree/v0.4.0/architectura/src/symex) as its baseline. The workspace lockfile selected [Bitwright 0.32.36](https://github.com/valeria-org/bitwright/tree/bac2984993bfdbc10ef06df2bf8cfff41a28ad2d/bitwright/src). The [foreign IR experiment](../experiments/foreign-ir) uses [0.32.50](https://github.com/valeria-org/bitwright/tree/2e18b11ed0180a52ca6b86e7a9a53162d95ac9e9/bitwright/src). The distinctions below matter even when both applications use the same release of Bitwright.
+This audit uses [Architectura v0.4.0](https://github.com/valeria-org/architectura/tree/v0.4.0/architectura/src/symex) as its baseline. The workspace lockfile selected [Bitwright 0.32.36](https://github.com/valeria-org/bitwright/tree/bac2984993bfdbc10ef06df2bf8cfff41a28ad2d/bitwright/src). The original [foreign IR experiment](../experiments/foreign-ir) used [0.32.50](https://github.com/valeria-org/bitwright/tree/2e18b11ed0180a52ca6b86e7a9a53162d95ac9e9/bitwright/src). The distinctions below matter even when both applications use the same release of Bitwright.
+
+The [0.34 migration audit and measurements](../experiments/bitwright/README.md)
+cover the current native and standalone configurations. Both now resolve Bitwright 0.34.0.
 
 ## Which interface fits which caller?
 

@@ -43,6 +43,9 @@ impl FeasibilityState {
                 actual: arena.bits(condition)?,
             });
         }
+        if self.constraints.is_infeasible() {
+            return Ok(false);
+        }
         if arena.may_be_invalid(condition)? {
             // Do not use a possibly-invalid producer as proof about its inputs.
             return Ok(true);
@@ -74,6 +77,10 @@ impl FeasibilityState {
                 expected: 1,
                 actual: arena.bits(condition)?,
             });
+        }
+        // Even a literal must not decide a branch on a contradictory path.
+        if self.constraints.is_infeasible() {
+            return Ok(None);
         }
         if let Some(value) = arena.constant_u64(condition)? {
             return Ok(Some(value != 0));
@@ -237,6 +244,25 @@ mod tests {
         let mut state = FeasibilityState::default();
         assert!(assume(&mut state, &mut arena, equal));
         assert!(!assume(&mut state, &mut arena, different));
+    }
+
+    #[test]
+    fn contradictory_fork_cannot_decide_a_literal_or_revive_on_a_partial_guard() {
+        let mut arena = ExprArena::default();
+        let x = arena.fresh_symbol(1).unwrap();
+        let opposite = arena.unary(UnOp::Not, x).unwrap();
+        let one = arena.imm(1, 1).unwrap();
+        let partial = arena.binary(BinOp::UDiv, one, x).unwrap();
+        let mut parent = FeasibilityState::default();
+        let mut child = parent.clone();
+        assert!(assume(&mut child, &mut arena, x));
+        assert!(!assume(&mut child, &mut arena, opposite));
+        assert_eq!(child.truth(&mut arena, one).unwrap(), None);
+        assert!(!assume(&mut child, &mut arena, partial));
+        assert_eq!(parent.truth(&mut arena, x).unwrap(), None);
+        assert_eq!(parent.truth(&mut arena, one).unwrap(), Some(true));
+        assert!(assume(&mut parent, &mut arena, opposite));
+        assert_eq!(parent.truth(&mut arena, x).unwrap(), Some(false));
     }
 
     #[test]

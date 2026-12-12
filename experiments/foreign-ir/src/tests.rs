@@ -44,9 +44,18 @@ fn arithmetic_and_seeded_mutants_replay_in_rust() {
         Verdict::Equal
     );
     for op in [Op::ZeroOnZero, Op::PartialDiv] {
-        let w = witness(BASE, Diamond { yes: op, ..BASE });
+        let changed = Diamond { yes: op, ..BASE };
+        let w = witness(BASE, changed);
         assert_eq!(w.d, 0);
         assert!(w.x < 128);
+        // A counterexample refutes equivalence. There are also inputs that
+        // agree, including one with a zero divisor on the unselected arm.
+        for equal in [Input { d: 1, ..w }, Input { x: 128, ..w }] {
+            assert_eq!(
+                interpret(BASE, equal).unwrap(),
+                interpret(changed, equal).unwrap()
+            );
+        }
     }
     let count = witness(
         BASE,
@@ -77,6 +86,19 @@ fn arithmetic_and_seeded_mutants_replay_in_rust() {
 }
 
 #[test]
+fn malformed_witnesses_are_inconclusive_even_if_the_low_bits_work() {
+    for (key, width) in [
+        (0, Width::W16),
+        (1, Width::W1),
+        (2, Width::W8),
+        (3, Width::W8),
+    ] {
+        let model = vec![(SymbolKey::U64(key), BitVec::zero(width))];
+        assert_eq!(Input::from_model(model), Err(Stop::BadWitness));
+    }
+}
+
+#[test]
 fn incomplete_cfg_exposes_cut_and_reuses_the_join_when_resumed() {
     let partial = Diamond {
         successor: None,
@@ -99,6 +121,7 @@ fn incomplete_cfg_exposes_cut_and_reuses_the_join_when_resumed() {
         work: Work::default(),
         limits: Limits::default(),
         cancelled: &mut |_| false,
+        observe_unknown: &mut |_, _| {},
     };
     let mut cx = Context::new();
     let mut mem = Memory::new("bytes", Width::W8, Width::W8, Endian::Little).zeroed();
@@ -276,6 +299,31 @@ fn strict_select_and_guarded_merge_observe_different_inputs() {
 }
 
 #[test]
+fn guarded_unknown_keeps_its_condition_and_nonretryable_reason() {
+    let mut cx = Context::new();
+    let unless = cx.symbol(SymbolKey::U64(7), Width::W1).unwrap();
+    let reason = Unknown::Guarded {
+        unless,
+        exact: true,
+        why: Box::new(Unknown::TooLarge { nodes: 7 }),
+    };
+    let mut observed = false;
+    let mut b = Budget {
+        limits: Limits::default(),
+        work: Work::default(),
+        cancelled: &mut |_| false,
+        observe_unknown: &mut |cx, received| {
+            assert_eq!(received, &reason);
+            assert_eq!(cx.width(unless).unwrap(), Width::W1);
+            observed = true;
+        },
+    };
+    assert_eq!(b.undecided(&cx, &reason), Stop::Circuit);
+    assert_eq!(b.work.circuit_nodes, 7);
+    assert!(observed);
+}
+
+#[test]
 fn callbacks_see_live_arena_and_exhausted_solver_work() {
     let limits = Limits::default();
     let stopped = compare(BASE, BASE, limits, |w| w.expressions > 0);
@@ -301,7 +349,8 @@ fn callbacks_see_live_arena_and_exhausted_solver_work() {
     );
     assert_eq!(small.verdict, Verdict::Unknown(Stop::Circuit));
     assert!(small.work.circuit_nodes > 0);
-    let slice = compare(
+    let mut budget_hits = 0;
+    let slice = compare_observing(
         left,
         right,
         Limits {
@@ -309,7 +358,12 @@ fn callbacks_see_live_arena_and_exhausted_solver_work() {
             ..limits
         },
         |_| false,
+        |_, reason| {
+            assert!(reason.is_budget());
+            budget_hits += 1;
+        },
     );
+    assert_eq!(budget_hits, 1);
     assert_eq!(slice.verdict, Verdict::Unknown(Stop::Search));
     assert_eq!(slice.work.slices, 1);
     assert!(slice.work.propagations > 0);
@@ -361,6 +415,7 @@ fn joined_payload_and_memory_match_independent_execution() {
             work: Work::default(),
             limits: Limits::default(),
             cancelled: &mut |_| false,
+            observe_unknown: &mut |_, _| {},
         };
         let mut cx = Context::new();
         let mut memory = Memory::new("bytes", Width::W8, Width::W8, Endian::Little).zeroed();

@@ -10,12 +10,13 @@
 //! simplified instead.
 //!
 //! Every call shares one work allowance; once it is spent, what remains is returned as it is.
-//! Results are remembered by the arena, so simplifying an expression again is free.
+//! Only completed results are remembered by the arena. A larger allowance can retry
+//! any work that an earlier call left unfinished.
 
 use std::collections::HashMap;
 
 use architectura_core::{BinOp, CmpOp, UnOp};
-use bitwright::engine::{Allowance, Budget, End, Engine, Run};
+use bitwright::engine::{Allowance, Budget, End, Engine, Run, Scratch};
 use bitwright::{Expr, View};
 
 use crate::symex::expr::ExprKind;
@@ -24,6 +25,20 @@ use crate::symex::{ExprArena, ExprError, ExprId};
 
 /// The default work allowance of one simplification call, in bitwright's budget units.
 pub const DEFAULT_SIMPLIFY_WORK: u64 = 200_000;
+
+/// Use the same deterministic work units for expression rewrites and both native
+/// checkers. Additional passes (including MBA) require their own explicit policy.
+pub(super) fn rewrite_budget(work: u64) -> Budget {
+    let mut budget = Budget::ZERO;
+    budget.node_visits = work;
+    budget.candidates = work;
+    budget.match_steps = work;
+    budget.rewrites = work;
+    budget.new_nodes = work;
+    budget.fact_work = work;
+    budget.pass_work = work;
+    budget
+}
 
 impl ExprArena {
     /// `id` simplified, when that needs no engine: a leaf is as simple as it gets, and an
@@ -71,27 +86,24 @@ impl ExprArena {
 
 pub(crate) struct Simplifier {
     engine: Engine,
+    scratch: Scratch,
     pub(crate) allowance: Allowance,
+    // A cut short child or guard check also prevents settling its ancestors.
+    interrupted: bool,
 }
 
 impl Simplifier {
     /// An engine with `max_work` units of each kind of rewrite-engine work, and `max_search`
     /// e-nodes and units of work for equality-saturation searches (see `saturate.rs`).
     pub(crate) fn new(max_work: u64, max_search: u64) -> Simplifier {
-        let mut budget = Budget::UNLIMITED;
-        budget.node_visits = max_work;
-        budget.candidates = max_work;
-        budget.match_steps = max_work;
-        budget.rewrites = max_work;
-        budget.new_nodes = max_work;
-        budget.fact_work = max_work;
-        budget.pass_work = max_work;
-        budget.mba_calls = 0;
+        let mut budget = rewrite_budget(max_work);
         budget.eqsat_nodes = max_search;
         budget.eqsat_work = max_search;
         Simplifier {
             engine: Engine::standard(),
+            scratch: Scratch::new(),
             allowance: Allowance::new(budget),
+            interrupted: false,
         }
     }
 
@@ -115,6 +127,7 @@ impl Simplifier {
             Enter(ExprId),
             Exit(ExprId),
         }
+        self.interrupted = false;
         let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
         let mut stack = vec![Frame::Enter(root)];
         while let Some(frame) = stack.pop() {
@@ -129,11 +142,14 @@ impl Simplifier {
                     }
                     let inputs = arena.node(id)?.inputs();
                     if inputs.is_empty() || self.spent() {
+                        self.interrupted |= !inputs.is_empty();
                         memo.insert(id, id);
                         continue;
                     }
                     if let Some(whole) = self.whole(arena, id)? {
-                        arena.simplified.insert(id, whole);
+                        if !self.interrupted {
+                            arena.simplified.insert(id, whole);
+                        }
                         memo.insert(id, whole);
                         continue;
                     }
@@ -151,10 +167,15 @@ impl Simplifier {
                         arena.node(id)?.inputs().iter().map(|i| memo[i]).collect();
                     let rebuilt = match arena.rebuild(id, &inputs) {
                         Ok(rebuilt) => rebuilt,
-                        Err(ExprError::NodeBudgetExceeded { .. }) => id,
+                        Err(ExprError::NodeBudgetExceeded { .. }) => {
+                            self.interrupted = true;
+                            id
+                        }
                         Err(e) => return Err(e),
                     };
-                    arena.simplified.insert(id, rebuilt);
+                    if !self.interrupted {
+                        arena.simplified.insert(id, rebuilt);
+                    }
                     memo.insert(id, rebuilt);
                 }
             }
@@ -163,8 +184,10 @@ impl Simplifier {
     }
 
     /// Runs the engine on `roots` (`None` when it fails: the caller keeps what it had).
-    pub(crate) fn run(&mut self, arena: &ExprArena, roots: &[Expr]) -> Option<Vec<Expr>> {
-        self.run_ended(arena, roots).map(|(out, _)| out)
+    fn run(&mut self, arena: &ExprArena, roots: &[Expr]) -> Option<Vec<Expr>> {
+        let result = self.run_ended(arena, roots);
+        self.interrupted |= !matches!(result, Some((_, true)));
+        result.map(|(out, _)| out)
     }
 
     /// Runs the engine on `roots`, and says whether every root ran to its end: one the
@@ -177,16 +200,17 @@ impl Simplifier {
         let mut sh = arena.shadow.borrow_mut();
         let outcome = self
             .engine
-            .run(
+            .run_with_scratch(
                 &mut sh.cx,
                 roots,
                 Run::default().with_allowance(&mut self.allowance),
+                &mut self.scratch,
             )
             .ok()?;
         let ended = outcome
             .roots
             .iter()
-            .all(|r| !matches!(r.end, End::BudgetTerminated(_)));
+            .all(|r| matches!(r.end, End::Completed));
         Some((outcome.roots.iter().map(|r| r.expr).collect(), ended))
     }
 
@@ -197,11 +221,25 @@ impl Simplifier {
         let Some(original) = m.value.scalar() else {
             return Ok(None);
         };
-        let roots: Vec<Expr> = std::iter::once(original).chain(m.invalid).collect();
-        let Some(out) = self.run(arena, &roots) else {
+        // A guard is an obligation on a replacement, never an assumption on the
+        // value. Defer its rewrite until we actually have a candidate to check.
+        // Bitwright can already have folded the payload (e.g. q - q) to a
+        // literal. The partial operation is still required, so visit its inputs.
+        if m.invalid.is_some()
+            && arena
+                .shadow
+                .borrow_mut()
+                .cx
+                .as_const(original)
+                .map_err(lift)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(out) = self.run(arena, &[original]) else {
             return Ok(None);
         };
-        let (value, guard) = (out[0], out.get(1).copied());
+        let value = out[0];
         if value == original {
             // The engine found nothing at the root; a node below may still be improved when
             // the root may be invalid (the value above it was only kept for its guard).
@@ -209,20 +247,22 @@ impl Simplifier {
         }
         let lifted = match Lifter::new().lift(arena, value) {
             Ok(Some(lifted)) => lifted,
-            Ok(None) | Err(ExprError::NodeBudgetExceeded { .. }) => return Ok(None),
+            Ok(None) => return Ok(None),
+            Err(ExprError::NodeBudgetExceeded { .. }) => {
+                self.interrupted = true;
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         let lifted_guard = arena.base_meaning(lifted)?.invalid;
-        let same = match (guard, lifted_guard) {
-            (None, None) => true,
-            (Some(g), None) => is_zero(arena, g)?,
-            (None, Some(_)) => false,
-            (Some(g), Some(l)) => {
-                let Some(out) = self.run(arena, &[l]) else {
-                    return Ok(None);
-                };
-                out[0] == g
-            }
+        let same = match (m.invalid, lifted_guard) {
+            (g, l) if g == l => true,
+            (None, _) => false,
+            (Some(g), None) => match self.run(arena, &[g]) {
+                Some(out) => is_zero(arena, out[0])?,
+                None => false,
+            },
+            (Some(g), Some(l)) => self.run(arena, &[g, l]).is_some_and(|out| out[0] == out[1]),
         };
         Ok(same.then_some(lifted))
     }
@@ -387,6 +427,9 @@ fn high_part(arena: &mut ExprArena, src: ExprId, lo: u16, bits: u16) -> Result<E
 }
 
 #[cfg(test)]
+mod guard_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
@@ -409,6 +452,69 @@ mod tests {
         assert_eq!(arena.simplify(sum).unwrap(), plain);
         // Remembered.
         assert_eq!(arena.simplified.get(&sum), Some(&plain));
+    }
+
+    #[test]
+    fn sparse_demand_keeps_sign_extension_carry_and_invalid_counts() {
+        let mut arena = ExprArena::default();
+        let x = arena.named_symbol("x", 4).unwrap();
+        let y = arena.named_symbol("y", 4).unwrap();
+        let sx = arena.sext(x, 8).unwrap();
+        let uy = arena.zext(y, 8).unwrap();
+        let and = arena.binary(BinOp::And, sx, uy).unwrap();
+        let or = arena.binary(BinOp::Or, sx, uy).unwrap();
+        let sum = arena.binary(BinOp::Add, and, or).unwrap();
+        let product = arena.binary(BinOp::Mul, sum, uy).unwrap();
+        let mask = arena.imm(0x85, 8).unwrap();
+        let masked = arena.binary(BinOp::And, product, mask).unwrap();
+        let shifted = arena.binary(BinOp::AShr, masked, uy).unwrap();
+        let out = arena
+            .simplify_many(&[masked, shifted], DEFAULT_SIMPLIFY_WORK)
+            .unwrap();
+        let id = |v| arena.symbol_id(v).unwrap().unwrap();
+        for a in 0..16_u64 {
+            for b in 0..16_u64 {
+                let env = HashMap::from([
+                    (id(x), ExactBitVec::new(4, &[a]).unwrap()),
+                    (id(y), ExactBitVec::new(4, &[b]).unwrap()),
+                ]);
+                let mut memo = HashMap::new();
+                let mut eval = |root| {
+                    reference(&arena, &env, root, &mut memo).map(|v| {
+                        assert_eq!(v.bits(), 8);
+                        v.as_u64().unwrap()
+                    })
+                };
+                let signed = ((a << 4) as i8) >> 4;
+                let want = signed.wrapping_add(b as i8).wrapping_mul(b as i8) as u8 & 0x85;
+                assert_eq!(eval(out[0]), Some(u64::from(want)));
+                assert_eq!(
+                    eval(out[1]),
+                    (b < 8).then(|| ((want as i8 >> b) as u8).into())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_simplification_can_be_retried() {
+        let mut arena = ExprArena::default();
+        let x = arena.named_symbol("x", 13).unwrap();
+        let y = arena.named_symbol("y", 13).unwrap();
+        let and = arena.binary(BinOp::And, x, y).unwrap();
+        let or = arena.binary(BinOp::Or, x, y).unwrap();
+        let sum = arena.binary(BinOp::Add, and, or).unwrap();
+        let div = arena.binary(BinOp::UDiv, x, y).unwrap();
+        let guarded = arena.binary(BinOp::Add, sum, div).unwrap();
+        for root in [guarded, sum] {
+            arena.simplify_many(&[root], 1).unwrap();
+            assert_eq!(arena.settled(root).unwrap(), None);
+        }
+        let plain = arena.binary(BinOp::Add, x, y).unwrap();
+        assert_eq!(arena.simplify(sum).unwrap(), plain);
+        let retried = arena.simplify(guarded).unwrap();
+        assert!(arena.may_be_invalid(retried).unwrap());
+        assert_eq!(arena.settled(guarded).unwrap(), Some(retried));
     }
 
     /// A value that no longer needs a partial operation keeps its definedness: the partial
