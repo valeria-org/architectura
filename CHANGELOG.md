@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Update optional symbolic execution and the standalone validation hosts to Bitwright 0.34.0. Consumers using `symex-interop` must align their direct Bitwright dependency. See the [migration guide](docs/symbolic-execution.md#bitwright-034).
+- Reduce cold symbolic simplification work by checking fault predicates only when a replacement needs validation and reusing temporary buffers within each call. See the [signed division measurements](experiments/bitwright/division.md).
+- Scope cached facts to their arena. Preserve contradictory paths and reject malformed symbolic extension results. Allow interrupted rewrites and saturation to be retried after increasing their budgets.
+- Replay sampled counterexamples against original terms, disambiguate choice labels, and preserve both correlated choice domains and rotation semantics in SMT-LIB export.
+- Paired SMT-LIB queries now compare validity without assuming both outputs are defined. Set `smtlib.assert_definedness_roots = true` only for equivalence on the common defined domain. Single-obligation export is unchanged.
+
 ## [0.5.0] - 2026-12-12
 
 - Upgrade direct dependencies on `architectura`, `architectura-core` and `architectura-lang` together to `0.5`.

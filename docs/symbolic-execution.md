@@ -46,6 +46,33 @@ does not pull in Bitwright.
   Keep any pilot in a separate validation target. Both sides must use the
   same Bitwright package version, source and context for any shared handles.
 
+### Bitwright 0.34
+
+After 0.5.0, consumers sharing expression handles through `symex-interop`
+must upgrade their own direct dependency to `bitwright = "0.34.0"` in the
+same dependency graph. Regenerate the consumer lockfile and check
+`cargo tree -d` for duplicate Bitwright versions. Create expressions in the
+context that evaluates them. Rebuild any external caches keyed by old
+expression hashes. Native-only callers need no source changes.
+
+The [integration audit](../experiments/bitwright/README.md) covers path-scoped
+facts, replay, solver limits and batching. Native symbolic execution uses only
+`mba` and `eqsat`. The standalone proof experiments opt into `prove`.
+
+### Equivalence domain
+
+`SmtLibEquivConfig::default()` and `archsem-export equiv --smtlib` now
+compare output definedness across the full input domain allowed by the
+path assumptions and choice constraints. The old default could hide a
+counterexample by assuming both outputs were defined. Recheck earlier
+paired proofs involving partial operations. Set the nested
+`config.smtlib.assert_definedness_roots = true` explicitly only to require
+every definedness root on both sides. A standalone `SmtLibConfig::default()`
+still imposes that restriction. The native checker continues to return
+`Unknown` for obligations carrying such roots or path assumptions.
+
+### Checking features
+
 The workspace dependency now opts out of defaults. When adding a workspace
 member, specify its features at the dependency site. An application checking
 its shipped build should inspect normal and build edges of that application

@@ -26,6 +26,16 @@ def resolve(*args):
     return tree, packages, bitwright
 
 
+def check_bitwright(packages, versions, *, proofs):
+    expected = {"eqsat", "mba"} | ({"prove"} if proofs else set())
+    if (
+        len(versions) != 1
+        or {package for package, _ in versions} != {"bitwright v0.34.0"}
+        or packages.get("bitwright") != expected
+    ):
+        raise SystemExit(f"Unexpected Bitwright resolution for {expected}: {versions}")
+
+
 def check_experiment():
     manifest = ("--manifest-path", "experiments/foreign-ir/Cargo.toml")
     control, direct, baseline = resolve(*manifest, "--no-default-features")
@@ -34,11 +44,20 @@ def check_experiment():
         raise SystemExit(f"Unmatched Bitwright control and shared builds\n{control}\n{shared}")
     if interop.get("architectura") != {"ir", "simplify", "symex", "symex-interop"}:
         raise SystemExit(f"Unexpected foreign IR features\n{shared}")
-    print("OK foreign IR: direct Bitwright control and shared build match")
+    check_bitwright(interop, actual, proofs=True)
+    for proofs in (False, True):
+        flags = ["--features", "batch"] if proofs else []
+        _, packages, versions = resolve("--manifest-path", "experiments/bitwright/Cargo.toml", *flags)
+        check_bitwright(packages, versions, proofs=proofs)
+        if proofs and versions != baseline:
+            raise SystemExit(f"Batch and foreign IR use different versions: {versions} {baseline}")
+    print("OK foreign IR and isolated batch feature controls")
 
 
 def check(enabled, *args):
-    tree, packages, _ = resolve(*args)
+    tree, packages, versions = resolve(*args)
+    if enabled:
+        check_bitwright(packages, versions, proofs=False)
     flags = packages.get("architectura", set())
     if (
         "architectura" not in packages
