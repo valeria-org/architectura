@@ -6,6 +6,7 @@ without a second instruction lift, a common instruction enum, text conversion
 or a duplicate control-flow graph. The three frontends still need different
 policies for state, invalidity, memory, choices and validation. The first
 measured benefit of demand-driven evaluation was on a sparse SSA query.
+The [larger workloads](scaling.md) examine when that benefit persists.
 
 ## What to reuse
 
@@ -46,7 +47,9 @@ version across both sides. A frame belongs to one dynamic block visit.
 Edges evaluate every incoming binding against the old frame before
 discarding it. Only immutable handles survive. Each loop visit gets a fresh
 cache. Loads, stores and fresh choices bind at their original program
-points. Repeated uses of the same choice see one symbol.
+points. Repeated uses of the same choice see one symbol. A per-site counter
+tracks visits. Constant branches select one destination without copying the
+trace to an infeasible sibling.
 
 The handwritten visitor has its own whole-block loop and worklist. The
 generic eager and lazy visitors scan at most eight instruction slots per
@@ -134,32 +137,32 @@ matched on every non-timing column. No CI timing threshold applies.
 
 | Query | Handwritten | Eager | Lazy | Result |
 | --- | ---: | ---: | ---: | --- |
-| Diamond | 159.64 | 162.16 | 160.60 | Equal |
-| Sparse | 35.75 | 37.84 | 6.77 | Equal |
-| Dense | 36.13 | 38.10 | 37.68 | Equal |
-| Loop swaps | 15.99 | 16.53 | 16.24 | Equal |
-| Discovered successor | 162.44 | 165.88 | 165.34 | Equal |
-| Aliasing stores reversed | 161.84 | 164.78 | 164.18 | Different |
-| Changed domain | 164.13 | 166.38 | 165.95 | Different |
-| Truncated count | 206.42 | 209.11 | 207.88 | Different |
-| Both successors open | 159.29 | 160.78 | 159.74 | Unresolved |
-| One successor open | 162.49 | 167.08 | 165.76 | Inconclusive with witness |
+| Diamond | 157.18 | 158.84 | 157.26 | Equal |
+| Sparse | 35.11 | 36.12 | 6.45 | Equal |
+| Dense | 34.94 | 36.68 | 36.52 | Equal |
+| Loop swaps | 11.14 | 11.33 | 11.15 | Equal |
+| Discovered successor | 163.23 | 161.80 | 161.93 | Equal |
+| Aliasing stores reversed | 162.09 | 162.06 | 163.55 | Different |
+| Changed domain | 162.76 | 164.94 | 163.72 | Different |
+| Truncated count | 205.36 | 203.99 | 203.37 | Different |
+| Both successors open | 157.25 | 156.76 | 156.03 | Unresolved |
+| One successor open | 161.70 | 162.25 | 161.16 | Inconclusive with witness |
 
 Each mode had six equal, five replayed differences and four inconclusive
 outcomes per trial. The latter were two open graphs, an unsupported call
 and a cancelled request. Steps and other semantic counters repeated across
 trials and worker counts. Four-worker throughput includes spawning and
-joining the host threads. For the eager diamond the median was 5,979 jobs/s
-serially and 21,501 jobs/s with four workers. Each worker used a separate
+joining the host threads. For the eager diamond the median was 6,262 jobs/s
+serially and 21,468 jobs/s with four workers. Each worker used a separate
 job. No library thread pool or global result cache participates.
 
 The sparse and dense queries differ only in which end of a 97-definition
 chain is observed. Across both sides of the sparse comparison lazy evaluation
 lowered two definitions instead of 194, built 8 expressions instead of 104
-and reduced peak live requested bytes from 14,905 to 4,613. Allocations
+and reduced peak live requested bytes from 14,929 to 4,637. Allocations
 fell from 65 to 38. On the dense query all paths lowered 194 definitions.
 The generic eager visitor had the same allocation count as the handwritten
-control on the diamond, but its peak was 44,337 bytes versus 43,401 bytes.
+control on the diamond, but its peak was 44,497 bytes versus 43,489 bytes.
 Zero overhead has not been established.
 
 ### Resource accounting
@@ -184,8 +187,8 @@ including transient reallocations. Stack, allocator overhead and resident
 process size are excluded.
 
 The cancellation fixture stops on step 14. Its median total time was
-21.02 µs in eager mode. A separate probe includes setup, every poll and
-teardown. The largest observed gap across all runs was 80.43 µs. Individual
+20.93 µs in eager mode. A separate probe includes setup, every poll and
+teardown. The largest observed gap across all runs was 264.89 µs. Individual
 backend calls, assumption propagation, state clones, circuit construction
 and solver slices cannot be interrupted mid-call. These observations imply
 no hard deadline. Hosts must impose their own byte ceiling, cancellation

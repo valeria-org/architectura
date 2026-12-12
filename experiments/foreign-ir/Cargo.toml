@@ -25,6 +25,21 @@ name = "measure-emitter"
 path = "src/bin/measure-emitter.rs"
 required-features = ["emitter"]
 
+[[example]]
+name = "scale_llvm"
+path = "examples/scale_llvm.rs"
+required-features = ["live-llvm"]
+
+[[example]]
+name = "scale_machine"
+path = "examples/scale_machine.rs"
+required-features = ["emitter"]
+
+[[example]]
+name = "scale_memory"
+path = "examples/scale_memory.rs"
+required-features = ["typed-pcode"]
+
 [dependencies]
 smallvec = { version = "1", optional = true }
 llvm-sys = { version = "211", features = ["disable-alltargets-init", "prefer-dynamic"], optional = true }

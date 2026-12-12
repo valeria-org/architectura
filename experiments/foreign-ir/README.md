@@ -4,7 +4,9 @@ Start with the [borrowed traversal comparison](traversal.md) for the
 handwritten, eager and lazy visitors, supported contracts and adoption
 guidance. See the [direct instruction emitter](emitter.md), [live LLVM
 refinement](live-llvm.md) and [raw P-Code interoperability](../ghidra/README.md)
-for independent comparisons. The original guarded scalar control follows.
+for independent comparisons. The [scaling study](scaling.md) compares longer
+loops, larger graphs, multi-instruction jobs and memory traces, and records
+the adoption decision. The original guarded scalar control follows.
 
 ## Guarded scalar comparison
 
