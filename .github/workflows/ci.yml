@@ -34,6 +34,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path experiments/foreign-ir/Cargo.toml -- --check
+          cargo fmt --manifest-path experiments/ghidra/Cargo.toml -- --check
 
   lean-verification:
     name: Lean IR-simplifier proof
@@ -118,6 +119,11 @@ jobs:
             command: >-
               cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml &&
               cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml --no-default-features
+          - name: Direct symbolic emitter and raw P-Code
+            command: >-
+              cargo test --locked -p architectura --no-default-features --features pcode --lib pcode:: &&
+              cargo check --locked --manifest-path experiments/ghidra/Cargo.toml &&
+              cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml --features emitter,typed-pcode
           - name: Core and recorder serde
             command: cargo test --locked -p architectura-core --all-features && cargo test --locked -p architectura --lib --features record,serde
           - name: iced-x86 adapter
@@ -313,6 +319,9 @@ jobs:
       - name: Test the LLVM adapter
         working-directory: architectura
         run: cargo test --locked -p architectura --features llvm,x86,arm64 --test llvm_shared_conformance
+      - name: Compare live LLVM refinement with the text baseline
+        working-directory: architectura
+        run: cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml --features live-llvm --test live_llvm
       - name: Lint the LLVM adapter
         working-directory: architectura
         run: cargo clippy --locked -p architectura --features llvm,x86,arm64 --lib --test llvm_shared_conformance -- -D warnings
