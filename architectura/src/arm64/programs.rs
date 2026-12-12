@@ -2930,7 +2930,8 @@ mod vm_tests {
             (0x6c41_0820, &[0, 2][..]),  // LDNP D0, D2, [X1, #16]
         ] {
             let bytes = word.to_le_bytes();
-            let instruction = farm64::Decoder::new(&bytes, 0, farm64::DecoderOptions::NONE).decode();
+            let instruction =
+                farm64::Decoder::new(&bytes, 0, farm64::DecoderOptions::NONE).decode();
             let decoded = FarmInsn::try_from(instruction).unwrap();
             let entry =
                 &ARM64_SEMANTICS[usize::from(sem_index(decoded.instruction()).unwrap().get())];

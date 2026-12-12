@@ -5014,7 +5014,11 @@ mod tests {
                 // Ordinary writeback no longer requires guarded-register support.
                 // Only the definitions of 35 ordered and RCpc transfer records change.
                 // Then the 0.3.0 record changes listed with the label fingerprint.
-                "4274b7e6439748dd",
+                // ARM64 destination writes and indexed SME2 multiply change only
+                // semantic_definition on 154 records: 70 load, 47 FP move/select
+                // and pairwise-add, and 37 SME records. All 11,388 record keys,
+                // decoder mappings, row labels and fidelity fields are preserved.
+                "ea910479e0b03ca9",
             ),
         ];
         for (
