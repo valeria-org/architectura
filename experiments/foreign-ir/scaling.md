@@ -19,6 +19,30 @@ cannot establish an application-wide speedup.
 | Can the [live LLVM visitor](scale-llvm.md) replace the existing validator? | It settled 18 of 28 checks, agreeing on all 18. Ten exhausted the solver budget. All 12 straight-line checks completed. | Prototype LLVM-specific joins and keep the independent text comparison. |
 | Should we expand the [raw P-Code bridge](scale-memory.md)? | The reader distinguished reordered effects even when disjoint stores left identical bytes. Growing a record buffer from 1 to 4 KiB cost about 15 times as much. | Keep the bridge optional and separate from direct emission. A broader profile needs a consumer and separate fault and ordering contracts. |
 
+## Bitwright 0.34 recheck
+
+The traversal, scaling and adapter tables use Bitwright 0.32.50.
+Revision [`c6b1b0b2`](https://github.com/valeria-org/architectura/tree/c6b1b0b2e0d3e1df56327686b2ac09ead6f7ebbb/experiments/foreign-ir)
+contains those drivers and their lockfile. The packet comparison also uses
+the earlier revision listed below.
+
+After integrating Bitwright 0.34.0, we reran the release drivers on Linux
+x86-64 with Rust 1.100.0 and LLVM 21.1.8. All 1,068 rows matched the
+recorded decisions, witnesses and work counters where present. Allocation
+counts changed on some rows, as did some emitter peak byte counts.
+The live LLVM visitor again left ten of 28 checks inconclusive.
+These checks cover the integrated change, including the stricter witness
+validation. They do not measure a speedup from upgrading the dependency.
+
+To repeat this check, run the two SSA drivers with the default features.
+Build the other five drivers together with
+`cargo build --release --locked --all-features --bins --examples`. Run
+`measure-llvm`, `measure-emitter` and the three adapter examples from the
+release directory. Compare each CSV to the corresponding table's raw data
+in row order, excluding times, throughput, allocations and peak bytes.
+The [original scalar comparison](README.md#bitwright-0340-migration)
+has its own migration measurements.
+
 ## What to investigate next
 
 1. Measure the number of byte versions inspected per load and maximum polling

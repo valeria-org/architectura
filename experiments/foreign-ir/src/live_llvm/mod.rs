@@ -83,14 +83,40 @@ pub struct Witness {
     pub reason: Mismatch,
 }
 
-fn read_model(cx: &Context, model: &Model, symbol: Expr) -> Result<u64, Stop> {
-    let id = cx.symbol_id(symbol)?.ok_or(Stop::BadWitness)?;
-    let key = cx.symbol_key(id).ok_or(Stop::BadWitness)?;
-    // Zero completes a don't-care symbol eliminated by the prover.
-    Ok(model
-        .iter()
-        .find(|(k, _)| k == key)
-        .map_or(0, |(_, v)| v.limbs()[0]))
+fn read_model(
+    cx: &Context,
+    mut model: Model,
+    inputs: &[Expr],
+    choices: &Choices<'_>,
+    b: &mut Budget<'_>,
+) -> Result<(Vec<u64>, Vec<u64>), Stop> {
+    let mut take = |symbol| {
+        b.step(cx)?;
+        let id = cx.symbol_id(symbol)?.ok_or(Stop::BadWitness)?;
+        let key = cx.symbol_key(id).ok_or(Stop::BadWitness)?;
+        let Some(index) = model.iter().position(|(k, _)| k == key) else {
+            // Replay checks the zero completion of omitted don't-care symbols.
+            return Ok(0);
+        };
+        let (_, value) = model.swap_remove(index);
+        if value.width() != cx.width(symbol)? {
+            return Err(Stop::BadWitness);
+        }
+        value.to_u64().ok_or(Stop::BadWitness)
+    };
+    let mut arguments = Vec::with_capacity(inputs.len());
+    let mut target_choices = Vec::with_capacity(choices.symbols.len());
+    for symbol in inputs {
+        arguments.push(take(*symbol)?);
+    }
+    for (_, symbol, _) in &choices.symbols {
+        target_choices.push(take(*symbol)?);
+    }
+    // Source choices were eliminated. Leftovers are duplicate or unknown keys.
+    if !model.is_empty() {
+        return Err(Stop::BadWitness);
+    }
+    Ok((arguments, target_choices))
 }
 
 struct Pair<'a, 'm> {
@@ -216,16 +242,7 @@ pub fn refine(
     b.poll(cx)?;
     let Some(model) = answer else { return Ok(None) };
     let start = Instant::now();
-    let mut inputs = Vec::new();
-    let mut target_choices = Vec::new();
-    for symbol in &pair.inputs {
-        b.step(cx)?;
-        inputs.push(read_model(cx, &model, *symbol)?);
-    }
-    for (_, symbol, _) in &pair.rhs.choices.symbols {
-        b.step(cx)?;
-        target_choices.push(read_model(cx, &model, *symbol)?);
-    }
+    let (inputs, target_choices) = read_model(cx, model, &pair.inputs, &pair.rhs.choices, b)?;
     p.replay += start.elapsed();
     let reason = pair.reason(&inputs, &target_choices, cx, b, p)?;
     Ok(Some(Witness {
@@ -233,4 +250,33 @@ pub fn refine(
         target_choices,
         reason,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, Work};
+    use bitwright::{BitVec, SymbolKey};
+
+    #[test]
+    fn model_assignments_must_match_each_declared_symbol_at_most_once() {
+        let mut cx = Context::new();
+        let x = cx.symbol(SymbolKey::U64(0), Width::W8).unwrap();
+        let mut b = Budget {
+            limits: Limits::default(),
+            work: Work::default(),
+            cancelled: &mut |_| false,
+        };
+        let mut read = |model| read_model(&cx, model, &[x], &Choices::default(), &mut b);
+        let entry = |key, width| (SymbolKey::U64(key), BitVec::one(width));
+        assert_eq!(read(vec![]), Ok((vec![0], vec![])));
+        assert_eq!(read(vec![entry(0, Width::W8)]), Ok((vec![1], vec![])));
+        for model in [
+            vec![entry(0, Width::W16)],
+            vec![entry(1, Width::W8)],
+            vec![entry(0, Width::W8), entry(0, Width::W8)],
+        ] {
+            assert_eq!(read(model), Err(Stop::BadWitness));
+        }
+    }
 }

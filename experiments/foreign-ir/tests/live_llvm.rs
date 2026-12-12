@@ -4,7 +4,7 @@
 mod fixtures;
 
 use bitwright::{
-    transform::{self, Config, Mismatch, Shown, Verdict},
+    transform::{self, ir::Ty, Config, Mismatch, Shown, Verdict},
     Context,
 };
 use fixtures::{Module, PAIRS};
@@ -82,19 +82,22 @@ fn both_directions_match_transform_validate() {
             let oracle = match reports[0].verdict() {
                 Verdict::Valid => None,
                 Verdict::Invalid(w) => {
-                    let bits = |v: &Shown| match v {
-                        Shown::Value(n) => n.to_u64().unwrap(),
+                    let bits = |ty: Ty, v: &Shown| match v {
+                        Shown::Value(n) => {
+                            assert_eq!(ty, Ty::Int(n.width().bits()));
+                            n.to_u64().unwrap()
+                        }
                         Shown::Poison => panic!("expected a concrete noundef or frozen value"),
                     };
-                    let inputs = w.inputs.iter().map(|(_, _, v)| bits(v)).collect();
+                    let inputs = w.inputs.iter().map(|(_, ty, v)| bits(*ty, v)).collect();
                     // The freeze fixture has two unconditional target choices.
                     let target_choices = if pair.name == "freeze" {
                         ["%a", "%b"]
                             .into_iter()
                             .map(|name| {
-                                let (_, _, v) =
+                                let (_, ty, v) =
                                     w.target.iter().find(|(n, _, _)| n == name).unwrap();
-                                bits(v)
+                                bits(*ty, v)
                             })
                             .collect()
                     } else {
@@ -248,6 +251,31 @@ fn cancellation_and_budget_stops_are_inconclusive() {
             Err(expected)
         );
     }
+}
+
+#[test]
+fn a_solver_circuit_limit_keeps_the_stop_reason_and_node_count() {
+    let source = Module::new(PAIRS[0].source);
+    let target = Module::new(PAIRS[0].target);
+    let mut budget = Budget {
+        limits: Limits {
+            circuit_nodes: 1,
+            ..Limits::default()
+        },
+        work: Work::default(),
+        cancelled: &mut |_| false,
+    };
+    let result = refine(
+        &source.borrow().unwrap(),
+        &target.borrow().unwrap(),
+        &mut Context::new(),
+        &mut budget,
+        &mut Profile::default(),
+    );
+    assert_eq!(result, Err(Stop::Circuit));
+    assert_eq!(budget.work.questions, 1);
+    // Bitwright may refuse the next gate before allocating it.
+    assert!(budget.work.circuit_nodes > 0);
 }
 
 #[test]

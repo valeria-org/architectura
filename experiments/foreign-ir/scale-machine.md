@@ -79,6 +79,9 @@ history searches and maximum polling gaps alongside access counts.
 
 ## Reproduce
 
+The recorded timings use Bitwright 0.32.50. See the [version comparison](scaling.md#bitwright-034-recheck)
+for the corresponding revision and the 0.34.0 checks.
+
 From `experiments/foreign-ir` with Rust 1.100.0 on Linux, select an available
 logical CPU for the release run. The [raw CSV](scale-machine.csv) used CPU 2
 on an AMD Ryzen 9 7950X3D.

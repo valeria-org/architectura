@@ -2,7 +2,7 @@
 //! See https://llvm.org/docs/UndefinedBehavior.html for immediate UB and poison.
 
 use bitwright::transform::{validate, Config, Mismatch, Shown, Verdict};
-use bitwright::BitVec;
+use bitwright::{BitVec, Width};
 
 fn verdict(source: &str, target: &str) -> Verdict {
     let reports = validate(source, Some(target), &Config::default()).unwrap();
@@ -19,9 +19,11 @@ fn one_way(source: &str, target: &str, expected: Mismatch) -> BitVec {
         panic!("expected a counterexample, got {reverse:?}");
     };
     assert_eq!(witness.mismatch, expected);
+    assert_eq!(witness.inputs.len(), 1);
     let Shown::Value(n) = &witness.inputs[0].2 else {
         panic!("the input is noundef");
     };
+    assert_eq!(n.width(), Width::W8);
     *n
 }
 
@@ -38,7 +40,9 @@ fn masking_oversized_shift_poison_is_a_one_way_refinement() {
   ret i8 %r
 }";
     let n = one_way(plain, masked, Mismatch::TargetPoison);
-    assert!(n.to_u64().unwrap() >= 8);
+    // Replay the counterexample independently of the expression engine.
+    let count = u32::try_from(n.to_u64().unwrap()).unwrap();
+    assert_eq!(1u8.checked_shl(count), None);
 
     #[cfg(feature = "interop")]
     check_observation(n);
@@ -47,7 +51,7 @@ fn masking_oversized_shift_poison_is_a_one_way_refinement() {
 #[cfg(feature = "interop")]
 fn check_observation(count: BitVec) {
     use architectura::symex::guarded::Value;
-    use bitwright::{traps, Context, Width};
+    use bitwright::{traps, Context};
 
     // Replay the witness. The same invalidity bit can model this local poison.
     // Symmetric observation equality must reject even the valid LLVM direction.
@@ -86,5 +90,22 @@ fallback:
   ret i8 0
 }";
     let n = one_way(eager, guarded, Mismatch::TargetUb);
-    assert!(n.is_zero());
+    let divisor = u8::try_from(n.to_u64().unwrap()).unwrap();
+    assert_eq!(17u8.checked_div(divisor), None);
+}
+
+#[test]
+fn wrapping_negation_is_defined_where_signed_division_overflows() {
+    let divide = "define i8 @neg(i8 noundef %x) {
+  %n = sdiv i8 %x, -1
+  ret i8 %n
+}";
+    let negate = "define i8 @neg(i8 noundef %x) {
+  %n = sub i8 0, %x
+  ret i8 %n
+}";
+    let n = one_way(divide, negate, Mismatch::TargetUb);
+    let x = u8::try_from(n.to_u64().unwrap()).unwrap() as i8;
+    assert_eq!(x.checked_div(-1), None);
+    assert_eq!(x.wrapping_neg(), i8::MIN);
 }

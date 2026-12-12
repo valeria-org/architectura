@@ -2,7 +2,7 @@
 //! in program order. No expression handles, assumptions or symbolic memory.
 use super::{Access, Destination, End, Graph, Id, Inst, Observation};
 use crate::{Model, Stop};
-use bitwright::SymbolKey;
+use bitwright::{SymbolKey, Width};
 use std::collections::BTreeMap;
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -19,11 +19,11 @@ impl TryFrom<Model> for Input {
         let mut i = Self::default();
         for (k, v) in model {
             let n = v.to_u64().ok_or(Stop::BadWitness)?;
-            match k {
-                SymbolKey::U64(0) => i.x = n as u8,
-                SymbolKey::U64(1) => i.d = n as u8,
-                SymbolKey::U64(2) => i.count = n as u16,
-                SymbolKey::U64(k) if (1..=256).contains(&(k >> 32)) => {
+            match (k, v.width()) {
+                (SymbolKey::U64(0), Width::W8) => i.x = n as u8,
+                (SymbolKey::U64(1), Width::W8) => i.d = n as u8,
+                (SymbolKey::U64(2), Width::W16) => i.count = n as u16,
+                (SymbolKey::U64(k), Width::W8) if (1..=256).contains(&(k >> 32)) => {
                     i.choices.insert(k, n as u8);
                 }
                 _ => return Err(Stop::BadWitness),

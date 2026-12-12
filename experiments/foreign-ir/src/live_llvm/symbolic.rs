@@ -174,7 +174,8 @@ impl<'m> Frontend for Visitor<'_, 'm> {
                         LLVMUDiv | LLVMSDiv => {
                             // Even an unused divide executes. Poison in the
                             // divisor is immediate UB. For signed -1 a poison
-                            // dividend could also be INT_MIN (Bitwright 0.32.50).
+                            // dividend could also be INT_MIN, matching Bitwright's
+                            // transform encoder.
                             s.ub = cx.or(s.ub, rhs.poison)?;
                             if op == LLVMUDiv {
                                 let zero = traps::udiv(cx, x, y)?;

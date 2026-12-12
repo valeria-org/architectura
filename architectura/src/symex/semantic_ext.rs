@@ -6,8 +6,8 @@
 //! projections then have exact values, the descriptor's known bits as facts, and take part in
 //! constraints, instead of being opaque. A built-in qualifies as it is (a test checks its
 //! contract); any other descriptor must also pass [`check_extension_contract`], whose result is
-//! remembered in this arena. Other operations stay opaque (`ExprFactDb` still applies their
-//! known-bits transfer).
+//! remembered in this arena. Other operations stay opaque. `ExprFactDb` can still apply
+//! their known-bits transfer unless the descriptor failed its contract check.
 //!
 //! The mapping follows the registry: operations are appended to the bitwright registry as they
 //! qualify (in identity order), so every node already built keeps its meaning, and an identity
@@ -176,7 +176,9 @@ impl ExtOp for DescriptorOp {
             let exact: Vec<ExactBitVec> = args.iter().map(to_exact).collect::<Option<_>>()?;
             self.d.exact_evaluator?(self.d.id, width, &exact).ok()
         });
-        let Some(values) = values else {
+        // Bitwright preinitializes every output to zero. A short tuple
+        // would silently turn a missing projection into a constant.
+        let Some(values) = values.filter(|values| values.len() == out.len()) else {
             self.refused.store(true, Ordering::Relaxed);
             return;
         };
@@ -233,7 +235,7 @@ pub fn check_extension_contract(descriptor: &SemanticOpDescriptor) -> Result<(),
     bitwright::ext::check(&op).map_err(|e| e.to_string())?;
     if op.refused.load(Ordering::Relaxed) {
         return Err(format!(
-            "`{}` is declared total but its evaluator refused arguments of accepted widths",
+            "`{}` is declared total but its evaluator refused arguments or returned invalid outputs",
             op.name
         ));
     }
@@ -297,6 +299,7 @@ impl ExprArena {
         let mapped = std::mem::take(&mut sh.mapped);
         let mut changed = false;
         if synced.is_none() {
+            sh.rejected.clear();
             // Unmap what the registry no longer describes the same way.
             let before = sh.semantics.len();
             sh.semantics
@@ -306,13 +309,20 @@ impl ExprArena {
         let mut candidates: Vec<SemanticOpDescriptor> = invoked[synced.unwrap_or(0)..]
             .iter()
             .map(operation)
-            .filter(|id| !sh.semantics.contains_key(id))
+            .filter(|id| !sh.semantics.contains_key(id) && !sh.rejected.contains(id))
             .filter_map(|id| registry.get(id).copied())
             .filter(mappable)
             .collect();
         candidates.sort_by_key(|d| d.id);
         candidates.dedup_by_key(|d| d.id);
-        candidates.retain(|d| sh.contract_holds(d));
+        candidates.retain(|d| {
+            if sh.contract_holds(d) {
+                true
+            } else {
+                sh.rejected.insert(d.id);
+                false
+            }
+        });
         let room = bitwright::ext::MAX_OPS.saturating_sub(mapped.len());
         candidates.truncate(room);
         if !candidates.is_empty() {
@@ -347,5 +357,48 @@ impl ExprArena {
             // Projections translated before now mean something else.
             sh.forget_translations();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symex::{SemanticExprArena, SemanticOp};
+
+    #[test]
+    fn missing_extension_outputs_are_not_zeroes() {
+        let descriptor = SemanticOpDescriptor {
+            exact_evaluator: Some(|_, _, _| Ok(Default::default())),
+            known_bits_transfer: None,
+            ..SemanticOp::AddWithCarry.descriptor()
+        };
+        assert!(check_extension_contract(&descriptor).is_err());
+    }
+
+    #[test]
+    fn rejected_transfer_cannot_reenter_through_opaque_projection_facts() {
+        let mut arena = SemanticExprArena::default();
+        let descriptor = SemanticOpDescriptor {
+            known_bits_transfer: Some(|_, width, _, _| {
+                to_arch_known(&KnownBits::constant(&BitVec::zero(Width::new(width).ok()?)))
+            }),
+            ..SemanticOp::FunnelShiftLeft.descriptor()
+        };
+        *arena.registry_mut() = SemanticRegistry::default();
+        arena.registry_mut().register(descriptor).unwrap();
+        let x = arena.expressions_mut().fresh_symbol(8).unwrap();
+        let zero = arena.expressions_mut().imm(0, 8).unwrap();
+        // Funnel shift by zero preserves x, which can have any value.
+        let out = arena
+            .invoke_registered(descriptor.id, &[x, x, zero])
+            .unwrap()[0];
+        let facts = arena.facts(out).unwrap();
+        assert_eq!(facts.known, ArchKnownBits::unknown(8).unwrap());
+        assert!(arena
+            .expressions()
+            .shadow
+            .borrow_mut()
+            .rejected
+            .contains(&descriptor.id));
     }
 }

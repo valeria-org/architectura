@@ -33,7 +33,7 @@ use architectura_core::{
     ArchManifest, ExactBitVec, FalseGuardEffect, FalseLoadValue, GuardPolicy, MemoryAccessRequest,
     RegisterDesc, RegisterId, RegisterRole, RegisterWritePolicy, SubRegMap,
 };
-use bitwright::engine::{Allowance, Budget, Engine, Run};
+use bitwright::engine::{Allowance, Engine, Run};
 use bitwright::{BitVec, Context, Expr, Query, SymbolKey, Truth, Width};
 
 use crate::symex::guarded::Value as Meaning;
@@ -46,7 +46,7 @@ pub struct TransformCheckConfig {
     pub max_exhaustive_bits: u32,
     /// Random assignments tried when exhaustion is out of reach.
     pub samples: u32,
-    /// The rewrite engine's allowance per obligation, in each kind of its work.
+    /// Work per Bitwright rewrite call (each side, then their XOR if needed).
     pub max_engine_work: u64,
     /// Seeds the random assignments, so a check is reproducible.
     pub seed: u64,
@@ -544,18 +544,7 @@ impl Prover {
     /// `e` simplified by the rewrite engine within the configured allowance (itself when the
     /// engine fails).
     fn simplify(&mut self, cx: &mut Context, e: Expr) -> Result<Expr, Stop> {
-        let mut budget = Budget::UNLIMITED;
-        let work = self.config.max_engine_work;
-        budget.node_visits = work;
-        budget.candidates = work;
-        budget.match_steps = work;
-        budget.rewrites = work;
-        budget.new_nodes = work;
-        budget.fact_work = work;
-        budget.pass_work = work;
-        budget.mba_calls = 0;
-        budget.eqsat_nodes = 0;
-        budget.eqsat_work = 0;
+        let budget = super::simplify::rewrite_budget(self.config.max_engine_work);
         let mut allowance = Allowance::new(budget);
         Ok(self
             .engine
@@ -1878,13 +1867,22 @@ mod tests {
         };
         assert_eq!(refutation.obligation, TransformObligation::Value);
         let found = refutation.counterexample.as_ref().unwrap();
-        let b_value = found
-            .iter()
-            .find(|(input, _)| matches!(input, TransformInput::Register { reg, .. } if *reg == register(1, 32)))
-            .unwrap();
-        assert!(
-            !b_value.1.is_zero(),
-            "a + b and a - b differ only where b is not 0"
+        let input = |cid| {
+            found
+                .iter()
+                .find(|(input, _)| matches!(input, TransformInput::Register { reg, .. } if *reg == register(cid, 32)))
+                .unwrap().1
+        };
+        // Replay the witness. Modular addition and subtraction also agree
+        // for the nonzero input b = 2^31.
+        let (a_value, b_value) = (input(0), input(1));
+        assert_ne!(
+            evaluate_binop(BinOp::Add, a_value, b_value)
+                .unwrap()
+                .value(),
+            evaluate_binop(BinOp::Sub, a_value, b_value)
+                .unwrap()
+                .value()
         );
 
         let mut dropped = before.clone();

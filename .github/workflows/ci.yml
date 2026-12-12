@@ -125,6 +125,8 @@ jobs:
               cargo check --locked --manifest-path experiments/ghidra/Cargo.toml &&
               cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml --features emitter,typed-pcode &&
               cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml --features emitter,typed-pcode --examples
+          - name: Bitwright query semantics
+            command: cargo test --locked --manifest-path experiments/bitwright/Cargo.toml --features batch
           - name: Core and recorder serde
             command: cargo test --locked -p architectura-core --all-features && cargo test --locked -p architectura --lib --features record,serde
           - name: iced-x86 adapter

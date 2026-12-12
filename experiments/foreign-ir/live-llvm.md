@@ -43,7 +43,7 @@ For every input and target choice, **some** source choice must allow the
 target behavior. Source immediate UB permits any behavior. Otherwise the
 target must avoid UB, and a concrete source return requires an equal concrete
 target return. Source poison can refine to a concrete value. This follows
-Bitwright's [directional check](https://github.com/valeria-org/bitwright/blob/2e18b11ed0180a52ca6b86e7a9a53162d95ac9e9/bitwright/src/transform/verify.rs).
+Bitwright's [directional check](https://github.com/valeria-org/bitwright/blob/d32b89676e8a44ebe1e75ac033a7e7b728170d27/bitwright/src/transform/verify.rs).
 
 - An out-of-range shift produces poison. An unchosen select arm can mask
   poison. Branching on poison or dividing by zero or poison causes immediate
@@ -51,7 +51,7 @@ Bitwright's [directional check](https://github.com/valeria-org/bitwright/blob/2e
   reference](https://releases.llvm.org/21.1.0/docs/LangRef.html#poison-values).
 - Signed minimum divided by minus one causes UB. For a poison dividend and
   minus one the pilot follows the possible-overflow rule in
-  [Bitwright 0.32.50](https://github.com/valeria-org/bitwright/blob/2e18b11ed0180a52ca6b86e7a9a53162d95ac9e9/bitwright/src/transform/encode.rs).
+  [Bitwright 0.34.0](https://github.com/valeria-org/bitwright/blob/d32b89676e8a44ebe1e75ac033a7e7b728170d27/bitwright/src/transform/encode.rs).
 - Repeated uses of one [freeze](https://llvm.org/docs/UndefinedBehavior.html#the-freeze-instruction)
   share a choice. Separate instructions have independent choices. The pilot
   enumerates all finite source assignments in the mismatch formula. At 64 or
@@ -69,6 +69,9 @@ Consider the cost of path multiplication and source choice expansion before
 using this experiment on a larger function.
 
 ## Reproduce
+
+The recorded timings use Bitwright 0.32.50. See the [version comparison](scaling.md#bitwright-034-recheck)
+for the corresponding revision and the 0.34.0 checks.
 
 From `experiments/foreign-ir`, with LLVM 21 development files and its shared
 library installed, run the following. Set `LLVM_SYS_211_PREFIX` to the

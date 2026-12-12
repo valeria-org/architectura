@@ -18,6 +18,19 @@ fn check(l: &Program, r: &Program, mode: Mode) -> Report {
 }
 
 #[test]
+fn replay_rejects_mismatched_input_and_choice_widths() {
+    for (key, width) in [
+        (0, Width::W16),
+        (1, Width::W1),
+        (2, Width::W8),
+        (1 << 32, Width::W16),
+    ] {
+        let model = vec![(SymbolKey::U64(key), BitVec::zero(width))];
+        assert_eq!(Input::try_from(model), Err(Stop::BadWitness));
+    }
+}
+
+#[test]
 fn same_graph_same_observations_and_replayed_models() {
     for (name, l, r) in cases() {
         for mode in MODES {

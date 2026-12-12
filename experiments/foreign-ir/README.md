@@ -11,11 +11,11 @@ the adoption decision. The original guarded scalar control follows.
 ## Guarded scalar comparison
 
 **Finding.** A host that already lowers to Bitwright can reuse a guarded
-scalar value with one context and no second lift. On these fixtures the
-shared implementation produced identical verdicts, witnesses, allocations,
-peak live heap, expression counts and solver work to direct Bitwright.
-The median latency differences ranged from −2.0% to +2.6%. There is no
-demonstrated speedup. Keep the helper experimental and keep the native
+scalar value with one context and no second lift. The original Bitwright
+0.32.50 comparison found identical verdicts, witnesses, allocations, peak
+live heap, expression counts and solver work with direct and shared builds.
+The [historical measurements](#historical-direct-vs-shared-comparison)
+showed no speedup. Keep the helper experimental and keep the native
 executor optional. Migrating a consumer makes sense only when it removes
 local code and passes that consumer's own tests.
 
@@ -37,7 +37,7 @@ successor discovery, operation semantics and the final decision. The
 alone. With `interop` the host uses Architectura's
 [guarded values](../../architectura/src/symex/guarded.rs). Neither path
 constructs an Architectura `Function`, `SymbolicProgram` or `ExprArena`.
-Both resolve the same Bitwright 0.32.50 with `prove`, `mba` and `eqsat`.
+Both resolve the same Bitwright 0.34.0 with `prove`, `mba` and `eqsat`.
 The control is a matched implementation of the fixture. The timings are
 specific to this experiment.
 
@@ -61,7 +61,11 @@ saved frontier by one step. A test proves agreement with a fresh lowering.
 This is one acyclic region with one known cut identity. General CFG
 invalidation, cyclic joins and calls remain host responsibilities.
 
-For every mismatching model, an independent Rust interpreter must reproduce
+The solver checks validity of the negated observation mismatch. A
+counterexample identifies one input where the observations differ. The
+same pair can agree on other inputs. Each assignment must have its
+declared width, including the full 16-bit count. Missing symbols default
+to zero. For every model, an independent Rust interpreter must reproduce
 the difference before the caller can report a witness. A failed replay is
 `Unknown(BadWitness)`. The first experiment let a speculative memory merge
 create a free base-cell symbol that the input model did not own. Replay
@@ -75,17 +79,85 @@ and explicit alias, zero-divisor, shift and domain mutations. They compare
 the computed payload and both bytes against concrete execution on 1,080
 input and program combinations. Unsupported calls, cancellation and
 exhausted step, expression, circuit or search budgets remain inconclusive.
+`compare_observing` exposes the full Bitwright unknown for every
+undecided slice in the live context, including any guard and exactness
+flag. Inspect the guard there before its context is dropped. Only a
+search-budget result resumes the same question. The compact `compare`
+report keeps the stop category. Other frontends can use `solve_observing`
+to inspect the same evidence across multiple questions on one budget.
+This fixture disables speculative simplification and case splitting to
+keep the solver budget explicit.
 A serial and a three-worker run compare the complete reports including work
-counts. The [LLVM tests](tests/llvm.rs) separately exercise directional
-refinement on four LLVM functions. See the [LLVM review](../../docs/llvm-symbolic-integration.md)
+counts. The [LLVM tests](tests/llvm.rs) check three directional
+refinements and replay reverse witnesses using Rust checked shifts,
+unsigned division and signed division. See the [LLVM review](../../docs/llvm-symbolic-integration.md)
 for why an equality test alone is insufficient.
 
-## Measurements
+## Bitwright 0.34.0 migration
 
-These historical results predate the additional memory, visit and replay
-charges below. Use the same revision for both builds in a new comparison.
+The migration comparison used revision `8bb5cd9d` as its candidate. It
+predates the additional memory, visit and replay charges below. Use the
+same revision for both builds in a new direct vs shared comparison.
 
-Measured on 2026-12-12 with Rust 1.100.1, release profile, x86-64 Windows
+The [migration results](migration.csv) compare two shared release builds.
+The baseline is Architectura v0.5.0 at `a89a10c2` with its standalone
+Bitwright 0.32.50 lockfile. The candidate uses 0.34.0 with the witness
+checks and unknown reporting described above. This comparison measures
+the integrated change. It cannot attribute a timing difference to
+Bitwright alone.
+
+To reproduce, build each revision with
+`cargo build --release --locked --manifest-path experiments/foreign-ir/Cargo.toml`
+and save each `foreign-ir` binary separately. Pass the two saved paths
+in baseline, candidate order from the repository root.
+
+```sh
+python experiments/foreign-ir/measure.py --shared-binaries ./before ./after > migration.csv
+```
+
+Measured on 2026-12-12 with Rust 1.100.1, x86-64 Windows MSVC, Intel Core
+i5-9600KF, one calling thread. The ABBA BAAB process order and timing
+method match the historical comparison below. Each call creates a fresh
+context and proof question after a process warmup. These measurements do
+not exercise a persistent expression cache. Each row gives the median of
+four process medians, in microseconds. Percentages use unrounded times.
+
+| Fixture | 0.32.50 µs | 0.34.0 µs | Change | Allocations old → new | New peak bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Identity | 23.91 | 23.65 | −1.1% | 183 → 167 | 5,011 |
+| Equivalent arithmetic | 991.61 | 969.65 | −2.2% | 1,228 → 1,212 | 124,042 |
+| Wrong zero-divisor result | 299.51 | 307.02 | +2.5% | 1,705 → 1,689 | 267,345 |
+| Changed definedness | 46.33 | 44.36 | −4.3% | 402 → 386 | 21,663 |
+| Truncated count | 482.00 | 488.38 | +1.3% | 1,747 → 1,731 | 266,882 |
+| Reversed aliasing stores | 227.77 | 223.09 | −2.1% | 933 → 911 | 98,796 |
+| Open cut | 22.99 | 22.77 | −1.0% | 183 → 167 | 5,011 |
+| Unsupported call | 15.48 | 15.06 | −2.7% | 123 → 113 | 4,431 |
+| Cancel after step four | 1.67 | 1.67 | −0.3% | 16 → 16 | 1,977 |
+| Cancel after a solver slice | 359.70 | 364.05 | +1.2% | 1,084 → 1,068 | 124,042 |
+
+Across 168,000 timed calls the builds agreed on all ten verdicts per
+suite, including two proofs, four independently replayed counterexamples
+and four inconclusive results. Each fixture retained identical expression
+and solver counts, including the arithmetic proof's 41 expressions, 382
+circuit nodes, 291 conflicts and 7,112 propagations in four slices.
+Allocation calls for one comparison of each fixture fell from 7,604 to
+7,460. Peak requested heap dropped by 36 bytes for identity, open cut and
+unsupported call. It was unchanged elsewhere. No measured call retained
+heap. The sum of the ten medians moved from 2,470.96 to 2,459.70 µs
+(−0.46%). This small difference gives little evidence of a speedup.
+
+**Cancellation latency needs follow-up.** The median of the four process
+p95 maximum intervals between polls rose from 240.95 to 329.70 µs on
+the zero-divisor mutation and from 240.35 to 301.65 µs on the truncated
+count. The corresponding p95 batch times per call rose from 313.22 to
+352.80 µs and from 489.66 to 523.94 µs. Individual process measurements
+varied. Recheck these tails under the intended load before tightening
+cancellation deadlines. The probe includes teardown and cannot identify
+which part of a backend call caused a delay.
+
+## Historical direct vs shared comparison
+
+Measured on 2026-12-12 with Bitwright 0.32.50, Rust 1.100.1, release profile, x86-64 Windows
 MSVC, Intel Core i5-9600KF, one calling thread. [Raw results](results.csv)
 include every sample summary, decision, input witness and counter.
 The [driver](measure.py) ran the two builds in the order ABBA BAAB, where A
@@ -136,8 +208,9 @@ steps, before solving and after every slice, including completed proofs.
 It creates no worker pool. The host can reduce work limits or discard a
 context at a request boundary.
 
-A separate 100-run probe per process recorded the largest interval between
-polls in each comparison, including initialization and teardown. In the
+The historical 0.32.50 run included a separate 100-run probe per process
+that recorded the largest interval between polls in each comparison,
+including initialization and teardown. In the
 shared arithmetic case the median of the four p95 intervals was 388 µs.
 Cancellation after the first slice took 377 µs from the start of the
 comparison, including the work done before cancellation. These times are

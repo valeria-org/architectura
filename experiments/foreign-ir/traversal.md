@@ -115,6 +115,9 @@ distinction between the two contracts.
 
 ## Reproduce
 
+The recorded timings use Bitwright 0.32.50. See the [version comparison](scaling.md#bitwright-034-recheck)
+for the corresponding revision and the 0.34.0 checks.
+
 From this directory use Rust 1.100.0. Only the last command needs LLVM 21.
 The JVM and Ghidra are only needed for the separate interoperability check.
 

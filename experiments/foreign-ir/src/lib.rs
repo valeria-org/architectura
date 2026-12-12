@@ -141,6 +141,24 @@ pub struct Input {
     pub count: u16,
 }
 
+impl Input {
+    // Eliminated symbols can be completed with zero because the interpreter
+    // checks the completed input. Never narrow a malformed assignment.
+    fn from_model(model: Vec<(SymbolKey, bitwright::BitVec)>) -> Result<Self, Stop> {
+        let mut input = Self::default();
+        for (key, value) in model {
+            let n = value.to_u64().ok_or(Stop::BadWitness)?;
+            match (key, value.width()) {
+                (SymbolKey::U64(0), Width::W8) => input.x = n as u8,
+                (SymbolKey::U64(1), Width::W8) => input.d = n as u8,
+                (SymbolKey::U64(2), Width::W16) => input.count = n as u16,
+                _ => return Err(Stop::BadWitness),
+            }
+        }
+        Ok(input)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Equal,
@@ -205,6 +223,27 @@ pub struct Budget<'a> {
 }
 
 impl Budget<'_> {
+    fn undecided(
+        &mut self,
+        cx: &Context,
+        reason: &Unknown,
+        prior_nodes: usize,
+        observe: &mut dyn FnMut(&Context, &Unknown),
+    ) -> Stop {
+        observe(cx, reason);
+        match reason.reason() {
+            Unknown::Budget { .. } => Stop::Search,
+            Unknown::TooLarge { nodes } => {
+                self.work.circuit_nodes = self
+                    .work
+                    .circuit_nodes
+                    .max(prior_nodes.saturating_add(*nodes));
+                Stop::Circuit
+            }
+            _ => Stop::Unsupported,
+        }
+    }
+
     pub fn poll(&mut self, cx: &Context) -> Result<(), Stop> {
         self.work.expressions = cx.len();
         if self.work.expressions > self.limits.expressions as usize {
@@ -449,6 +488,16 @@ pub type Model = Vec<(SymbolKey, bitwright::BitVec)>;
 /// The scalar result cannot carry an array assignment, so a refutation
 /// requiring one is inconclusive.
 pub fn solve(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Option<Model>, Stop> {
+    solve_observing(cx, mismatch, b, &mut |_, _| {})
+}
+
+/// As in [solve], with access to each undecided slice and its live guard.
+pub fn solve_observing(
+    cx: &mut Context,
+    mismatch: Expr,
+    b: &mut Budget<'_>,
+    observe: &mut dyn FnMut(&Context, &Unknown),
+) -> Result<Option<Model>, Stop> {
     b.step(cx)?;
     if b.work.circuit_nodes >= b.limits.circuit_nodes {
         return Err(Stop::Circuit);
@@ -489,6 +538,14 @@ pub fn solve(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Opt
         b.work.propagations = previous.propagations + stats.propagations;
         b.work.conflicts = previous.conflicts + stats.conflicts;
         b.work.decisions = previous.decisions + stats.decisions;
+        if let Outcome::Unknown(reason) = answer {
+            let stop = b.undecided(cx, &reason, previous.circuit_nodes, observe);
+            b.poll(cx)?;
+            if stop == Stop::Search {
+                continue;
+            }
+            return Err(stop);
+        }
         b.poll(cx)?;
         match answer {
             Outcome::Proved(_) => return Ok(None),
@@ -496,35 +553,19 @@ pub fn solve(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Opt
                 return Err(Stop::Unsupported)
             }
             Outcome::Refuted(model) => return Ok(Some(model)),
-            Outcome::Unknown(reason) if reason.is_budget() => continue,
-            Outcome::Unknown(Unknown::TooLarge { nodes }) => {
-                b.work.circuit_nodes = previous.circuit_nodes + nodes;
-                return Err(Stop::Circuit);
-            }
             _ => return Err(Stop::Unsupported),
         }
     }
     Err(Stop::Search)
 }
 
-fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict, Stop> {
-    let Some(model) = solve(cx, mismatch, b)? else {
-        return Ok(Verdict::Equal);
-    };
-    let mut input = Input::default();
-    for (key, v) in model {
-        let n = v.limbs()[0];
-        match key {
-            SymbolKey::U64(0) => input.x = n as u8,
-            SymbolKey::U64(1) => input.d = n as u8,
-            SymbolKey::U64(2) => input.count = n as u16,
-            _ => return Err(Stop::BadWitness),
-        }
-    }
-    Ok(Verdict::Different(input))
-}
-
-fn run(cx: &mut Context, l: Diamond, r: Diamond, b: &mut Budget<'_>) -> Result<Verdict, Stop> {
+fn run(
+    cx: &mut Context,
+    l: Diamond,
+    r: Diamond,
+    b: &mut Budget<'_>,
+    observe: &mut dyn FnMut(&Context, &Unknown),
+) -> Result<Verdict, Stop> {
     b.step(cx)?;
     // Cells 0 and 1 are seeded from x and d. Every address is 0, 1 or x&1.
     // State outside this two-cell fixture is explicitly zero so a symbolic
@@ -534,7 +575,10 @@ fn run(cx: &mut Context, l: Diamond, r: Diamond, b: &mut Budget<'_>) -> Result<V
     let left = Frontier::lower(cx, &mut memory, &inputs, l, b)?;
     let right = Frontier::lower(cx, &mut memory, &inputs, r, b)?;
     let mismatch = left.mismatch(cx, &inputs, right, b)?;
-    let verdict = prove(cx, mismatch, b)?;
+    let verdict = match solve_observing(cx, mismatch, b, observe)? {
+        None => Verdict::Equal,
+        Some(model) => Verdict::Different(Input::from_model(model)?),
+    };
     let incomplete = l.successor.is_none() || r.successor.is_none();
     match verdict {
         Verdict::Different(w) => {
@@ -570,7 +614,19 @@ pub fn compare(
     l: Diamond,
     r: Diamond,
     limits: Limits,
+    cancel: impl FnMut(&Work) -> bool,
+) -> Report {
+    compare_observing(l, r, limits, cancel, |_, _| {})
+}
+
+/// Inspect each undecided slice, including any guard and its exactness, in
+/// the original context before cancellation, resumption or teardown.
+pub fn compare_observing(
+    l: Diamond,
+    r: Diamond,
+    limits: Limits,
     mut cancel: impl FnMut(&Work) -> bool,
+    mut observe_unknown: impl FnMut(&Context, &Unknown),
 ) -> Report {
     let mut b = Budget {
         limits,
@@ -579,7 +635,7 @@ pub fn compare(
     };
     let mut cx = Context::new();
     cx.set_max_nodes(limits.expressions);
-    let answer = run(&mut cx, l, r, &mut b);
+    let answer = run(&mut cx, l, r, &mut b, &mut observe_unknown);
     let verdict = b.poll(&cx).and(answer).unwrap_or_else(Verdict::Unknown);
     Report {
         verdict,

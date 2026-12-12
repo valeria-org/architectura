@@ -28,6 +28,9 @@ PC. The job stops on failure or exhaustion of its 8,192 steps, 1,024 visits,
 
 ## Release measurements
 
+The recorded timings use Bitwright 0.32.50. See the [version comparison](scaling.md#bitwright-034-recheck)
+for the corresponding revision and the 0.34.0 checks.
+
 [Raw trials](scale-memory.csv) ran on a shared Linux x86-64 host with a
 Ryzen 9 7950X3D. Medians use seven fresh jobs per row. Times include
 context setup, execution, trace collection, exit checks and teardown.

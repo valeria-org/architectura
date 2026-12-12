@@ -12,6 +12,7 @@
 //! in range). Budgets bound the traversal as before.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::simplify::{KnownBits, UnsignedRange};
 use smallvec::SmallVec;
@@ -35,7 +36,8 @@ pub struct ExprFacts {
 }
 
 impl ExprFacts {
-    /// Exact little-endian limbs when every bit is known.
+    /// Exact little-endian limbs on defined inputs when every bit is known.
+    /// A constant value does not discharge `may_be_invalid`.
     pub fn constant_limbs(&self) -> Option<&[u64]> {
         self.known.constant_limbs()
     }
@@ -120,8 +122,10 @@ impl From<ExprError> for ExprFactError {
 }
 
 /// Query-local fact cache for an append-only [`ExprArena`].
+/// Switching arenas discards the previous arena's cached facts.
 #[derive(Clone, Debug)]
 pub struct ExprFactDb {
+    owner: Option<Arc<()>>,
     cache: Vec<Option<CachedFacts>>,
     node_budget: usize,
     work_budget: usize,
@@ -148,6 +152,7 @@ impl ExprFactDb {
     /// budgets for one uncached query.
     pub fn with_budgets(node_budget: usize, work_budget: usize) -> Self {
         Self {
+            owner: None,
             cache: Vec::new(),
             node_budget,
             work_budget,
@@ -189,8 +194,17 @@ impl ExprFactDb {
     where
         F: FnMut(SemanticOpId, u16, u16, &[KnownBits]) -> Option<KnownBits>,
     {
-        if self.semantic_generation != Some(semantic_generation) {
+        // ExprIds are local indices. Check ownership before even the first
+        // cache hit, including when both registries use the same generation.
+        let owner = arena.shadow.fact_owner();
+        if self.semantic_generation != Some(semantic_generation)
+            || self
+                .owner
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, owner))
+        {
             self.clear();
+            self.owner = Some(Arc::clone(owner));
             self.semantic_generation = Some(semantic_generation);
         }
         if let Some(facts) = cached(&self.cache, root) {
@@ -342,12 +356,13 @@ where
             .scalar()
             .expect("facts were requested at a scalar width");
         let mut f = sh.cx.facts(value).map_err(lift)?;
-        // A projection of an operation the shadow could not map is an opaque value there; its
-        // registry's known-bits transfer (over the arguments' facts) still describes it.
+        // An unmappable operation can still supply a known-bits transfer.
+        // Never reuse one whose extension contract failed validation.
         if let ExprView::SemanticProjection {
             op, output, args, ..
         } = view
             && !sh.semantics.contains_key(&op)
+            && !sh.rejected.contains(&op)
             && let Some(known_args) = args
                 .iter()
                 .map(|&a| cached(cache, a).map(CachedFacts::public_known))
@@ -377,12 +392,99 @@ fn cached(cache: &[Option<CachedFacts>], id: ExprId) -> Option<&CachedFacts> {
 mod tests {
     use architectura_core::{BinOp, CmpOp};
 
-    use super::{ExprFactDb, ExprFactError, ExprFactResource};
+    use super::{ExprFactDb, ExprFactError, ExprFactResource, ExprValueDefinedness};
     use crate::symex::ExprArena;
 
     #[test]
     fn scalar_cache_slots_fit_four_512_bit_masks_and_metadata() {
         assert!(size_of::<Option<super::CachedFacts>>() <= 4 * (512 / 8) + 64);
+    }
+
+    #[test]
+    fn switching_arenas_cannot_reuse_a_local_id_or_its_guard() {
+        let mut a = ExprArena::default();
+        let x = a.fresh_symbol(65).unwrap();
+        let y = a.fresh_symbol(65).unwrap();
+        let quotient = a.binary(BinOp::UDiv, x, y).unwrap();
+        let mut b = ExprArena::default();
+        let mut db = ExprFactDb::default();
+        let first = db.facts(&a, quotient).unwrap();
+        assert!(first.may_be_invalid);
+        assert_eq!(first.known.width(), 65);
+        assert!(db.clone().facts(&b, quotient).is_err());
+
+        for value in 0..2 {
+            b.imm(value, 13).unwrap();
+        }
+        let constant = b.imm(2, 13).unwrap();
+        assert_eq!(constant, quotient);
+        let second = db.facts(&b, constant).unwrap();
+        assert!(!second.may_be_invalid);
+        assert_eq!(second.known.width(), 13);
+        assert_eq!(second.constant_limbs(), Some(&[2][..]));
+        assert_eq!(db.facts(&a, quotient).unwrap(), first);
+    }
+
+    #[test]
+    fn constant_on_defined_inputs_keeps_its_guard_across_queries() {
+        use ExprValueDefinedness::{AlwaysDefined, MayBeInvalid, NeverDefined};
+        let mut arena = ExprArena::default();
+        let x = arena.fresh_symbol(13).unwrap();
+        let y = arena.fresh_symbol(13).unwrap();
+        let zero = arena.imm(0, 13).unwrap();
+        let quotient = arena.binary(BinOp::UDiv, x, y).unwrap();
+        let masked = arena.binary(BinOp::And, quotient, zero).unwrap();
+        let invalid = arena.compare(CmpOp::Eq, y, zero).unwrap();
+        let is_zero = arena.compare(CmpOp::Eq, masked, zero).unwrap();
+        let db = ExprFactDb::default();
+        for taken in [true, false, true] {
+            let facts = db
+                .known_bits_under(&arena, masked, invalid, taken)
+                .unwrap()
+                .unwrap();
+            if taken {
+                assert_eq!(facts.definedness, NeverDefined);
+                assert_eq!(facts.constant_limbs(), None);
+            } else {
+                assert_eq!(facts.definedness, AlwaysDefined);
+                assert_eq!(facts.constant_limbs(), Some(&[0][..]));
+            }
+            let base = db.known_bits(&arena, masked).unwrap();
+            assert_eq!(base.definedness, MayBeInvalid);
+            assert_eq!(base.constant_limbs(), Some(&[0][..]));
+        }
+        // A branch must be both defined and taken. Invalid inputs cannot
+        // witness a counterexample to masked == 0.
+        assert_eq!(
+            db.known_bits_under(&arena, y, is_zero, false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn one_bit_sign_extension_under_alternating_guards_spans_native_limbs() {
+        let mut arena = ExprArena::default();
+        let sign = arena.fresh_symbol(1).unwrap();
+        let signed = arena.sext(sign, 513).unwrap();
+        let unsigned = arena.zext(sign, 513).unwrap();
+        let db = ExprFactDb::default();
+        for taken in [true, false, true] {
+            let query = |root| {
+                db.known_bits_under(&arena, root, sign, taken)
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut expected = [if taken { u64::MAX } else { 0 }; 9];
+            expected[8] &= 1;
+            assert_eq!(query(signed).constant_limbs(), Some(&expected[..]));
+            let mut expected = [0; 9];
+            expected[0] = u64::from(taken);
+            assert_eq!(query(unsigned).constant_limbs(), Some(&expected[..]));
+        }
+        assert_eq!(
+            db.known_bits(&arena, signed).unwrap().constant_limbs(),
+            None
+        );
     }
 
     #[test]
