@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Trace individual memory bytes in the playground. Query overlapping stack stores, forward fully known loads and retain [fixed-image byte dependencies](docs/byte-provenance.md) when instruction effects become dead. Memory specialization remains opt-in.
 - Update optional symbolic execution and the standalone validation hosts to Bitwright 0.34.0. Consumers using `symex-interop` must align their direct Bitwright dependency. See the [migration guide](docs/symbolic-execution.md#bitwright-034).
 - Reduce cold symbolic simplification work by checking fault predicates only when a replacement needs validation and reusing temporary buffers within each call. See the [signed division measurements](experiments/bitwright/division.md).
 - Scope cached facts to their arena. Preserve contradictory paths and reject malformed symbolic extension results. Allow interrupted rewrites and saturation to be retried after increasing their budgets.
