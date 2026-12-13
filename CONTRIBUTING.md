@@ -42,6 +42,6 @@ LLVM 21 (`architectura --features llvm`), Lean 4 (`formal/`), CMake (`archsem-ca
 
 ## Contributor License Agreement & Code of Conduct
 
-- External contributors retain copyright and grant an exclusive worldwide licence for the full copyright term under the [Valeria Research Institute Exclusive Contributor Licence v2.0](https://github.com/valeria-org/.github/blob/464e2dd4a56d4b18e1152f6363aeb16cd93ad9ca/CLA.md). Read the terms before contributing. Follow the bot’s instructions to record acceptance for the current revision. The Institute’s registration is pending. Confirm the recipient and any required paperwork privately before merge. Do not post signed documents or personal information here.
+- External contributors keep copyright and grant exclusive worldwide rights for the full copyright term, including commercial use and relicensing. Read the [Valeria Research Institute Exclusive Contributor Licence v3.0](https://github.com/valeria-org/.github/blob/5aaf10f9e70461e5d678f9f4024314bf317696ea/CLA.md). Registration is pending. If you agree, post the bot’s exact statement as a new comment for the current revision. The comment and receipt are public.
 - Participation in this project is governed by our [Code of Conduct](CODE_OF_CONDUCT.md).
 - Architectura publishes its workspace crates under the [MIT License](LICENSE). Preserve the licenses and notices of third-party code and dependencies.
