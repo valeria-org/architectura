@@ -177,6 +177,7 @@ export function renderBytesView(container, ctx) {
   const { report, activeStep, eventIndex } = ctx;
   const steps = report.execution?.steps || [];
   const events = accesses(report);
+  const stopped = report.execution?.completed === false ? report.execution.halted_reason : null;
   const truncated = steps.some((s) => s.memory_events_truncated);
   const current = events.find(({ step, index }) => step === activeStep && index === eventIndex);
   const event = current?.event;
@@ -200,6 +201,7 @@ export function renderBytesView(container, ctx) {
             ${event ? `${event.bits}-bit ${esc(event.kind)} · ${esc(event.space)}` : "Byte origins"}</h2>
           <span class="mono muted">${esc(activeStep?.disassembly)}</span>
         </div>
+        ${stopped ? `<p class="notice notice-error">Incomplete execution. ${esc(stopped)}</p>` : ""}
         ${event ? `
           ${event.committed === false ? '<p class="notice notice-error">Uncommitted access. The step did not commit its effects.</p>' : ""}
           <div class="byte-lanes">${laneTable(event, steps, lane)}</div>

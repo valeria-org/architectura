@@ -80,6 +80,14 @@ async function inspect(browser) {
   await click("#analyze-btn");
   assert.ok(await page.isVisible("#error-banner"));
   assert.equal(await page.locator(".byte-table").count(), 0);
+  // An unsupported address calculation must not fabricate a memory event.
+  await page.selectOption("#arch-select", "aarch64");
+  await page.fill("#hex-input", "20 00 00 18 01 00 80 52 21 00 80 52");
+  await page.check("#map-code");
+  await click("#analyze-btn");
+  await click('[data-tab="bytes"]');
+  assert.match(await detail(), /Incomplete execution.*aarch64\.memory\.address/);
+  assert.equal(await page.locator(".byte-event").count(), 0);
   assert.deepEqual(errors, []);
   console.error("Chromium", browser.version(), "passed inspector checks");
   console.log("round,action,ms");

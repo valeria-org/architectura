@@ -29,6 +29,8 @@ The two native controls default to off for a fresh input. Examples can enable th
 - **Map code as data** (`sandbox.map_code`) makes the original input readable at the selected base. Initial memory rows take precedence, then executed stores. Writes affect data memory only. The sandbox does not re-decode modified instructions.
 - **Forward loads** (`sequence.forward_memory`) allows the Forward stage to assume private, non-faulting ordinary stack RAM and fixed, readable image bytes. It never uses the concrete register values or manual memory entries as constants. The browser skips stack analysis when block count times total bytes accessed by ordinary loads and stores exceeds 131,072. This bounds the estimated number of stack cells per dataflow map.
 
+The existing sandbox still needs a concrete model for each architecture-specific intrinsic. For example, an AArch64 load that requires `aarch64.memory.address` stops before the access. The inspector shows the reason for incomplete execution and only lists accesses that actually occurred.
+
 See [byte provenance and measurements](../docs/byte-provenance.md) for native queries, restrictions and benchmark commands.
 
 ## Building & Running Locally
