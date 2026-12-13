@@ -128,6 +128,7 @@ impl ExprArena {
             inner: Simplifier::new(max_work, max_work),
             max_work,
             cut: false,
+            node_limit: false,
         };
         roots
             .iter()
@@ -159,6 +160,8 @@ struct Searcher {
     /// reused from a call that was itself cut short. From then on what is found depends on the
     /// allowance, and is remembered as such: it must not answer a call that has more.
     cut: bool,
+    // A caller can raise the arena limit independently of the search allowance.
+    node_limit: bool,
 }
 
 impl Searcher {
@@ -180,6 +183,7 @@ impl Searcher {
             /// A node whose island was replaced by a candidate, searched below its atoms.
             Replaced(ExprId, ExprId),
         }
+        self.node_limit = false;
         let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
         // What to remember once the root is checked, with whether a cut preceded it.
         let mut found: Vec<(ExprId, ExprId, bool)> = Vec::new();
@@ -248,7 +252,10 @@ impl Searcher {
                         .collect();
                     let rebuilt = match arena.rebuild(id, &inputs) {
                         Ok(rebuilt) => rebuilt,
-                        Err(ExprError::NodeBudgetExceeded { .. }) => id,
+                        Err(ExprError::NodeBudgetExceeded { .. }) => {
+                            self.node_limit = true;
+                            id
+                        }
                         Err(e) => return Err(e),
                     };
                     found.push((id, rebuilt, self.cut));
@@ -277,10 +284,11 @@ impl Searcher {
 
     fn remember(&self, arena: &mut ExprArena, id: ExprId, done: ExprId, cut: bool, checked: bool) {
         // A final, checked answer is as good as any: keep it.
-        if !arena
-            .saturated
-            .get(&id)
-            .is_some_and(|old| old.checked && old.cut_at.is_none())
+        if !self.node_limit
+            && !arena
+                .saturated
+                .get(&id)
+                .is_some_and(|old| old.checked && old.cut_at.is_none())
         {
             let cut_at = cut.then_some(self.max_work);
             arena.saturated.insert(
@@ -326,7 +334,11 @@ impl Searcher {
         };
         let lifted = match Lifter::new().lift(arena, candidate) {
             Ok(Some(lifted)) => lifted,
-            Ok(None) | Err(ExprError::NodeBudgetExceeded { .. }) => return Ok(Search::Incomplete),
+            Ok(None) => return Ok(Search::Incomplete),
+            Err(ExprError::NodeBudgetExceeded { .. }) => {
+                self.node_limit = true;
+                return Ok(Search::Incomplete);
+            }
             Err(e) => return Err(e),
         };
         if lifted == id {
@@ -439,6 +451,22 @@ mod tests {
     use super::*;
     use crate::symex::shadow::tests::{build, reference, Rng};
     use crate::symex::{ExprView, SymbolId};
+
+    #[test]
+    fn raising_the_node_limit_allows_a_retry() {
+        let mut arena = ExprArena::default();
+        let x = arena.named_symbol("x", 32).unwrap();
+        let y = arena.named_symbol("y", 32).unwrap();
+        let z = arena.named_symbol("z", 32).unwrap();
+        let xy = arena.binary(BinOp::Mul, x, y).unwrap();
+        let xz = arena.binary(BinOp::Mul, x, z).unwrap();
+        let spread = arena.binary(BinOp::Add, xy, xz).unwrap();
+        arena.set_node_budget(arena.len()).unwrap();
+        assert_eq!(arena.saturate(spread).unwrap(), spread);
+        assert!(!arena.saturated.contains_key(&spread));
+        arena.set_node_budget(arena.len() + 8).unwrap();
+        assert_ne!(arena.saturate(spread).unwrap(), spread);
+    }
 
     #[test]
     fn saturation_finds_what_simplification_does_not() {
@@ -597,6 +625,7 @@ mod tests {
             inner: Simplifier::new(work, 0),
             max_work: 0,
             cut: false,
+            node_limit: false,
         };
         let mut starved = searcher(0);
         assert!(!starved.same_guard(&arena, Some(g), Some(l)).unwrap());

@@ -26,6 +26,10 @@ mod feasibility;
 #[cfg(test)]
 mod feasibility_legacy;
 mod fidelity;
+#[cfg(feature = "symex-interop")]
+pub mod guarded;
+#[cfg(not(feature = "symex-interop"))]
+mod guarded;
 mod obligation;
 mod policy;
 mod program;
@@ -220,3 +224,31 @@ pub use analysis::{
     ExpressionDependencySlice, ExpressionOperator, ExpressionOperatorCount, ExpressionProvenance,
     ExpressionStatistics, SymbolDependency, SymbolicOrigin, SymbolicProvenance,
 };
+
+/// Both native validators enumerate assignments in a u64. Oversized requests
+/// must fall back to refutation or Unknown, never wrap the space of inputs.
+fn exhaustive_cases(
+    widths: &[(bitwright::SymbolKey, bitwright::Width)],
+    limit: u32,
+) -> Option<u64> {
+    let total = widths
+        .iter()
+        .try_fold(0_u32, |n, (_, w)| n.checked_add(u32::from(w.bits())))?;
+    if total > limit {
+        return None;
+    }
+    1u64.checked_shl(total)
+}
+
+#[test]
+fn enumeration_never_wraps_at_the_counter_width() {
+    use bitwright::{SymbolKey, Width};
+    let word = (SymbolKey::U64(0), Width::W32);
+    assert_eq!(exhaustive_cases(&[], 0), Some(1));
+    assert_eq!(exhaustive_cases(std::slice::from_ref(&word), 31), None);
+    assert_eq!(
+        exhaustive_cases(std::slice::from_ref(&word), 32),
+        Some(1u64 << 32)
+    );
+    assert_eq!(exhaustive_cases(&[word.clone(), word], u32::MAX), None);
+}

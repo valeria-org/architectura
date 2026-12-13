@@ -109,15 +109,24 @@ export function renderStoryboardView(container, ctx) {
   const { scope, stage, selectedInsnGraph, selectedInsnIdx, showRemoved, activeStep, onSelectInsn } = ctx;
 
   if (scope === "sequence" && stage) {
-    renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved, activeStep, onSelectInsn);
+    renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved, activeStep, onSelectInsn, ctx.report.execution);
   } else if (selectedInsnGraph) {
     renderSingleStoryboard(container, selectedInsnGraph, showRemoved, activeStep);
   } else {
     container.innerHTML = `<div class="empty-state"><p class="empty-sub">No lifted semantics available for this selection.</p></div>`;
   }
+  container.querySelectorAll("[data-memory-step]").forEach((btn) => {
+    btn.addEventListener("click", () => ctx.onAccess(Number(btn.dataset.memoryStep)));
+  });
 }
 
-function renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved, activeStep, onSelectInsn) {
+function memoryLink(step) {
+  return step?.memory_events?.length
+    ? `<button type="button" class="byte-link" data-memory-step="${step.step_index}">Bytes · step ${step.step_index}</button>`
+    : "";
+}
+
+function renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved, activeStep, onSelectInsn, execution) {
   const insns = stage.instructions || [];
   const edges = stage.edges || [];
   const cfgEdges = stage.cfg_edges || [];
@@ -187,6 +196,7 @@ function renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved
               const incoming = incomingByInsn.get(idx) || [];
               const isPc = activeInsnIdx === idx;
               const isSel = selectedInsnIdx === idx;
+              const step = isPc ? activeStep : execution?.steps.find((s) => s.insn_index === idx && s.memory_events?.length);
 
               let blockDivider = "";
               if (multiBlock && insn.block_id !== lastBlockId) {
@@ -216,6 +226,7 @@ function renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved
                   ${isPc ? `<span class="tag tag-green">PC</span>` : ""}
                 </div>
                 <div class="ed-insn-actions">
+                  ${memoryLink(step)}
                   <span class="mono hint">${insn.raw_node_count} ops</span>
                   <button type="button" class="ed-drill-btn" data-drill="${idx}">Inspect →</button>
                 </div>
@@ -277,7 +288,7 @@ function renderSequenceStoryboard(container, stage, selectedInsnIdx, showRemoved
               ${
                 showRemoved && deadOuts.length
                   ? `<div class="ed-dead-summary">
-                      <span class="ed-meta-key" style="color:var(--am-red);opacity:0.8">dead</span>
+                      <span class="ed-meta-key" style="color:var(--arch-red);opacity:0.8">dead</span>
                       ${deadOuts
                         .map(
                           (o) =>
@@ -396,6 +407,7 @@ function renderSingleStoryboard(container, insn, showRemoved, activeStep) {
 
         <div class="ed-section-head">
           <span class="ed-title mono">I${insn.insn_index}: ${esc(insn.disassembly)}</span>
+          ${activeStep?.insn_index === insn.insn_index ? memoryLink(activeStep) : ""}
           <span class="mono hint">${esc(insn.control_summary)}</span>
         </div>
 
@@ -453,7 +465,7 @@ function renderSingleStoryboard(container, insn, showRemoved, activeStep) {
                 <div class="effect-formula mono">${esc(out.formula)}</div>
                 ${out.previous_formula ? `<div class="effect-prev mono">was: ${esc(out.previous_formula)}</div>` : ""}
                 ${liveD ? `<div class="live-inline">live: ${esc(liveD.old_hex)} → ${esc(liveD.new_hex)}</div>` : ""}
-                ${out.status_reason ? `<div class="hint" style="color:${isElim ? "var(--am-red)" : "var(--am-accent)"}">${esc(out.status_reason)}</div>` : ""}
+                ${out.status_reason ? `<div class="hint" style="color:${isElim ? "var(--arch-red)" : "var(--arch-accent)"}">${esc(out.status_reason)}</div>` : ""}
                 <div class="ed-meta-line" style="padding-left:0">
                   <span class="ed-meta-key">uses</span>
                   ${renderDepTokens(out.deps, insn.inputs)}
@@ -704,7 +716,7 @@ function renderMatrixShell(container, specLines, reads, rows) {
                     ${reads
                       .map((r) => {
                         const has = row.deps.includes(r.name) || row.deps.includes(r.parent);
-                        if (!has) return `<td style="text-align:center;color:var(--am-ink4);opacity:0.25">·</td>`;
+                        if (!has) return `<td style="text-align:center;color:var(--arch-ink4);opacity:0.25">·</td>`;
                         const role = row.roles[r.name] || row.roles[r.parent] || "uses";
                         const col = toneColorForName(r.parent, r.is_flag);
                         return `<td style="text-align:center"><span class="mx-cell-mark"><i class="port-dot" style="background:${col}"></i>${esc(role)}</span></td>`;
@@ -801,10 +813,7 @@ export function renderMicroarchView(container, ctx) {
   const detailsHost = container.querySelector("#micro-insn-details");
   function renderDetailsFor(idx) {
     const targetReport = allInsns[idx] || allInsns[0] || insnReport;
-    const targetGraph =
-      stage?.instructions?.find((g) => g.insn_index === targetReport?.index) ||
-      stage?.instructions?.[idx] ||
-      selectedInsnGraph;
+    const targetGraph = stage?.instructions?.find((g) => g.insn_index === targetReport?.index);
     renderMicroarchDetails(detailsHost, report, targetReport, targetGraph, stage);
   }
 
@@ -946,7 +955,7 @@ function renderMicroarchDetails(container, report, insnReport, selectedInsnGraph
             ${report.cfg_blocks
               .map(
                 (b) =>
-                  `<span><strong style="color:var(--am-accent)">BB#${b.block_id}</strong> <span class="muted">${esc(b.start_address)} · ${esc(formatTerminator(b.terminator))}</span></span>`
+                  `<span><strong style="color:var(--arch-accent)">BB#${b.block_id}</strong> <span class="muted">${esc(b.start_address)} · ${esc(formatTerminator(b.terminator))}</span></span>`
               )
               .join("")}
           </div>

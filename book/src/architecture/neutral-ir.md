@@ -91,9 +91,11 @@ Each `Fragment` carries a declared `SemanticFidelity` (coverage, determinism, ch
 1. **`RegisterSsa::build(&function, &arch)`**
    Promotes architectural parent registers (`ParentReg`) into SSA values with block-entry `RegisterPhi`s across diamonds and loops. Understands x86 nested GPR slices (`AL`/`AH`/`AX`/`EAX`/`RAX`), AArch64 `Wn`→`Xn` zero-extension, and vector parent clearing/merging policies.
 2. **`StackMemorySsa::build(&function, &arch)` & `optimize_stack_memory`**
-   Identifies exact, non-overlapping affine `SP ± const` slots when `SP` is stable and no call, unwind, atomic, conditional, or opaque memory boundary intervenes. Under `StackMemoryConfig::strict()`, no loads or stores are eliminated; under `assume_private_stack_accesses_non_faulting()`, dead private stack stores can be removed.
+   The public SSA builder identifies exact, non-overlapping `SP ± const` slots. For a stable stack pointer, the optimizer splits overlapping slots into byte cells and forwards a load only when all reaching paths agree on every byte. `StackMemoryConfig::strict()` preserves all accesses. Dead-store removal requires explicit permission and keeps a whole store when any byte is live. Use `Function::private_stack_byte_origins` to query the reaching stores and possible initial bytes, or `Function::forward_private_stack_loads` to specialize private, non-faulting stack RAM without removing stores.
 3. **`ConservativeMemorySsa::build(&function)` / `build_with_partition` & `MemoryDependencyGraph`**
    Assigns whole-memory tokens (`MemoryToken`) across arbitrary-address loads, stores, atomics, fences, opaque intrinsics, and call clobbers. Callers may supply a labeled `MemoryPartitionPolicy` to separate disjoint memory classes. `MemoryDependencyGraph::build` projects constant-address unit ranges (`MemoryDependencyRange`) and supports function-level memory backward slicing (`MemoryDependencyGraph::backward_slice`) without claiming general alias recovery.
+4. **`Function::specialize_image_loads`**
+   At a fixed layout the caller can provide an `ImageReader` for constant, non-faulting ordinary data. The report retains the load address and original bytes even when another pass removes the register write of the instruction that encoded them. Preserve these dependencies and revalidate them if the image changes. Moving or rewriting machine instructions requires separate validation of the layout and instruction stream.
 
 ## Retained Artifacts & External Observations
 

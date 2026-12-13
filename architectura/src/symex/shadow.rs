@@ -17,7 +17,7 @@
 
 use architectura_core::{BinOp, CmpOp, UnOp};
 use bitwright::{BitVec, CmpOpExt, Context, Expr, SymbolKey, Width};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::symex::expr::{ExprArena, ExprError, ExprKind, ExprNode};
 use crate::symex::ExprId;
@@ -78,6 +78,10 @@ pub(crate) struct Shadow {
     /// operation and its position in `mapped`.
     pub(crate) semantics:
         std::collections::HashMap<crate::symex::SemanticOpId, (bitwright::ext::ExtId, usize)>,
+    /// Custom extension contracts verified in this context, including refusals.
+    pub(super) checked: Vec<(crate::symex::SemanticOpDescriptor, bool)>,
+    /// Invoked operations whose contracts failed in the current registry.
+    pub(super) rejected: std::collections::HashSet<crate::symex::SemanticOpId>,
     /// The registry epoch `semantics` reflects and how many invocations it has seen under
     /// it (see `ExprArena::sync_semantics`).
     pub(crate) semantic_key: Option<(u64, usize)>,
@@ -89,18 +93,27 @@ pub(crate) struct Shadow {
 /// The arena's [`Shadow`]. Queries through a shared arena lock it; construction, which has the
 /// arena exclusively, does not.
 #[derive(Debug, Default)]
-pub(crate) struct ShadowCell(Mutex<Shadow>);
+pub(crate) struct ShadowCell {
+    inner: Mutex<Shadow>,
+    fact_owner: OnceLock<Arc<()>>,
+}
 
 impl ShadowCell {
+    /// A stable identity for external fact caches. The token survives arena
+    /// moves and prevents address reuse without keeping the arena alive.
+    pub(super) fn fact_owner(&self) -> &Arc<()> {
+        self.fact_owner.get_or_init(|| Arc::new(()))
+    }
+
     /// The shadow, for a query through a shared arena. No caller holds it across a call that
     /// locks it again.
     pub(crate) fn borrow_mut(&self) -> MutexGuard<'_, Shadow> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The shadow, without locking.
     pub(crate) fn get_mut(&mut self) -> &mut Shadow {
-        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
+        self.inner.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

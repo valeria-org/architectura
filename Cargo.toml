@@ -42,11 +42,12 @@ categories = ["development-tools", "emulators"]
 publish = ["crates-io"]
 
 [workspace.dependencies]
-architectura-core = { version = "0.3.0", path = "architectura-core" }
-architectura-lang = { version = "0.3.0", path = "architectura-lang" }
-architectura = { version = "0.3.0", path = "architectura" }
-archsem-examples = { version = "0.3.0", path = "archsem-examples" }
-bitwright = { version = "0.32.36", default-features = false, features = ["mba", "eqsat"] }
+architectura-core = { version = "0.6.0", path = "architectura-core" }
+architectura-lang = { version = "0.6.0", path = "architectura-lang" }
+# Workspace consumers choose their own features, including archsem-capi's symex switch.
+architectura = { version = "0.6.0", path = "architectura", default-features = false }
+archsem-examples = { version = "0.6.0", path = "archsem-examples" }
+bitwright = { version = "0.34.0", default-features = false, features = ["mba", "eqsat"] }
 fwasm = { package = "fWASM", version = "0.1.1" }
 flua = { package = "fLUA", version = "0.1", features = ["std"] }
 cildec = "0.1"

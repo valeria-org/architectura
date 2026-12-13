@@ -10,10 +10,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 
 use architectura_core::{BinOp, ChoiceKey, ChoiceKind, ChoiceScope, CmpOp, ExactBitVec, UnOp};
-use bitwright::engine::{Allowance, Budget, Engine, Run};
+use bitwright::engine::{Allowance, Engine, Run};
 use bitwright::{BitVec, Context, Expr, Query, SymbolKey, Truth, Width};
 
-use crate::symex::shadow::{binary, compare, unary};
+use crate::symex::guarded::Value as Meaning;
+use crate::symex::shadow::{compare, unary};
 use crate::symex::{
     InstructionValidationChoiceQuantifier, InstructionValidationObligation, ProofChoice,
     ProofChoiceDomain, ProofObligation, ProofObligationError, ProofObligationLimits,
@@ -55,18 +56,22 @@ impl Default for SmtLibConfig {
 /// [`ProofObligation`]s agree on their observable outputs.
 ///
 /// The emitted query asserts the negation of equivalence: `unsat` proves the
-/// obligations equivalent for all bit patterns, while `sat` yields a
-/// counterexample model.
+/// obligations equivalent under the selected domains and path assumptions,
+/// while `sat` yields a counterexample model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtLibEquivConfig {
-    /// Base SMT-LIB2 script formatting options.
+    /// Unlike single-obligation export, equivalence leaves definedness roots
+    /// unasserted by default. Forcing both sides to be defined would exclude
+    /// the very inputs on which output validity differs. Set
+    /// `assert_definedness_roots` only for an explicitly restricted domain.
     pub smtlib: SmtLibConfig,
     /// Explicit subset of outputs to compare. When `None`, the sorted union of
     /// outputs from both obligations is checked.
     pub outputs: Option<Vec<ProofOutputKind>>,
     /// Unify choices with identical `(kind, scope, correlation, occurrence)`
-    /// across both obligations. Sound for translation validation of a rewrite
-    /// of one instruction; leave `false` when comparing independent sequences.
+    /// across both obligations when widths match. Both domain restrictions
+    /// apply to the shared choice, so disjoint domains make the query vacuous.
+    /// Leave `false` when comparing independent sequences.
     pub correlate_choices: bool,
     /// Require both sides to agree on definedness (`lhs_def == rhs_def`) as
     /// well as on values wherever defined. Defaults to `true`.
@@ -80,7 +85,10 @@ pub struct SmtLibEquivConfig {
 impl Default for SmtLibEquivConfig {
     fn default() -> Self {
         Self {
-            smtlib: SmtLibConfig::default(),
+            smtlib: SmtLibConfig {
+                assert_definedness_roots: false,
+                ..SmtLibConfig::default()
+            },
             outputs: None,
             correlate_choices: false,
             check_definedness: true,
@@ -589,7 +597,7 @@ pub struct ObligationEquivConfig {
     pub max_exhaustive_bits: u32,
     /// Random assignments sampled for refutation when exhaustion is infeasible.
     pub samples: u32,
-    /// Per-obligation rewrite work budget for bitwright.
+    /// Work per Bitwright rewrite call (each side, then their XOR if needed).
     pub max_engine_work: u64,
     /// Deterministic PRNG seed for refutation sampling.
     pub seed: u64,
@@ -935,7 +943,6 @@ impl<'a> EmitContext<'a> {
                         occurrence,
                     };
 
-                    let mut emit_domain = true;
                     if let Some(shared) = shared_choices.as_deref_mut() {
                         if let Some((shared_name, shared_bits)) = shared.get(&key)
                             && *shared_bits == term.bits
@@ -947,7 +954,6 @@ impl<'a> EmitContext<'a> {
                             )
                             .unwrap();
                             writeln!(out, "(define-fun {local_def} () Bool true)").unwrap();
-                            emit_domain = false;
                         } else {
                             if self.emit_comments {
                                 writeln!(
@@ -976,9 +982,8 @@ impl<'a> EmitContext<'a> {
                         writeln!(out, "(define-fun {local_def} () Bool true)").unwrap();
                     }
 
-                    if emit_domain {
-                        emit_choice_domain(out, &local_val, term.bits, choice)?;
-                    }
+                    // A shared symbol may have a different restriction on each side.
+                    emit_choice_domain(out, &local_val, term.bits, choice)?;
                 }
                 ProofTermOp::Binary { op, left, right } => {
                     let in_bits = self.term_bits(left)?;
@@ -1262,17 +1267,17 @@ fn smt_binop(
             ))
         }
         BinOp::Rol | BinOp::Ror => {
-            let zero = bv_zero(in_bits);
             let w_lit = bv_u64(u64::from(in_bits), in_bits);
-            let expr = if matches!(op, BinOp::Rol) {
-                format!(
-                    "(ite (= {b} {zero}) {a} (bvor (bvshl {a} {b}) (bvlshr {a} (bvsub {w_lit} {b}))))"
-                )
+            let (first, second) = if matches!(op, BinOp::Rol) {
+                ("bvshl", "bvlshr")
             } else {
-                format!(
-                    "(ite (= {b} {zero}) {a} (bvor (bvlshr {a} {b}) (bvshl {a} (bvsub {w_lit} {b}))))"
-                )
+                ("bvlshr", "bvshl")
             };
+            // Match Bitwright's totalized value when definedness is ignored.
+            // A zero rotation shifts the second term by the full width, yielding zero.
+            let expr = format!(
+                "(let ((rot_count (bvurem {b} {w_lit}))) (bvor ({first} {a} rot_count) ({second} {a} (bvsub {w_lit} rot_count))))"
+            );
             Ok((expr, Some(format!("(bvult {b} {w_lit})"))))
         }
         BinOp::AddSatU => {
@@ -1603,6 +1608,7 @@ fn resolve_smt_output(
 
 // ───────────────────── bitwright in-process prover internals ─────────────────────
 
+#[derive(Debug)]
 enum BwStop {
     Smt(SmtLibError),
     Unsupported(String),
@@ -1613,6 +1619,15 @@ struct BwMeaning {
     value: Expr,
     invalid: Option<Expr>,
     bits: u16,
+}
+
+impl From<BwMeaning> for Meaning {
+    fn from(v: BwMeaning) -> Self {
+        Self {
+            value: v.value,
+            invalid: v.invalid,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1657,16 +1672,30 @@ impl BwSymbolTable {
     }
 
     fn describe(&self, model: &[(SymbolKey, BitVec)]) -> Option<Vec<(String, ExactBitVec)>> {
+        // A choice occurrence is local to its scope and correlation key. Reserve
+        // all original labels, even if a partial witness omits one of the choices.
+        let mut counts = HashMap::new();
+        for label in self.names.values() {
+            *counts.entry(label.as_str()).or_insert(0_usize) += 1;
+        }
         let mut out = Vec::with_capacity(model.len());
         for (key, value) in model {
             let SymbolKey::U64(id) = *key else {
                 continue;
             };
-            let label = self
-                .names
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| format!("sym_{id}"));
+            let mut label = self.names.get(&id)?.clone();
+            if counts[label.as_str()] > 1
+                && self
+                    .by_name
+                    .get(&label)
+                    .is_none_or(|(named, _, _)| *named != id)
+            {
+                // Keep caller-chosen names unchanged, including names with suffixes.
+                write!(label, "#{id}").unwrap();
+                while counts.contains_key(label.as_str()) {
+                    label.push('~');
+                }
+            }
             let exact = ExactBitVec::new(value.width().bits(), value.limbs()).ok()?;
             out.push((label, exact));
         }
@@ -1801,7 +1830,7 @@ fn translate_term_bw(
         ProofTermOp::Binary { op, left, right } => {
             let a = get(left)?;
             let b = get(right)?;
-            let Some((value, trap)) = binary(cx, *op, a.value, b.value)
+            let Some(result) = Meaning::architectural_binary(cx, *op, a.into(), b.into())
                 .map_err(|e| BwStop::Unsupported(e.to_string()))?
             else {
                 return Err(BwStop::Smt(SmtLibError::UnsupportedBinOp {
@@ -1809,10 +1838,9 @@ fn translate_term_bw(
                     op: *op,
                 }));
             };
-            let inner = bw_either(cx, a.invalid, b.invalid)?;
             BwMeaning {
-                value,
-                invalid: bw_either(cx, inner, trap)?,
+                value: result.value,
+                invalid: result.invalid,
                 bits: term.bits,
             }
         }
@@ -1895,11 +1923,11 @@ fn translate_term_bw(
             let c = get(condition)?;
             let t = get(if_true)?;
             let f = get(if_false)?;
-            let val = cx.select(c.value, t.value, f.value).map_err(bw)?;
-            let inner = bw_either(cx, c.invalid, t.invalid)?;
+            let result = Meaning::strict_select(cx, c.into(), t.into(), f.into())
+                .map_err(|e| BwStop::Unsupported(e.to_string()))?;
             BwMeaning {
-                value: val,
-                invalid: bw_either(cx, inner, f.invalid)?,
+                value: result.value,
+                invalid: result.invalid,
                 bits: term.bits,
             }
         }
@@ -2035,22 +2063,37 @@ impl BwProver<'_> {
     }
 
     fn simplify(&mut self, cx: &mut Context, e: Expr) -> Expr {
-        let mut budget = Budget::UNLIMITED;
-        let work = self.config.max_engine_work;
-        budget.node_visits = work;
-        budget.candidates = work;
-        budget.match_steps = work;
-        budget.rewrites = work;
-        budget.new_nodes = work;
-        budget.fact_work = work;
-        budget.pass_work = work;
-        budget.mba_calls = 0;
-        budget.eqsat_nodes = 0;
-        budget.eqsat_work = 0;
+        let budget = super::simplify::rewrite_budget(self.config.max_engine_work);
         let mut allowance = Allowance::new(budget);
         self.engine
             .run(cx, &[e], Run::default().with_allowance(&mut allowance))
             .map_or(e, |outcome| outcome.roots[0].expr)
+    }
+
+    /// Rewriting can eliminate an input. Complete the assignment at its original
+    /// widths and require the original, guarded pair to reproduce the mismatch.
+    fn replay(
+        cx: &mut Context,
+        a: Expr,
+        b: Expr,
+        values: Vec<(SymbolKey, BitVec)>,
+    ) -> Result<BwEquality, String> {
+        let mut model: BTreeMap<_, _> = values.into_iter().collect();
+        for id in cx.symbols_in(&[a, b]).map_err(|e| e.to_string())? {
+            let key = cx.symbol_key(id).ok_or("missing input key")?;
+            let width = cx.symbol_width(id).ok_or("missing input width")?;
+            model
+                .entry(key.clone())
+                .or_insert_with(|| BitVec::zero(width));
+        }
+        let model: Vec<_> = model.into_iter().collect();
+        let out = cx
+            .eval(&[a, b], model.as_slice())
+            .map_err(|e| e.to_string())?;
+        if out[0] == out[1] {
+            return Err("counterexample failed to replay on original terms".to_owned());
+        }
+        Ok(BwEquality::Different(Some(model)))
     }
 
     fn equal(&mut self, cx: &mut Context, a: Expr, b: Expr) -> Result<BwEquality, String> {
@@ -2079,14 +2122,13 @@ impl BwProver<'_> {
             .iter()
             .filter_map(|&s| Some((cx.symbol_key(s)?.clone(), cx.symbol_width(s)?)))
             .collect();
-        let total: u32 = widths.iter().map(|(_, w)| u32::from(w.bits())).sum();
         let differs = |cx: &mut Context, values: &[(SymbolKey, BitVec)]| -> Result<bool, String> {
             let out = cx.eval(&[sa, sb], values).map_err(bw)?;
             Ok(out[0] != out[1])
         };
 
-        if total <= self.config.max_exhaustive_bits {
-            for k in 0..(1u64 << total) {
+        if let Some(cases) = super::exhaustive_cases(&widths, self.config.max_exhaustive_bits) {
+            for k in 0..cases {
                 let mut at = 0;
                 let values: Vec<(SymbolKey, BitVec)> = widths
                     .iter()
@@ -2100,7 +2142,7 @@ impl BwProver<'_> {
                     })
                     .collect::<Result<_, String>>()?;
                 if differs(cx, &values)? {
-                    return Ok(BwEquality::Different(Some(values)));
+                    return Self::replay(cx, a, b, values);
                 }
             }
             return Ok(BwEquality::Equal);
@@ -2128,7 +2170,7 @@ impl BwProver<'_> {
                 })
                 .collect();
             if differs(cx, &values)? {
-                return Ok(BwEquality::Different(Some(values)));
+                return Self::replay(cx, a, b, values);
             }
         }
         Ok(BwEquality::Unknown)
@@ -2139,6 +2181,213 @@ impl BwProver<'_> {
 mod tests {
     use super::*;
     use crate::symex::{ExprArena, ProofObligationBuilder};
+
+    #[test]
+    fn rotations_wrap_only_the_payload_count() {
+        for (op, expected, first) in [(BinOp::Rol, 2, "bvshl"), (BinOp::Ror, 128, "bvlshr")] {
+            let mut arena = ExprArena::default();
+            let one = arena.constant(&[1], 8).unwrap();
+            let nine = arena.constant(&[9], 8).unwrap();
+            let rotated = arena.binop(op, one, nine, 8).unwrap();
+            let expected = arena.constant(&[expected], 8).unwrap();
+            let side = |value| {
+                let mut builder = ProofObligationBuilder::new(&arena, 0);
+                builder
+                    .output(ProofOutputKind::Named("out".into()), value)
+                    .unwrap();
+                builder.build(&ProofObligationLimits::STANDARD).unwrap()
+            };
+            let (lhs, rhs) = (side(rotated), side(expected));
+            // The builder adds a separate definedness root. The native checker
+            // defers such obligations to SMT rather than dropping the guard.
+            let report = check_obligation_equivalence(&lhs, &rhs, &Default::default()).unwrap();
+            assert!(matches!(
+                report.outcome,
+                ObligationEquivOutcome::Unknown { .. }
+            ));
+            let term = lhs
+                .terms
+                .iter()
+                .find(|t| matches!(t.op, ProofTermOp::Binary { .. }))
+                .unwrap();
+            let ProofTermOp::Binary { left, right, .. } = &term.op else {
+                unreachable!()
+            };
+            let mut cx = Context::new();
+            let terms =
+                translate_obligation_bw(&mut cx, &mut BwSymbolTable::default(), &lhs, "lhs", None)
+                    .unwrap();
+            let result = terms[&term.name];
+            let inputs: &[(SymbolKey, BitVec)] = &[];
+            let out = cx
+                .eval(&[result.value, result.invalid.unwrap()], inputs)
+                .unwrap();
+            assert_eq!(out[0].to_u64(), arena.constant_u64(expected).unwrap());
+            assert_eq!(out[1], BitVec::one(Width::W1));
+
+            let mut config = SmtLibEquivConfig::default();
+            let script = export_equivalence_smtlib2(&lhs, &rhs, &config).unwrap();
+            let guard = lhs
+                .roots
+                .iter()
+                .find(|r| matches!(r.kind, ProofRootKind::Definedness { .. }))
+                .unwrap();
+            let restriction = format!("(assert (= lhs_{} #b1))", guard.term);
+            assert!(!script.contains(&restriction));
+            assert!(script.contains(&format!("(not (= lhs_{}_def rhs_", term.name)));
+            config.smtlib.assert_definedness_roots = true;
+            let restricted = export_equivalence_smtlib2(&lhs, &rhs, &config).unwrap();
+            assert!(restricted.contains(&restriction));
+            assert!(script.contains(&format!("(bvurem lhs_{right} #x08)")));
+            assert!(script.contains(&format!("({first} lhs_{left} rot_count)")));
+            assert!(script.contains(&format!("(bvult lhs_{right} #x08)")));
+        }
+    }
+
+    #[test]
+    fn replay_labels_distinguish_choices_and_keep_named_inputs() {
+        let mut cx = Context::new();
+        let mut symbols = BwSymbolTable::default();
+        let choice = "lhs.choice.Unspecified.0";
+        for label in [choice, choice, "unique"] {
+            assert!(symbols.fresh(&mut cx, label.into(), 8).is_ok());
+        }
+        let suffixed = format!("{choice}#0");
+        for name in [choice, suffixed.as_str()] {
+            assert!(symbols.intern_named(&mut cx, name, 8).is_ok());
+        }
+        let model: Vec<_> = (0..5)
+            .map(|id| {
+                (
+                    SymbolKey::U64(id),
+                    BitVec::from_limbs(Width::W8, &[id]).unwrap(),
+                )
+            })
+            .collect();
+        let described = symbols.describe(&model).unwrap();
+        let labels: BTreeMap<_, _> = described.iter().cloned().collect();
+        assert_eq!(labels.len(), model.len());
+        assert_eq!(labels[choice].as_u64(), Some(3));
+        assert_eq!(labels[&suffixed].as_u64(), Some(4));
+        assert_eq!(labels["unique"].as_u64(), Some(2));
+        let partial = symbols.describe(&model[..1]).unwrap();
+        assert!(described.contains(&partial[0]));
+    }
+
+    #[test]
+    fn replay_completes_eliminated_inputs_and_rejects_spurious_witnesses() {
+        let mut cx = Context::new();
+        let x = cx.symbol(SymbolKey::U64(0), Width::W128).unwrap();
+        let narrow = Width::new(7).unwrap();
+        let y = cx.symbol(SymbolKey::U64(1), narrow).unwrap();
+        let b = cx.sext(y, Width::W128).unwrap();
+        let a = cx.add(x, b).unwrap();
+        // The reduced question x != 0 no longer mentions y.
+        let candidate = |x| vec![(SymbolKey::U64(0), x)];
+        let found = BwProver::replay(&mut cx, a, b, candidate(BitVec::ones(Width::W128))).unwrap();
+        let BwEquality::Different(Some(model)) = found else {
+            panic!("missing counterexample");
+        };
+        assert_eq!(model[1], (SymbolKey::U64(1), BitVec::zero(narrow)));
+        let out = cx.eval(&[a, b], model.as_slice()).unwrap();
+        assert_ne!(out[0], out[1]);
+        assert!(BwProver::replay(&mut cx, a, b, candidate(BitVec::zero(Width::W128))).is_err());
+    }
+
+    #[test]
+    fn samples_can_refute_definedness_but_cannot_prove_it() {
+        let mut cx = Context::new();
+        let x = cx.symbol(SymbolKey::U64(0), Width::W128).unwrap();
+        let zero = cx.zero(Width::W128).unwrap();
+        let total = BwMeaning {
+            value: x,
+            invalid: None,
+            bits: 128,
+        };
+        let partial = BwMeaning {
+            invalid: Some(cx.ne(x, zero).unwrap()),
+            ..total
+        };
+        let check = |cx: &mut Context, samples| {
+            let config = ObligationEquivConfig {
+                max_exhaustive_bits: 0,
+                max_engine_work: 0,
+                samples,
+                ..ObligationEquivConfig::default()
+            };
+            BwProver {
+                engine: Engine::standard(),
+                config: &config,
+                rng: config.seed,
+            }
+            .check_pair(cx, partial, total, true)
+            .unwrap()
+        };
+        // At x = 0 both are defined. A second sample refutes equality elsewhere.
+        assert!(matches!(check(&mut cx, 1), BwDecision::Unknown));
+        let BwDecision::Refuted(ObligationEquivMismatchKind::Definedness, Some(model)) =
+            check(&mut cx, 2)
+        else {
+            panic!("missing definedness counterexample");
+        };
+        assert_eq!(model, [(SymbolKey::U64(0), BitVec::ones(Width::W128))]);
+    }
+
+    #[test]
+    fn native_unknown_keeps_path_guards_in_the_smt_query() {
+        let mut arena = ExprArena::default();
+        let x = arena.named_symbol("x", 7).unwrap();
+        let y = arena.named_symbol("y", 7).unwrap();
+        let guard = arena.compare(CmpOp::Eq, x, y).unwrap();
+        let side = |value| {
+            let mut builder = ProofObligationBuilder::new(&arena, 0);
+            builder.assumption(guard).unwrap();
+            builder
+                .output(ProofOutputKind::Named("out".into()), value)
+                .unwrap();
+            builder.build(&ProofObligationLimits::STANDARD).unwrap()
+        };
+        let (lhs, rhs) = (side(x), side(y));
+        let report =
+            check_obligation_equivalence(&lhs, &rhs, &ObligationEquivConfig::default()).unwrap();
+        assert!(matches!(
+            report.outcome,
+            ObligationEquivOutcome::Unknown { .. }
+        ));
+        let script = export_equivalence_smtlib2(&lhs, &rhs, &SmtLibEquivConfig::default()).unwrap();
+        assert!(script.contains("(assert (and lhs_"));
+        assert!(script.contains("(assert (and rhs_"));
+    }
+
+    #[test]
+    fn correlated_choices_keep_both_domain_restrictions() {
+        let side = |min: &'static [u64], max: &'static [u64]| {
+            let mut arena = ExprArena::default();
+            let value = arena
+                .choice(architectura_core::ChoiceRequest {
+                    kind: ChoiceKind::Unspecified,
+                    scope: ChoiceScope::ProducedValue,
+                    correlation: None,
+                    bits: 8,
+                    domain: architectura_core::ChoiceDomainRef::UnsignedRange { min, max },
+                })
+                .unwrap();
+            let mut builder = ProofObligationBuilder::new(&arena, 0);
+            builder
+                .output(ProofOutputKind::Named("out".into()), value)
+                .unwrap();
+            builder.build(&ProofObligationLimits::STANDARD).unwrap()
+        };
+        let (lhs, rhs) = (side(&[2], &[5]), side(&[3], &[6]));
+        let config = SmtLibEquivConfig {
+            correlate_choices: true,
+            ..Default::default()
+        };
+        let script = export_equivalence_smtlib2(&lhs, &rhs, &config).unwrap();
+        assert!(script.contains("(bvule #x02 lhs_"));
+        assert!(script.contains("(bvule #x03 rhs_"));
+        assert!(!script.contains("(declare-const rhs_"));
+    }
 
     #[test]
     fn bv_literal_formats_exact_widths_and_hex_or_binary() {

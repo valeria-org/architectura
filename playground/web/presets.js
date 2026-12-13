@@ -198,6 +198,38 @@ export const PRESETS = {
         },
       ],
     },
+    {
+      name: "Code as data · RIP-relative byte load",
+      description:
+        "With code mapped, I0 reads 0x33 from I1’s immediate. XOR overwrites ECX, so DCE can remove I1’s register write.",
+      base: "0x401000",
+      hex: "0f b6 05 02 00 00 00 b9 44 33 22 11 31 c9",
+      defaultExitLiveness: "ignore_flags",
+      mapCode: true,
+      forwardMemory: true,
+      defaultTab: "bytes",
+      statePresets: [
+        { label: "Instruction bytes", registers: {}, memory: [] },
+        {
+          label: "Override with 0x7e",
+          registers: {},
+          memory: [{ address: "0x401009", hex: "7e" }],
+        },
+      ],
+    },
+    {
+      name: "Stack bytes · partial overwrite and reload",
+      description:
+        "I0 stores 0x11223344 at RSP. I1 overwrites byte 1 with 0xaa. Follow each byte of the reload to see how EAX becomes 0x1122aa44.",
+      base: "0x401000",
+      hex: "c7 04 24 44 33 22 11 c6 44 24 01 aa 8b 04 24",
+      defaultExitLiveness: "ignore_flags",
+      forwardMemory: true,
+      defaultTab: "bytes",
+      statePresets: [
+        { label: "RSP = 0x1000", registers: { RSP: "0x1000" }, memory: [] },
+      ],
+    },
   ],
 
   x86_32: [

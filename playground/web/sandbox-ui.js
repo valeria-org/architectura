@@ -142,6 +142,7 @@ export function renderInitEditor(container, state, callbacks) {
   });
 
   container.querySelectorAll("input").forEach((inp) => {
+    inp.addEventListener("input", () => callbacks.onDraft(collectState()));
     inp.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -153,6 +154,7 @@ export function renderInitEditor(container, state, callbacks) {
 
 export function renderStepperPanel(container, execution, stepIndex, opts, callbacks) {
   if (!execution || !execution.steps || !execution.steps.length) {
+    container.replaceChildren();
     container.classList.add("hidden");
     return;
   }
@@ -167,15 +169,15 @@ export function renderStepperPanel(container, execution, stepIndex, opts, callba
 
   const outcomeColor =
     step.outcome === "Fault" || step.outcome === "Boundary"
-      ? "var(--am-red)"
+      ? "var(--arch-red)"
       : step.outcome === "BranchTaken" ||
         step.outcome === "Return" ||
         step.outcome === "ExitSequence" ||
         step.outcome === "Stop"
-      ? "var(--am-green)"
+      ? "var(--arch-green)"
       : step.outcome === "BranchNotTaken"
-      ? "var(--am-amber)"
-      : "var(--am-accent)";
+      ? "var(--arch-amber)"
+      : "var(--arch-accent)";
 
   const scenarioLinks = statePresets
     .map(
@@ -197,7 +199,7 @@ export function renderStepperPanel(container, execution, stepIndex, opts, callba
         ${step.mem_deltas
           .map(
             (m) =>
-              `<span class="delta-item is-mem">mem[${esc(m.address)}] <span class="muted">${esc(m.old_hex)}</span> → ${esc(m.new_hex)}</span>`
+              `<span class="delta-item is-mem">${esc(m.space || "mem")}[${esc(m.address)}] <span class="muted">${esc(m.old_hex)}</span> → ${esc(m.new_hex)}</span>`
           )
           .join("")}
         ${step.choices
@@ -226,6 +228,9 @@ export function renderStepperPanel(container, execution, stepIndex, opts, callba
 
         <div class="dock-step-info">
           <span class="mono" style="color:var(--text-primary);font-weight:500">${esc(step.disassembly)}</span>
+          ${opts.showBytesLink && step.memory_events?.length
+            ? '<button type="button" class="byte-link" id="dock-bytes">Inspect bytes →</button>'
+            : ""}
           <span class="mono" style="color:${outcomeColor};font-size:11.5px">${esc(step.outcome)}</span>
           <span class="muted" style="font-size:11.5px">${esc(step.outcome_detail)}</span>
         </div>
@@ -296,6 +301,7 @@ export function renderStepperPanel(container, execution, stepIndex, opts, callba
   container.querySelector("#step-fwd")?.addEventListener("click", () => callbacks.onSetStep(clamped + 1));
   container.querySelector("#step-end")?.addEventListener("click", () => callbacks.onSetStep(maxIdx));
   container.querySelector("#dock-edit-state")?.addEventListener("click", () => callbacks.onOpenInitEditor?.());
+  container.querySelector("#dock-bytes")?.addEventListener("click", () => callbacks.onAccess(clamped));
   container.querySelector("#dock-toggle")?.addEventListener("click", () => callbacks.onToggleCollapse?.());
 
   container.querySelectorAll("[data-dock-sp]").forEach((btn) => {

@@ -5,7 +5,7 @@
 //! aliasing via `architectura::ir::register_view`), capturing before/after
 //! snapshots and exact deltas at every step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use architectura::ir::{
     register_view, BlockValue, CfgTarget, Function, ParentReg, RegisterView, Terminator, WriteKind,
@@ -19,7 +19,7 @@ use architectura::reference::{
 use architectura_core::{
     AddrSpace, AddressableUnitWidth, ArchManifest, ChoiceBits, ChoiceContext, ChoiceSpec,
     ControlCaseConstant, MemoryAccessRequest, MemoryEndian, RegisterDesc, RegisterWritePolicy,
-    ResourceLimits,
+    ResourceLimits, TransferMask,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,9 @@ pub struct SandboxConfig {
     /// Initial sparse memory bytes at specified addresses.
     #[serde(default)]
     pub memory: Vec<MemoryInit>,
+    /// Make the native instruction bytes readable as data below explicit overrides.
+    #[serde(default)]
+    pub map_code: bool,
     /// Policy for `Choice` requests (`"zero"` = minimum valid value, `"one"` = prefer 1 when valid).
     #[serde(default = "default_choice_policy")]
     pub choice_policy: String,
@@ -64,6 +67,7 @@ impl Default for SandboxConfig {
         Self {
             registers: BTreeMap::new(),
             memory: Vec::new(),
+            map_code: false,
             choice_policy: default_choice_policy(),
             max_steps: default_max_steps(),
         }
@@ -101,10 +105,64 @@ pub struct MemSnapshotEntry {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MemDeltaEntry {
+    pub space: String,
     pub address: String,
     pub bits: u16,
     pub old_hex: String,
     pub new_hex: String,
+}
+
+/// Byte offsets are in ascending memory order, independent of scalar endianness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ByteSource {
+    /// Offset within the original instruction, or within the image if undecoded.
+    Mapped {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        insn_index: Option<usize>,
+        offset: usize,
+    },
+    Manual {
+        init_index: usize,
+        offset: usize,
+    },
+    Zero,
+    Store {
+        step_index: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        insn_index: Option<usize>,
+        event_index: usize,
+        offset: usize,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccessByte {
+    pub address: String,
+    pub hex: String,
+    pub source: ByteSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_source: Option<ByteSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessKind {
+    Load,
+    Store,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MemoryEvent {
+    pub kind: AccessKind,
+    pub space: String,
+    pub address: String,
+    pub bits: u16,
+    /// Loads record what was actually observed. Only stores can be rolled back.
+    pub committed: bool,
+    pub bytes: Vec<AccessByte>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -133,6 +191,8 @@ pub struct ExecutionStepReport {
     pub next_pc: Option<String>,
     pub reg_deltas: Vec<RegDeltaEntry>,
     pub mem_deltas: Vec<MemDeltaEntry>,
+    pub memory_events: Vec<MemoryEvent>,
+    pub memory_events_truncated: bool,
     pub choices: Vec<ObservedChoiceEntry>,
     pub registers: Vec<RegSnapshotEntry>,
     pub flags: Vec<RegSnapshotEntry>,
@@ -205,7 +265,7 @@ fn limbs_dec_opt(limbs: &[u64], bits: u16) -> Option<String> {
     }
 }
 
-fn parse_u64_addr(raw: &str) -> Result<u64, String> {
+pub(crate) fn parse_u64_addr(raw: &str) -> Result<u64, String> {
     let s = raw.trim().replace('_', "");
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex address {raw:?}: {e}"))
@@ -266,52 +326,90 @@ fn parse_value_limbs(raw: &str, bits: u16) -> Result<Vec<u64>, String> {
     }
 }
 
-fn parse_hex_slice(raw: &str) -> Result<Vec<u8>, String> {
-    let cleaned: String = raw
-        .replace("0x", "")
-        .replace("0X", "")
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
-    if !cleaned.len().is_multiple_of(2) {
-        return Err(format!("odd hex digit count in memory init {raw:?}"));
-    }
-    let mut out = Vec::with_capacity(cleaned.len() / 2);
-    for pair in cleaned.as_bytes().as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
-        let b = u8::from_str_radix(s, 16).map_err(|e| e.to_string())?;
-        out.push(b);
-    }
-    Ok(out)
+pub(crate) fn parse_hex_slice(raw: &str) -> Result<Vec<u8>, String> {
+    // Keep both concrete overrides and static exclusions on the same parser.
+    // Filtering bad characters could silently move bytes to another address.
+    crate::parse_hex_bytes(raw).map_err(|e| format!("Invalid initial memory: {e}"))
 }
 
 // ── Playground Machine ───────────────────────────────────────────────────
 
+// Limit the JSON expansion across the complete trace. Never split an access.
+const MAX_TRACE_BYTES: usize = 16_384;
+
+#[derive(Clone, Copy, Debug)]
+struct MemoryCell {
+    value: u8,
+    source: ByteSource,
+}
+
+struct CodeImage<'a> {
+    base: u64,
+    bytes: &'a [u8],
+    meta: &'a BTreeMap<u64, FragmentMeta>,
+}
+
+impl CodeImage<'_> {
+    fn read(&self, address: u64) -> Option<MemoryCell> {
+        let index = usize::try_from(address.wrapping_sub(self.base)).ok()?;
+        let &value = self.bytes.get(index)?;
+        let mut source = ByteSource::Mapped {
+            insn_index: None,
+            offset: index,
+        };
+        if let Some((&start, meta)) = self.meta.range(..=address).next_back()
+            && let Ok(offset) = usize::try_from(address - start)
+            && offset < meta.byte_len
+        {
+            source = ByteSource::Mapped {
+                insn_index: Some(meta.insn_index),
+                offset,
+            };
+        }
+        Some(MemoryCell { value, source })
+    }
+}
+
+type MemoryKey = (AddrSpace, u64);
+
 #[derive(Clone, Debug)]
 enum Undo {
     Register(ParentReg, Option<Vec<u64>>),
-    Memory((u8, u64), Option<u8>),
+    Memory(usize, MemoryKey, Option<MemoryCell>),
 }
 
-struct PlaygroundMachine {
+struct PlaygroundMachine<'a> {
     manifest: &'static ArchManifest,
     family: ArchFamily,
     choice_prefer_one: bool,
     registers: BTreeMap<ParentReg, Vec<u64>>,
-    memory: BTreeMap<(u8, u64), u8>,
+    image: Option<CodeImage<'a>>,
+    // The overlay contains only manual initializers and executed writes.
+    memory: HashMap<MemoryKey, MemoryCell>,
+    step_index: usize,
+    insn_index: Option<usize>,
+    step_events: Vec<MemoryEvent>,
+    step_truncated: bool,
+    remaining_bytes: usize,
     journal: Option<Vec<Undo>>,
     step_choices: Vec<ObservedChoiceEntry>,
     step_mem_deltas: Vec<MemDeltaEntry>,
 }
 
-impl PlaygroundMachine {
+impl PlaygroundMachine<'_> {
     fn new(manifest: &'static ArchManifest, family: ArchFamily, choice_prefer_one: bool) -> Self {
         Self {
             manifest,
             family,
             choice_prefer_one,
             registers: BTreeMap::new(),
-            memory: BTreeMap::new(),
+            image: None,
+            memory: HashMap::new(),
+            step_index: 0,
+            insn_index: None,
+            step_events: Vec::new(),
+            step_truncated: false,
+            remaining_bytes: MAX_TRACE_BYTES,
             journal: None,
             step_choices: Vec::new(),
             step_mem_deltas: Vec::new(),
@@ -383,7 +481,30 @@ impl PlaygroundMachine {
         prev
     }
 
-    fn rollback(&mut self) {
+    fn begin_step(&mut self, step_index: usize, insn_index: Option<usize>) {
+        self.step_index = step_index;
+        self.insn_index = insn_index;
+        self.step_events.clear();
+        self.step_truncated = false;
+        self.journal = Some(Vec::new());
+        self.step_choices.clear();
+        self.step_mem_deltas.clear();
+    }
+
+    fn rollback(&mut self, visible: Option<&StateDelta>) {
+        // This environment only implements whole stores, one per MemoryDelta.
+        // On a fault the reference engine gives the guaranteed visible prefix.
+        // Keep its original writer IDs and undo only later stores, in reverse.
+        let keep = visible.map_or(0, |delta| delta.memory.len());
+        self.step_mem_deltas.truncate(keep);
+        for event in self
+            .step_events
+            .iter_mut()
+            .filter(|e| e.kind == AccessKind::Store)
+            .skip(keep)
+        {
+            event.committed = false;
+        }
         if let Some(journal) = self.journal.take() {
             for entry in journal.into_iter().rev() {
                 match entry {
@@ -393,28 +514,19 @@ impl PlaygroundMachine {
                     Undo::Register(parent, None) => {
                         self.registers.remove(&parent);
                     }
-                    Undo::Memory(key, Some(byte)) => {
+                    Undo::Memory(ordinal, _, _) if ordinal < keep => {}
+                    Undo::Memory(_, key, Some(byte)) => {
                         self.memory.insert(key, byte);
                     }
-                    Undo::Memory(key, None) => {
+                    Undo::Memory(_, key, None) => {
                         self.memory.remove(&key);
                     }
                 }
             }
         }
-    }
-
-    fn apply_delta(&mut self, delta: &StateDelta) {
-        for r in &delta.registers {
-            let _ = self.write_reg_limbs(r.register, r.value.limbs(), r.policy);
-        }
-        for m in &delta.memory {
-            let space = space_id(m.request.address_space);
-            let base = m.address.low_u64();
-            let count = usize::from(m.request.data_width_bits / 8);
-            let bytes = bv_to_bytes(&m.value, count, m.request.endian);
-            for (i, b) in bytes.into_iter().enumerate() {
-                self.memory.insert((space, base.wrapping_add(i as u64)), b);
+        if let Some(delta) = visible {
+            for r in &delta.registers {
+                self.write_reg_limbs(r.register, r.value.limbs(), r.policy);
             }
         }
     }
@@ -446,28 +558,30 @@ impl PlaygroundMachine {
         (regs, flags)
     }
 
-    fn snapshot_memory(&self, changed_addrs: &BTreeMap<u64, ()>) -> Vec<MemSnapshotEntry> {
-        // Group contiguous byte runs in Data address space (space = 0) into clean rows.
-        let data_bytes: Vec<(u64, u8)> = self
+    fn snapshot_memory(&self) -> Vec<MemSnapshotEntry> {
+        let mut data_bytes = self
             .memory
             .iter()
-            .filter(|((space, _), _)| *space == 0)
-            .map(|((_, addr), &b)| (*addr, b))
-            .collect();
+            .filter(|((space, _), _)| *space == AddrSpace::Data)
+            .map(|((_, address), cell)| {
+                let changed = matches!(cell.source, ByteSource::Store { step_index, .. }
+                    if step_index == self.step_index);
+                (*address, cell.value, changed)
+            })
+            .collect::<Vec<_>>();
+        data_bytes.sort_unstable_by_key(|&(address, _, _)| address);
         if data_bytes.is_empty() {
             return Vec::new();
         }
         let mut rows = Vec::new();
         let mut start = data_bytes[0].0;
         let mut buf = vec![data_bytes[0].1];
-        let mut any_changed = changed_addrs.contains_key(&start);
+        let mut any_changed = data_bytes[0].2;
 
-        for &(addr, b) in &data_bytes[1..] {
+        for &(addr, b, changed) in &data_bytes[1..] {
             if addr == start.wrapping_add(buf.len() as u64) && buf.len() < 16 {
                 buf.push(b);
-                if changed_addrs.contains_key(&addr) {
-                    any_changed = true;
-                }
+                any_changed |= changed;
             } else {
                 rows.push(MemSnapshotEntry {
                     address: format!("{start:#x}"),
@@ -477,7 +591,7 @@ impl PlaygroundMachine {
                 });
                 start = addr;
                 buf = vec![b];
-                any_changed = changed_addrs.contains_key(&addr);
+                any_changed = changed;
             }
         }
         rows.push(MemSnapshotEntry {
@@ -487,16 +601,6 @@ impl PlaygroundMachine {
             changed: any_changed,
         });
         rows
-    }
-}
-
-fn space_id(space: AddrSpace) -> u8 {
-    match space {
-        AddrSpace::Data => 0,
-        AddrSpace::Code => 1,
-        AddrSpace::Io => 2,
-        AddrSpace::Vendor(_) => 3,
-        _ => 4,
     }
 }
 
@@ -515,7 +619,7 @@ fn bv_to_bytes(bv: &BitVector, count: usize, endian: MemoryEndian) -> Vec<u8> {
 }
 
 fn bytes_to_bv(
-    bytes: &[u8],
+    bytes: &[MemoryCell],
     bits: u16,
     endian: MemoryEndian,
 ) -> Result<BitVector, EnvironmentError> {
@@ -526,14 +630,14 @@ fn bytes_to_bv(
             MemoryEndian::Big => count - 1 - i,
             _ => i,
         };
-        limbs[i / 8] |= u64::from(bytes[src_idx]) << ((i % 8) * 8);
+        limbs[i / 8] |= u64::from(bytes[src_idx].value) << ((i % 8) * 8);
     }
     mask_top(&mut limbs, bits);
     BitVector::from_limbs(bits, &limbs)
         .map_err(|e| EnvironmentError::failure("memory load", e.to_string()))
 }
 
-impl RegisterEnvironment for PlaygroundMachine {
+impl RegisterEnvironment for PlaygroundMachine<'_> {
     fn read_register(&mut self, register: RegisterDesc) -> Result<BitVector, EnvironmentError> {
         let limbs = self.read_reg_limbs(register);
         BitVector::from_limbs(register.bits, &limbs)
@@ -553,34 +657,119 @@ impl RegisterEnvironment for PlaygroundMachine {
     }
 }
 
-impl MemoryEnvironment for PlaygroundMachine {
+impl PlaygroundMachine<'_> {
+    fn read_cell(&self, key: MemoryKey) -> MemoryCell {
+        if let Some(&cell) = self.memory.get(&key) {
+            return cell;
+        }
+        if key.0 == AddrSpace::Data
+            && let Some(cell) = self.image.as_ref().and_then(|image| image.read(key.1))
+        {
+            return cell;
+        }
+        MemoryCell {
+            value: 0,
+            source: ByteSource::Zero,
+        }
+    }
+
+    fn access_memory(
+        &mut self,
+        address: &BitVector,
+        request: &MemoryAccessRequest,
+        store: Option<&BitVector>,
+    ) -> Result<BitVector, EnvironmentError> {
+        let bits = request.data_width_bits;
+        if !matches!(request.addressable_unit, AddressableUnitWidth::Bits(8))
+            || !matches!(request.transfer_mask, TransferMask::All)
+            || !bits.is_multiple_of(8)
+            || bits == 0
+            || !(1..=64).contains(&request.address_width_bits)
+            || (bits > 8 && !matches!(request.endian, MemoryEndian::Big | MemoryEndian::Little))
+        {
+            return Err(EnvironmentError::unsupported(
+                "memory access",
+                "sandbox requires whole bytes, known byte order and addresses up to 64 bits",
+            ));
+        }
+        let mask = u64::MAX >> (64 - request.address_width_bits);
+        let base = address.low_u64() & mask;
+        let space = request.address_space;
+        let key = |offset: usize| (space, base.wrapping_add(offset as u64) & mask);
+        let count = usize::from(bits / 8);
+        let old: Vec<_> = (0..count).map(|i| self.read_cell(key(i))).collect();
+        let previous = bytes_to_bv(&old, bits, request.endian)?;
+        let new = store.map(|v| bv_to_bytes(v, count, request.endian));
+        let record = count <= self.remaining_bytes;
+        if !record {
+            self.step_truncated = true;
+        }
+        self.remaining_bytes = self.remaining_bytes.saturating_sub(count);
+        let mut bytes = Vec::with_capacity(if record { count } else { 0 });
+        for (offset, prior) in old.into_iter().enumerate() {
+            let at = key(offset);
+            let current = if let Some(new) = &new {
+                let cell = MemoryCell {
+                    value: new[offset],
+                    source: ByteSource::Store {
+                        step_index: self.step_index,
+                        insn_index: self.insn_index,
+                        event_index: self.step_events.len(),
+                        offset,
+                    },
+                };
+                let prev = self.memory.insert(at, cell);
+                if let Some(j) = &mut self.journal {
+                    j.push(Undo::Memory(self.step_mem_deltas.len(), at, prev));
+                }
+                cell
+            } else {
+                prior
+            };
+            if record {
+                bytes.push(AccessByte {
+                    address: format!("{:#x}", at.1),
+                    hex: format!("{:02x}", current.value),
+                    source: current.source,
+                    old_hex: store.map(|_| format!("{:02x}", prior.value)),
+                    old_source: store.map(|_| prior.source),
+                });
+            }
+        }
+        if let Some(value) = store {
+            self.step_mem_deltas.push(MemDeltaEntry {
+                space: format!("{space:?}"),
+                address: format!("{base:#x}"),
+                bits,
+                old_hex: limbs_to_hex(previous.limbs(), bits),
+                new_hex: limbs_to_hex(value.limbs(), bits),
+            });
+        }
+        if record {
+            self.step_events.push(MemoryEvent {
+                kind: if store.is_some() {
+                    AccessKind::Store
+                } else {
+                    AccessKind::Load
+                },
+                space: format!("{space:?}"),
+                address: format!("{base:#x}"),
+                bits,
+                committed: true,
+                bytes,
+            });
+        }
+        Ok(previous)
+    }
+}
+
+impl MemoryEnvironment for PlaygroundMachine<'_> {
     fn load_memory(
         &mut self,
         address: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<BitVector, EnvironmentError> {
-        if !matches!(request.addressable_unit, AddressableUnitWidth::Bits(8))
-            || !request.data_width_bits.is_multiple_of(8)
-        {
-            return Err(EnvironmentError::unsupported(
-                "memory load",
-                "non-byte-aligned memory width is not supported in sandbox",
-            ));
-        }
-        let space = space_id(request.address_space);
-        let addr_mask = if request.address_width_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << request.address_width_bits) - 1
-        };
-        let base = address.low_u64() & addr_mask;
-        let count = usize::from(request.data_width_bits / 8);
-        let mut bytes = vec![0u8; count];
-        for (i, slot) in bytes.iter_mut().enumerate() {
-            let a = base.wrapping_add(i as u64) & addr_mask;
-            *slot = self.memory.get(&(space, a)).copied().unwrap_or(0);
-        }
-        bytes_to_bv(&bytes, request.data_width_bits, request.endian)
+        self.access_memory(address, request, None)
     }
 
     fn store_memory(
@@ -589,49 +778,11 @@ impl MemoryEnvironment for PlaygroundMachine {
         value: &BitVector,
         request: &MemoryAccessRequest,
     ) -> Result<Option<BitVector>, EnvironmentError> {
-        if !matches!(request.addressable_unit, AddressableUnitWidth::Bits(8))
-            || !request.data_width_bits.is_multiple_of(8)
-        {
-            return Err(EnvironmentError::unsupported(
-                "memory store",
-                "non-byte-aligned memory width is not supported in sandbox",
-            ));
-        }
-        let space = space_id(request.address_space);
-        let addr_mask = if request.address_width_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << request.address_width_bits) - 1
-        };
-        let base = address.low_u64() & addr_mask;
-        let count = usize::from(request.data_width_bits / 8);
-
-        let mut old_bytes = vec![0u8; count];
-        for (i, slot) in old_bytes.iter_mut().enumerate() {
-            let a = base.wrapping_add(i as u64) & addr_mask;
-            *slot = self.memory.get(&(space, a)).copied().unwrap_or(0);
-        }
-        let old_bv = bytes_to_bv(&old_bytes, request.data_width_bits, request.endian)?;
-
-        let new_bytes = bv_to_bytes(value, count, request.endian);
-        for (i, b) in new_bytes.into_iter().enumerate() {
-            let a = base.wrapping_add(i as u64) & addr_mask;
-            let prev = self.memory.insert((space, a), b);
-            if let Some(j) = self.journal.as_mut() {
-                j.push(Undo::Memory((space, a), prev));
-            }
-        }
-        self.step_mem_deltas.push(MemDeltaEntry {
-            address: format!("{base:#x}"),
-            bits: request.data_width_bits,
-            old_hex: limbs_to_hex(old_bv.limbs(), request.data_width_bits),
-            new_hex: limbs_to_hex(value.limbs(), request.data_width_bits),
-        });
-        Ok(Some(old_bv))
+        self.access_memory(address, request, Some(value)).map(Some)
     }
 }
 
-impl ChoiceEnvironment for PlaygroundMachine {
+impl ChoiceEnvironment for PlaygroundMachine<'_> {
     fn choose(
         &mut self,
         spec: ChoiceSpec,
@@ -665,7 +816,7 @@ impl ChoiceEnvironment for PlaygroundMachine {
     }
 }
 
-impl OpaqueEnvironment for PlaygroundMachine {
+impl OpaqueEnvironment for PlaygroundMachine<'_> {
     fn invoke_opaque(
         &mut self,
         invocation: OpaqueInvocation<'_>,
@@ -680,7 +831,7 @@ impl OpaqueEnvironment for PlaygroundMachine {
     }
 }
 
-impl FloatingPointEnvironment for PlaygroundMachine {
+impl FloatingPointEnvironment for PlaygroundMachine<'_> {
     fn evaluate_fp(
         &mut self,
         request: &FloatingPointRequest,
@@ -697,12 +848,18 @@ pub fn execute_function_trace(
     manifest: &'static ArchManifest,
     family: ArchFamily,
     config: &SandboxConfig,
+    image: Option<(u64, &[u8])>,
 ) -> ExecutionTraceReport {
     let mut machine = PlaygroundMachine::new(
         manifest,
         family,
         config.choice_policy.eq_ignore_ascii_case("one"),
     );
+    machine.image = image.map(|(base, bytes)| CodeImage {
+        base,
+        bytes,
+        meta: meta_by_addr,
+    });
     let mut init_warnings = Vec::new();
 
     // Seed initial registers & flags.
@@ -720,14 +877,22 @@ pub fn execute_function_trace(
     }
 
     // Seed initial sparse memory.
-    for mem in &config.memory {
+    for (init_index, mem) in config.memory.iter().enumerate() {
         match (parse_u64_addr(&mem.address), parse_hex_slice(&mem.hex)) {
             (Ok(addr), Ok(bytes)) => {
-                for (i, b) in bytes.into_iter().enumerate() {
-                    machine.memory.insert((0, addr.wrapping_add(i as u64)), b);
+                for (offset, value) in bytes.into_iter().enumerate() {
+                    machine.memory.insert(
+                        (AddrSpace::Data, addr.wrapping_add(offset as u64)),
+                        MemoryCell {
+                            value,
+                            source: ByteSource::Manual { init_index, offset },
+                        },
+                    );
                 }
             }
-            (Err(e), _) | (_, Err(e)) => init_warnings.push(e),
+            (Err(e), _) | (_, Err(e)) => {
+                init_warnings.push(format!("Memory row {}: {e}", init_index + 1))
+            }
         }
     }
 
@@ -738,9 +903,8 @@ pub fn execute_function_trace(
     let entry_block = function.entry();
     let entry_addr = function.block(entry_block).map_or(0, |b| b.start_address);
     let empty_changed_regs = BTreeMap::new();
-    let empty_changed_mem = BTreeMap::new();
     let (init_regs, init_flags) = machine.snapshot_registers(&empty_changed_regs);
-    let init_mem = machine.snapshot_memory(&empty_changed_mem);
+    let init_mem = machine.snapshot_memory();
 
     let mut steps = vec![ExecutionStepReport {
         step_index: 0,
@@ -754,6 +918,8 @@ pub fn execute_function_trace(
         next_pc: Some(format!("{entry_addr:#x}")),
         reg_deltas: Vec::new(),
         mem_deltas: Vec::new(),
+        memory_events: Vec::new(),
+        memory_events_truncated: false,
         choices: Vec::new(),
         registers: init_regs,
         flags: init_flags,
@@ -779,7 +945,16 @@ pub fn execute_function_trace(
         ..ReferenceEmitterConfig::default()
     };
 
-    'outer: while executed < max_steps && block_hops < 256 {
+    'outer: loop {
+        if executed >= max_steps || block_hops >= 256 {
+            completed = false;
+            halted_reason = if executed >= max_steps {
+                format!("Reached step budget ({max_steps} steps)")
+            } else {
+                "Reached block traversal budget (256 blocks)".to_string()
+            };
+            break;
+        }
         block_hops += 1;
         let Some(block) = function.block(cur_block_id) else {
             completed = false;
@@ -810,9 +985,7 @@ pub fn execute_function_trace(
                 .unwrap_or_else(|| "OP".to_string());
 
             let before_regs = machine.registers.clone();
-            machine.journal = Some(Vec::new());
-            machine.step_choices.clear();
-            machine.step_mem_deltas.clear();
+            machine.begin_step(executed + 1, insn_index);
 
             let mut emitter = ReferenceEmitter::new(&mut machine, emitter_cfg);
             let replay_res = fragment.replay_with_values(&mut emitter);
@@ -830,10 +1003,10 @@ pub fn execute_function_trace(
                         .first_error()
                         .map_or_else(|| format!("replay error: {err}"), ToString::to_string);
                     drop(emitter);
-                    machine.rollback();
+                    machine.rollback(None);
                     executed += 1;
                     let (regs, flags) = machine.snapshot_registers(&BTreeMap::new());
-                    let mem = machine.snapshot_memory(&BTreeMap::new());
+                    let mem = machine.snapshot_memory();
                     steps.push(ExecutionStepReport {
                         step_index: executed,
                         insn_index,
@@ -846,6 +1019,8 @@ pub fn execute_function_trace(
                         next_pc: None,
                         reg_deltas: Vec::new(),
                         mem_deltas: Vec::new(),
+                        memory_events: std::mem::take(&mut machine.step_events),
+                        memory_events_truncated: machine.step_truncated,
                         choices: std::mem::take(&mut machine.step_choices),
                         registers: regs,
                         flags,
@@ -866,17 +1041,14 @@ pub fn execute_function_trace(
                     machine.journal = None;
                 }
                 Ok(ReferenceCompletion::ArchitecturalExit(exit)) => {
-                    machine.rollback();
-                    if let Some(delta) = extract_visible_delta(&execution.visible_state) {
-                        machine.apply_delta(&delta);
-                    }
+                    machine.rollback(extract_visible_delta(&execution.visible_state));
                     outcome = "Fault".to_string();
                     outcome_detail = format!("Raised architectural fault: {}", exit.kind.name);
                     halted_reason = outcome_detail.clone();
                     step_stopped = true;
                 }
                 Ok(ReferenceCompletion::RequirementViolated { reason }) => {
-                    machine.rollback();
+                    machine.rollback(None);
                     outcome = "Boundary".to_string();
                     outcome_detail = format!("Requirement violated: {reason}");
                     halted_reason = outcome_detail.clone();
@@ -884,7 +1056,7 @@ pub fn execute_function_trace(
                     step_stopped = true;
                 }
                 Ok(other) => {
-                    machine.rollback();
+                    machine.rollback(None);
                     outcome = "Boundary".to_string();
                     outcome_detail = format!("Unhandled completion: {other:?}");
                     halted_reason = outcome_detail.clone();
@@ -892,7 +1064,7 @@ pub fn execute_function_trace(
                     step_stopped = true;
                 }
                 Err(err) => {
-                    machine.rollback();
+                    machine.rollback(None);
                     outcome = "Boundary".to_string();
                     outcome_detail = err.to_string();
                     halted_reason = outcome_detail.clone();
@@ -903,16 +1075,8 @@ pub fn execute_function_trace(
 
             let (reg_deltas, changed_parents) =
                 compute_reg_deltas(&before_regs, &machine.registers, family);
-            let mut changed_mem = BTreeMap::new();
-            for md in &machine.step_mem_deltas {
-                if let Ok(a) = parse_u64_addr(&md.address) {
-                    for off in 0..u64::from(md.bits / 8).max(1) {
-                        changed_mem.insert(a.wrapping_add(off), ());
-                    }
-                }
-            }
             let (regs_after, flags_after) = machine.snapshot_registers(&changed_parents);
-            let mem_after = machine.snapshot_memory(&changed_mem);
+            let mem_after = machine.snapshot_memory();
 
             executed += 1;
             let is_last_in_block = frag_idx + 1 == block.fragments.len();
@@ -939,6 +1103,8 @@ pub fn execute_function_trace(
                 next_pc,
                 reg_deltas,
                 mem_deltas: std::mem::take(&mut machine.step_mem_deltas),
+                memory_events: std::mem::take(&mut machine.step_events),
+                memory_events_truncated: machine.step_truncated,
                 choices: std::mem::take(&mut machine.step_choices),
                 registers: regs_after,
                 flags: flags_after,
@@ -1187,8 +1353,12 @@ pub fn execute_function_trace(
                 trap,
                 fallthrough,
             } => {
-                let fired = value_of(condition).is_some_and(|v| !v.is_zero());
-                if fired {
+                let Some(predicate) = value_of(condition) else {
+                    completed = false;
+                    halted_reason = "Trap condition could not be evaluated concretely".to_string();
+                    break;
+                };
+                if !predicate.is_zero() {
                     if let Some(s) = last_step {
                         s.outcome = "Fault".to_string();
                         s.outcome_detail = format!("Trapped: {}", trap.kind().name);
@@ -1228,20 +1398,20 @@ fn switch_case_matches(sel: &BitVector, case: &ControlCaseConstant) -> bool {
     (0..n).all(|i| a.get(i).copied().unwrap_or(0) == b.get(i).copied().unwrap_or(0))
 }
 
-fn extract_visible_delta(visible: &ArchitecturallyVisibleState) -> Option<StateDelta> {
+fn extract_visible_delta(visible: &ArchitecturallyVisibleState) -> Option<&StateDelta> {
     match visible {
         ArchitecturallyVisibleState::Exact(d) | ArchitecturallyVisibleState::CanonicalPrefix(d) => {
-            Some(d.clone())
+            Some(d)
         }
         ArchitecturallyVisibleState::PermittedMemorySubset { known_visible, .. }
         | ArchitecturallyVisibleState::Aarch64StructuredStoreFault { known_visible, .. }
         | ArchitecturallyVisibleState::Aarch64StructuredLoadFault { known_visible, .. } => {
-            Some(known_visible.clone())
+            Some(known_visible)
         }
         ArchitecturallyVisibleState::Unsupported {
             known_visible_prefix,
             ..
-        } => Some(known_visible_prefix.clone()),
+        } => Some(known_visible_prefix),
         #[allow(unreachable_patterns)]
         _ => None,
     }
@@ -1300,4 +1470,213 @@ fn compute_reg_deltas(
         }
     }
     (deltas, changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use architectura::reference::MemoryDelta;
+    use architectura::x86::X86_MANIFEST;
+    use serde_json::{json, Value};
+
+    fn trace(hex: &str, sandbox: Value) -> Value {
+        let request = json!({"arch":"x86_64", "base":"0x4000", "hex":hex, "sandbox":sandbox});
+        let report: Value =
+            serde_json::from_str(&crate::analyze_json(&request.to_string())).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        report["execution"].clone()
+    }
+
+    #[test]
+    fn data_mapping_is_opt_in_and_explicit_bytes_override_instruction_bytes() {
+        // mov eax,[rbx] then nop. The load spans both instructions and one missing byte.
+        let mut config = json!({"registers":{"RBX":"0x4000"}});
+        let off = trace("8b 03 90", config.clone());
+        let access = &off["steps"][1]["memory_events"][0];
+        assert_eq!(access["bytes"][0]["source"]["kind"], "zero");
+        config["map_code"] = json!(true);
+        config["memory"] = json!([
+            {"address":"0x4001","hex":"aa"},
+            {"address":"0x4001","hex":"0Xbb"},
+            {"address":"0x4000","hex":"cc ? dd"}
+        ]);
+        let on = trace("8b 03 90", config);
+        assert_eq!(on["init_warnings"].as_array().unwrap().len(), 1);
+        let step = &on["steps"][1];
+        assert_eq!(step["memory"].as_array().unwrap().len(), 1);
+        assert_eq!(step["memory"][0]["byte_len"], 1);
+        let access = &step["memory_events"][0];
+        assert_eq!(access["kind"], "load");
+        assert_eq!(access["space"], "Data");
+        let bytes = &access["bytes"];
+        assert_eq!(
+            bytes[0]["source"],
+            json!({"kind":"mapped", "insn_index":0, "offset":0})
+        );
+        assert_eq!(
+            bytes[1]["source"],
+            json!({"kind":"manual", "init_index":1, "offset":0})
+        );
+        assert_eq!(
+            bytes[2]["source"],
+            json!({"kind":"mapped", "insn_index":1, "offset":0})
+        );
+        assert_eq!(bytes[3]["source"], json!({"kind":"zero"}));
+        assert_eq!(step["reg_deltas"][0]["new_hex"], "0x90bb8b");
+    }
+
+    #[test]
+    fn image_offsets_stop_at_instruction_boundaries_and_rollback_restores_the_image() {
+        let meta = BTreeMap::from([(
+            0x1000,
+            FragmentMeta {
+                insn_index: 3,
+                byte_len: 2,
+                disassembly: String::new(),
+                mnemonic: String::new(),
+            },
+        )]);
+        let mut m = PlaygroundMachine::new(&X86_MANIFEST, ArchFamily::X86, false);
+        m.image = Some(CodeImage {
+            base: 0x1000,
+            bytes: &[0x8b, 0x03, 0xef],
+            meta: &meta,
+        });
+        assert_eq!(
+            m.read_cell((AddrSpace::Code, 0x1001)).source,
+            ByteSource::Zero
+        );
+        let address = BitVector::from_u64(0x1001, 64).unwrap();
+        let request = MemoryAccessRequest::new(AddrSpace::Data, 64, 16, 8, MemoryEndian::Little);
+        m.begin_step(1, Some(1));
+        // Even a same-value write changes the identity of the last writer.
+        let value = m.load_memory(&address, &request).unwrap();
+        assert_eq!(value.low_u64(), 0xef03);
+        m.store_memory(&address, &value, &request).unwrap();
+        assert!(matches!(
+            m.read_cell((AddrSpace::Data, 0x1001)).source,
+            ByteSource::Store { .. }
+        ));
+        m.rollback(None);
+        assert!(!m.step_events[1].committed);
+        assert!(m.snapshot_memory().is_empty());
+        assert_eq!(
+            m.read_cell((AddrSpace::Data, 0x1001)).source,
+            ByteSource::Mapped {
+                insn_index: Some(3),
+                offset: 1,
+            }
+        );
+        assert_eq!(
+            m.read_cell((AddrSpace::Data, 0x1002)).source,
+            ByteSource::Mapped {
+                insn_index: None,
+                offset: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn overlapping_stores_preserve_original_writer_for_untouched_bytes() {
+        // mov [rbx],ecx; mov [rbx+1],dl; mov eax,[rbx]
+        let t = trace(
+            "89 0b 88 53 01 8b 03",
+            json!({
+                "registers":{"RBX":"0x5000", "ECX":"0x44332211", "DL":"0xfe"}
+            }),
+        );
+        let steps = &t["steps"];
+        let overwrite = &steps[2]["memory_events"][0]["bytes"][0];
+        assert_eq!(overwrite["old_hex"], "22");
+        assert_eq!(overwrite["old_source"]["offset"], 1);
+        let read = &steps[3]["memory_events"][0]["bytes"];
+        for (i, writer) in [1, 2, 1, 1].into_iter().enumerate() {
+            assert_eq!(
+                read[i]["source"],
+                json!({"kind":"store", "step_index":writer,
+                "insn_index":writer - 1, "event_index":0, "offset":if writer == 2 {0} else {i}})
+            );
+        }
+        assert_eq!(steps[3]["reg_deltas"][0]["new_hex"], "0x4433fe11");
+    }
+
+    #[test]
+    fn fault_retains_only_the_visible_prefix_without_reordering_reads() {
+        let mut m = PlaygroundMachine::new(&X86_MANIFEST, ArchFamily::X86, false);
+        let address = BitVector::from_u64(0xff, 8).unwrap();
+        let request = MemoryAccessRequest::new(AddrSpace::Vendor(1), 8, 16, 8, MemoryEndian::Big);
+        let first = BitVector::from_u64(0xaabb, 16).unwrap();
+        m.begin_step(4, Some(2));
+        let previous = m.store_memory(&address, &first, &request).unwrap();
+        assert_eq!(m.step_events[0].bytes[1].address, "0x0");
+        assert_eq!(m.step_events[0].bytes[1].hex, "bb");
+        assert_eq!(m.load_memory(&address, &request).unwrap(), first);
+        let second = BitVector::from_u64(0xccdd, 16).unwrap();
+        m.store_memory(&address, &second, &request).unwrap();
+        assert_eq!(m.load_memory(&address, &request).unwrap(), second);
+        let visible = StateDelta {
+            memory: vec![MemoryDelta {
+                address: address.clone(),
+                request: request.clone(),
+                previous,
+                value: first.clone(),
+                aarch64_asimd_access: None,
+            }],
+            ..StateDelta::default()
+        };
+        m.rollback(Some(&visible));
+        assert_eq!(m.step_mem_deltas.len(), 1);
+        assert!(m.step_events[0].committed);
+        assert!(!m.step_events[2].committed);
+        assert_eq!(
+            m.step_events[3].bytes[1].source,
+            ByteSource::Store {
+                step_index: 4,
+                insn_index: Some(2),
+                event_index: 2,
+                offset: 1
+            }
+        );
+        m.begin_step(5, Some(2));
+        assert_eq!(m.load_memory(&address, &request).unwrap(), first);
+        assert_eq!(
+            m.step_events[0].bytes[1].source,
+            ByteSource::Store {
+                step_index: 4,
+                insn_index: Some(2),
+                event_index: 0,
+                offset: 1
+            }
+        );
+        let mut other = request.clone();
+        other.address_space = AddrSpace::Vendor(2);
+        assert!(m.load_memory(&address, &other).unwrap().is_zero());
+        m.store_memory(&address, &second, &request).unwrap();
+        m.rollback(None);
+        assert!(m.step_mem_deltas.is_empty());
+        assert_eq!(m.load_memory(&address, &request).unwrap(), first);
+    }
+
+    #[test]
+    fn trace_cap_preserves_concrete_execution_and_reports_truncation() {
+        let mut m = PlaygroundMachine::new(&X86_MANIFEST, ArchFamily::X86, false);
+        let address = BitVector::zero(64).unwrap();
+        let request = MemoryAccessRequest::new(AddrSpace::Data, 64, 16, 8, MemoryEndian::Little);
+        let value = BitVector::from_u64(0x1234, 16).unwrap();
+        m.remaining_bytes = 1;
+        m.begin_step(1, Some(0));
+        m.store_memory(&address, &value, &request).unwrap();
+        assert!(m.step_events.is_empty() && m.step_truncated);
+        m.begin_step(2, Some(1));
+        assert_eq!(m.load_memory(&address, &request).unwrap(), value);
+        assert!(m.step_events.is_empty() && m.step_truncated);
+    }
+
+    #[test]
+    fn step_budget_at_a_back_edge_is_incomplete() {
+        let t = trace("eb fe", json!({"max_steps":2}));
+        assert_eq!(t["total_steps"], 2);
+        assert_eq!(t["completed"], false);
+        assert!(t["halted_reason"].as_str().unwrap().contains("step budget"));
+    }
 }

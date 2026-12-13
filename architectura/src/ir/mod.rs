@@ -32,6 +32,7 @@ mod general_memory;
 mod guarded_register_tests;
 #[cfg(all(test, feature = "x86", feature = "record"))]
 mod guest_atomicity_tests;
+mod image_memory;
 mod incompleteness;
 #[allow(clippy::module_inception)]
 mod ir;
@@ -111,6 +112,7 @@ pub use general_memory::{
     MemoryPartitioning, MemoryRequestEvent, MemoryRequestKind, MemoryToken, MemoryTokenPhi,
     MemoryTokenSite, PermittedMemoryMutation,
 };
+pub use image_memory::{ImageLoad, ImageLoadReport};
 pub use incompleteness::{
     FrontierKind, FrontierTarget, IncompleteFrontier, IncompletenessError, IncompletenessLimits,
     IncompletenessReason, IncompletenessRecord, IncompletenessState, LiftingContextIdentity,
@@ -118,8 +120,8 @@ pub use incompleteness::{
 };
 pub use ir::{ConvertKind, FpUnaryKind, Fragment, Node, NodeId, TransactionRegionId, ValueId};
 pub use memory::{
-    MemoryDefSite, MemorySsaValue, MemoryValueInfo, StackMemoryConfig, StackMemoryError,
-    StackMemoryPhi, StackMemorySsa, StackMemoryStats, StackSlot,
+    MemoryDefSite, MemorySsaValue, MemoryValueInfo, StackByteOrigin, StackMemoryConfig,
+    StackMemoryError, StackMemoryPhi, StackMemorySsa, StackMemoryStats, StackSlot,
 };
 pub use memory_dependency::{
     MemoryClassResolution, MemoryDependencyAccess, MemoryDependencyAccessKind,

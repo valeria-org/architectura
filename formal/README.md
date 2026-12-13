@@ -880,7 +880,7 @@ full register file and executes the same exceptional edges with the complete
 2,048-bit Z backing.
 
 ```sh
-cargo build --locked -p architectura --features arm64-guest,ir \
+cargo build --locked -p architectura --features arm64-guest,ir,symex \
   --example arm64_structured_memory_probe
 python formal/arm64_structured_memory.py ISA_A64_xml_A_profile-2026-09.tar.gz \
   arm-ddi0487md.pdf target/debug/examples/arm64_structured_memory_probe
@@ -933,7 +933,7 @@ condition, with `SVEZEROUPPER` true, and with `SVEZEROUPPER` false at a
 continues to provide known bits and unsigned ranges through 512 bits.
 
 ```sh
-cargo build --locked -p architectura --features arm64-guest,ir,serde \
+cargo build --locked -p architectura --features arm64-guest,ir,symex,serde \
   --example arm64_structured_memory_probe
 python formal/arm64_wide_registers.py ISA_A64_xml_A_profile-2026-09.tar.gz \
   target/debug/examples/arm64_structured_memory_probe
