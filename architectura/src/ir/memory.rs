@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use architectura_core::{ArchManifest, BinOp, RegisterFile};
+use architectura_core::{ArchManifest, BinOp, ExactBitVec, RegisterFile};
+use smallvec::SmallVec;
 
 use crate::ir::function::Admission;
 use crate::ir::{
@@ -51,6 +52,11 @@ pub struct StackMemorySsa {
     pub exit_state: BTreeMap<BlockId, BTreeMap<StackSlot, MemorySsaValue>>,
 }
 
+mod layout;
+mod origins;
+use layout::{analyze_accesses, AccessMode, AccessPlan};
+pub use origins::StackByteOrigin;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Access {
     Load(StackSlot),
@@ -73,6 +79,7 @@ pub enum StackMemoryError {
     UnsupportedMemory(EventSite),
     CallOrIndirect(BlockId),
     UnwindEdge(BlockId),
+    ObservableExit(BlockId),
     InvalidWidth(EventSite),
     OverlappingSlots(StackSlot, StackSlot),
 }
@@ -97,20 +104,43 @@ impl StackMemorySsa {
             return Err(FunctionError::IncompleteFunction.into());
         }
         function.validate()?;
-        Self::build_prevalidated(function, arch)
+        let plan = analyze_accesses(function, arch, AccessMode::Exact)?;
+        let flow = ReachingDefs::build(function, &plan);
+        let exact = |(site, versions): (EventSite, Versions)| {
+            debug_assert_eq!(versions.len(), 1);
+            (site, versions[0])
+        };
+        Ok(Self {
+            values: flow.values,
+            phis: flow.phis,
+            loads: flow.loads.into_iter().map(exact).collect(),
+            stores: flow.stores.into_iter().map(exact).collect(),
+            entry_state: flow.entry_state,
+            exit_state: flow.exit_state,
+        })
     }
+}
 
-    /// [`Self::build`] for a function the caller validated, or that a
-    /// transaction validates before publishing anything derived from it.
-    fn build_prevalidated(
-        function: &Function,
-        arch: &ArchManifest,
-    ) -> Result<Self, StackMemoryError> {
-        if function.completion != Completion::Complete {
-            return Err(FunctionError::IncompleteFunction.into());
-        }
-        let accesses = analyze_accesses(function, arch)?;
-        let slots: BTreeSet<_> = accesses.values().map(|access| access.slot()).collect();
+// One version for an exact access. For overlapping slots each byte has an
+// independent reaching definition, in least-to-most significant value order.
+type Versions = SmallVec<[MemorySsaValue; 1]>;
+
+struct ReachingDefs {
+    values: Vec<MemoryValueInfo>,
+    phis: BTreeMap<BlockId, Vec<StackMemoryPhi>>,
+    loads: BTreeMap<EventSite, Versions>,
+    stores: BTreeMap<EventSite, Versions>,
+    entry_state: BTreeMap<BlockId, BTreeMap<StackSlot, MemorySsaValue>>,
+    exit_state: BTreeMap<BlockId, BTreeMap<StackSlot, MemorySsaValue>>,
+}
+
+impl ReachingDefs {
+    fn build(function: &Function, plan: &AccessPlan) -> Self {
+        let accesses = &plan.accesses;
+        let slots: BTreeSet<_> = accesses
+            .values()
+            .flat_map(|access| plan.cells(access.slot()))
+            .collect();
         let mut values = Vec::new();
         let mut fresh = |slot: StackSlot, site: MemoryDefSite| {
             let value = MemorySsaValue(values.len() as u32);
@@ -122,10 +152,15 @@ impl StackMemorySsa {
             .copied()
             .map(|slot| (slot, fresh(slot, MemoryDefSite::Entry)))
             .collect();
-        let store_defs: BTreeMap<_, _> = accesses
+        let stores: BTreeMap<_, Versions> = accesses
             .iter()
             .filter_map(|(&site, access)| match access {
-                Access::Store(slot) => Some((site, fresh(*slot, MemoryDefSite::Store(site)))),
+                Access::Store(slot) => Some((
+                    site,
+                    plan.cells(*slot)
+                        .map(|cell| fresh(cell, MemoryDefSite::Store(site)))
+                        .collect(),
+                )),
                 Access::Load(_) => None,
             })
             .collect();
@@ -167,9 +202,9 @@ impl StackMemorySsa {
                     incoming.insert(slot, value);
                 }
                 let mut outgoing = incoming.clone();
-                scan_block_accesses(block_id, block, &accesses, |site, access| {
+                scan_block_accesses(block_id, block, accesses, |site, access| {
                     if let Access::Store(slot) = access {
-                        outgoing.insert(slot, store_defs[&site]);
+                        outgoing.extend(plan.cells(slot).zip(stores[&site].iter().copied()));
                     }
                 });
                 if entry_state.get(&block_id) != Some(&incoming) {
@@ -210,28 +245,25 @@ impl StackMemorySsa {
         }
 
         let mut loads = BTreeMap::new();
-        let mut stores = BTreeMap::new();
         for (&block_id, block) in &function.blocks {
             let mut state = entry_state[&block_id].clone();
-            scan_block_accesses(block_id, block, &accesses, |site, access| match access {
+            scan_block_accesses(block_id, block, accesses, |site, access| match access {
                 Access::Load(slot) => {
-                    loads.insert(site, state[&slot]);
+                    loads.insert(site, plan.cells(slot).map(|cell| state[&cell]).collect());
                 }
                 Access::Store(slot) => {
-                    let output = store_defs[&site];
-                    stores.insert(site, output);
-                    state.insert(slot, output);
+                    state.extend(plan.cells(slot).zip(stores[&site].iter().copied()));
                 }
             });
         }
-        Ok(Self {
+        Self {
             values,
             phis,
             loads,
             stores,
             entry_state,
             exit_state,
-        })
+        }
     }
 }
 
@@ -239,14 +271,14 @@ impl StackMemorySsa {
 enum MemoryConstant {
     #[default]
     Unknown,
-    Constant(u64),
+    Constant(ExactBitVec),
     Overdefined,
 }
 
 #[derive(Clone, Debug)]
 pub struct StackMemoryConfig {
-    /// Treat a load from an exact stack slot stored on every reaching path as
-    /// non-faulting, allowing it to become its SSA value.
+    /// Assume a stack load whose bytes were all stored on every reaching
+    /// path cannot fault. Replace it only if all paths agree on every byte.
     pub forward_stored_loads: bool,
     /// Remove private stores whose value is never subsequently read. This also
     /// removes their possible page-fault behavior and is therefore explicit.
@@ -288,6 +320,9 @@ impl Default for StackMemoryConfig {
 #[non_exhaustive]
 pub struct StackMemoryStats {
     pub loads_forwarded: usize,
+    /// Original load sites, modular stack slots and reconstructed values.
+    /// Recorded before subsequent local folding can erase a replacement.
+    pub forwarded_loads: BTreeMap<EventSite, (StackSlot, ExactBitVec)>,
     pub stores_eliminated: usize,
     pub pure_nodes_eliminated: usize,
     pub iterations: usize,
@@ -301,7 +336,25 @@ impl Function {
         config: &StackMemoryConfig,
     ) -> Result<StackMemoryStats, StackMemoryError> {
         self.transactional_transform(|candidate| {
-            candidate.optimize_stack_memory_in_place(arch, config)
+            candidate.optimize_stack_memory_in_place(arch, config, AccessMode::Forward)
+        })
+    }
+
+    /// Forward fully known stack loads under the caller's explicit assumption
+    /// that every modeled stack address denotes non-faulting, private ordinary
+    /// RAM. This also resolves address-dependent volatility for manifest-
+    /// resolved Data accesses. Explicitly volatile or unknown accesses remain
+    /// unsupported. No stores are removed.
+    pub fn forward_private_stack_loads(
+        &mut self,
+        arch: &ArchManifest,
+    ) -> Result<StackMemoryStats, StackMemoryError> {
+        self.transactional_transform(|candidate| {
+            candidate.optimize_stack_memory_in_place(
+                arch,
+                &StackMemoryConfig::analysis(),
+                AccessMode::PrivateForward,
+            )
         })
     }
 
@@ -309,6 +362,7 @@ impl Function {
         &mut self,
         arch: &ArchManifest,
         config: &StackMemoryConfig,
+        mode: AccessMode,
     ) -> Result<StackMemoryStats, StackMemoryError> {
         self.ensure_destructive_transform_allowed()
             .map_err(StackMemoryError::Function)?;
@@ -329,40 +383,42 @@ impl Function {
                     .iter()
                     .map(|(_, _, stats)| stats.dead_nodes_eliminated)
                     .sum::<usize>();
-                let ssa = StackMemorySsa::build_prevalidated(self, arch)?;
-                let lattice = evaluate_memory_constants(self, &ssa);
-                let mut replacements = Vec::new();
-                for (&site, &version) in &ssa.loads {
-                    if let MemoryConstant::Constant(value) = lattice[version.0 as usize] {
-                        let fragment = &self.blocks[&site.block].fragments[site.fragment];
-                        let node_index = fragment
-                            .node_index(site.event)
-                            .expect("memory SSA site was validated");
-                        let Node::Load {
-                            dst, ref request, ..
-                        } = fragment.nodes[node_index]
-                        else {
-                            continue;
-                        };
-                        replacements.push((site, dst, value & mask(request.data_width_bits)));
-                    }
-                }
-                if replacements.is_empty() {
-                    break;
-                }
-                stats.loads_forwarded += replacements.len();
-                for (site, dst, value) in replacements {
+                let plan = analyze_accesses(self, arch, mode)?;
+                let flow = ReachingDefs::build(self, &plan);
+                let lattice = evaluate_memory_constants(self, &flow);
+                let mut changed = false;
+                for (site, versions) in flow.loads {
+                    let slot = plan.accesses[&site].slot();
+                    let Some(value) = reconstruct(slot, &versions, &lattice) else {
+                        continue;
+                    };
                     let fragment =
                         &mut self.blocks.get_mut(&site.block).unwrap().fragments[site.fragment];
                     let node_index = fragment
                         .node_index(site.event)
                         .expect("memory SSA site was validated");
-                    fragment.nodes[node_index] = Node::Const { dst, value };
+                    let Node::Load { dst, .. } = fragment.nodes[node_index] else {
+                        unreachable!("load site of validated plan");
+                    };
+                    changed = true;
+                    stats.forwarded_loads.insert(site, (slot, value));
+                    stats.loads_forwarded += 1;
+                    fragment.nodes[node_index] = match value.as_u64() {
+                        Some(value) => Node::Const { dst, value },
+                        None => Node::WideConst {
+                            dst,
+                            bits: value.bits(),
+                            limbs: value.into_limbs(),
+                        },
+                    };
                     fragment.transform_event_origin(site.event, "forward-stack-load");
                     // The value survives, but the old memory event does not:
                     // consumers must not mistake the reclassified Const for a
                     // surviving load merely because its stable ID was reused.
                     event_remaps.insert(site, None);
+                }
+                if !changed {
+                    break;
                 }
             }
         }
@@ -388,29 +444,60 @@ impl Function {
     }
 }
 
-fn evaluate_memory_constants(function: &Function, ssa: &StackMemorySsa) -> Vec<MemoryConstant> {
+fn stored_constant(function: &Function, site: EventSite) -> Option<ExactBitVec> {
+    let fragment = &function.blocks[&site.block].fragments[site.fragment];
+    let Node::Store { value, .. } = fragment.nodes[fragment.node_index(site.event)?] else {
+        return None;
+    };
+    find_const(fragment, value)
+}
+
+fn reconstruct(
+    slot: StackSlot,
+    versions: &[MemorySsaValue],
+    lattice: &[MemoryConstant],
+) -> Option<ExactBitVec> {
+    let constant = |v: MemorySsaValue| match lattice[v.0 as usize] {
+        MemoryConstant::Constant(value) => Some(value),
+        _ => None,
+    };
+    if let [version] = versions {
+        return constant(*version);
+    }
+    let mut result = ExactBitVec::zero(slot.bits).ok()?;
+    for (index, &version) in versions.iter().enumerate() {
+        result = result
+            .insert(index as u16 * 8, constant(version)?)
+            .ok()?
+            .value()?;
+    }
+    Some(result)
+}
+
+fn evaluate_memory_constants(function: &Function, ssa: &ReachingDefs) -> Vec<MemoryConstant> {
     let mut values = vec![MemoryConstant::Unknown; ssa.values.len()];
     for (index, info) in ssa.values.iter().enumerate() {
         if matches!(info.site, MemoryDefSite::Entry) {
             values[index] = MemoryConstant::Overdefined;
         }
     }
-    loop {
-        let mut changed = false;
-        for (&site, &output) in &ssa.stores {
-            let fragment = &function.blocks[&site.block].fragments[site.fragment];
-            let node_index = fragment
-                .node_index(site.event)
-                .expect("memory SSA site was validated");
-            let Node::Store { value, .. } = fragment.nodes[node_index] else {
-                continue;
-            };
-            let candidate = find_const(fragment, value)
-                .filter(|_| !value_has_pc_derived_constant(fragment, value))
+    for (&site, outputs) in &ssa.stores {
+        let stored = stored_constant(function, site);
+        for (index, output) in outputs.iter().enumerate() {
+            let value = stored.and_then(|value| {
+                if outputs.len() == 1 {
+                    Some(value)
+                } else {
+                    value.extract(index as u16 * 8, 8).ok()?.value()
+                }
+            });
+            values[output.0 as usize] = value
                 .map(MemoryConstant::Constant)
                 .unwrap_or(MemoryConstant::Overdefined);
-            changed |= update(&mut values[output.0 as usize], candidate);
         }
+    }
+    loop {
+        let mut changed = false;
         for phis in ssa.phis.values() {
             for phi in phis {
                 let candidate = phi
@@ -432,7 +519,17 @@ fn eliminate_stack_stores(
     function: &mut Function,
     arch: &ArchManifest,
 ) -> Result<usize, StackMemoryError> {
-    let accesses = analyze_accesses(function, arch)?;
+    let plan = analyze_accesses(function, arch, AccessMode::RemoveStores)?;
+    // Do not discard an opaque, partial or PC-relative producer merely
+    // because none of the store's bytes are read on ordinary successors.
+    let removable: BTreeSet<_> = plan
+        .accesses
+        .iter()
+        .filter_map(|(&site, access)| {
+            (matches!(access, Access::Store(_)) && stored_constant(function, site).is_some())
+                .then_some(site)
+        })
+        .collect();
     let mut live_in: BTreeMap<BlockId, BTreeSet<StackSlot>> = function
         .blocks
         .keys()
@@ -445,7 +542,7 @@ fn eliminate_stack_stores(
             for successor in block.successors() {
                 live.extend(live_in.get(&successor).into_iter().flatten().copied());
             }
-            transfer_memory(block_id, block, &accesses, &mut live);
+            transfer_memory(block_id, block, &plan, &mut live);
             if live_in.get(&block_id) != Some(&live) {
                 live_in.insert(block_id, live);
                 changed = true;
@@ -475,16 +572,9 @@ fn eliminate_stack_stores(
                     fragment: fragment_index,
                     event: node_id,
                 };
-                match accesses.get(&site).copied() {
-                    Some(Access::Load(slot)) => {
-                        live.insert(slot);
-                    }
-                    Some(Access::Store(slot)) if !live.remove(&slot) => {
-                        eliminated += 1;
-                        continue;
-                    }
-                    Some(Access::Store(_)) => {}
-                    None => {}
+                if !transfer_access(site, &plan, &mut live) && removable.contains(&site) {
+                    eliminated += 1;
+                    continue;
                 }
                 kept.push((node_id, node));
             }
@@ -498,7 +588,7 @@ fn eliminate_stack_stores(
 fn transfer_memory(
     block_id: BlockId,
     block: &crate::ir::BasicBlock,
-    accesses: &BTreeMap<EventSite, Access>,
+    plan: &AccessPlan,
     live: &mut BTreeSet<StackSlot>,
 ) {
     for (fragment_index, fragment) in block.fragments.iter().enumerate().rev() {
@@ -508,176 +598,25 @@ fn transfer_memory(
                 fragment: fragment_index,
                 event: fragment.node_id(node_index).expect("validated fragment"),
             };
-            match accesses.get(&site).copied() {
-                Some(Access::Load(slot)) => {
-                    live.insert(slot);
-                }
-                Some(Access::Store(slot)) => {
-                    live.remove(&slot);
-                }
-                None => {}
-            }
+            transfer_access(site, plan, live);
         }
     }
 }
 
-fn analyze_accesses(
-    function: &Function,
-    arch: &ArchManifest,
-) -> Result<BTreeMap<EventSite, Access>, StackMemoryError> {
-    let sp = register_view(arch.register_file.stack_pointer, &arch.register_file).parent;
-    let mut accesses = BTreeMap::new();
-    let mut slots = BTreeSet::new();
-    let mut contracts = BTreeMap::new();
-    for (&block_id, block) in &function.blocks {
-        if !block.exceptional_edges.is_empty() {
-            return Err(StackMemoryError::UnwindEdge(block_id));
-        }
-        if block.terminator.has_external_cfg_target() {
-            return Err(StackMemoryError::CallOrIndirect(block_id));
-        }
-        for (fragment_index, fragment) in block.fragments.iter().enumerate() {
-            for (event, node) in fragment.nodes_with_ids() {
-                let site = EventSite {
-                    block: block_id,
-                    fragment: fragment_index,
-                    event,
-                };
-                match node {
-                    Node::WriteReg { reg, .. } | Node::WriteRegCond { reg, .. }
-                        if register_view(*reg, &arch.register_file).parent == sp =>
-                    {
-                        return Err(StackMemoryError::UnstableStackPointer(site));
-                    }
-                    Node::IndexedRegisterWrite { bank, .. }
-                        if indexed_bank_aliases_parent(*bank, sp, &arch.register_file) =>
-                    {
-                        return Err(StackMemoryError::UnstableStackPointer(site));
-                    }
-                    Node::Load { addr, request, .. } => {
-                        let slot = make_slot(
-                            fragment,
-                            *addr,
-                            request.data_width_bits,
-                            request.address_width_bits,
-                            sp,
-                            &arch.register_file,
-                            site,
-                        )?;
-                        admit_stack_contract(&mut contracts, slot, request, site)?;
-                        slots.insert(slot);
-                        accesses.insert(site, Access::Load(slot));
-                    }
-                    Node::Store {
-                        addr,
-                        value,
-                        request,
-                    } => {
-                        let bits = fragment
-                            .bits(*value)
-                            .ok_or(StackMemoryError::InvalidWidth(site))?;
-                        let slot = make_slot(
-                            fragment,
-                            *addr,
-                            bits,
-                            request.address_width_bits,
-                            sp,
-                            &arch.register_file,
-                            site,
-                        )?;
-                        admit_stack_contract(&mut contracts, slot, request, site)?;
-                        slots.insert(slot);
-                        accesses.insert(site, Access::Store(slot));
-                    }
-                    Node::Intrinsic { descriptor, .. }
-                    | Node::IntrinsicMulti { descriptor, .. }
-                        if !descriptor.has_memory_effect()
-                            && !opaque_clobbers_parent(descriptor, sp, &arch.register_file) => {}
-                    Node::Intrinsic { descriptor, .. }
-                    | Node::IntrinsicMulti { descriptor, .. }
-                        if !descriptor.has_memory_effect() =>
-                    {
-                        return Err(StackMemoryError::UnstableStackPointer(site));
-                    }
-                    Node::LoadTry { .. }
-                    | Node::LoadCond { .. }
-                    | Node::StoreCond { .. }
-                    | Node::ProbeWrite { .. }
-                    | Node::Intrinsic { .. }
-                    | Node::IntrinsicMulti { .. }
-                    | Node::AtomicRmw { .. }
-                    | Node::AtomicCmpxchg { .. }
-                    | Node::LoadExcl { .. }
-                    | Node::StoreExcl { .. } => {
-                        return Err(StackMemoryError::UnsupportedMemory(site));
-                    }
-                    _ => {}
-                }
+// A partially live store survives intact, but defines *all* its bytes.
+fn transfer_access(site: EventSite, plan: &AccessPlan, live: &mut BTreeSet<StackSlot>) -> bool {
+    match plan.accesses.get(&site) {
+        Some(Access::Load(slot)) => live.extend(plan.cells(*slot)),
+        Some(Access::Store(slot)) => {
+            let mut used = false;
+            for cell in plan.cells(*slot) {
+                used |= live.remove(&cell);
             }
+            return used;
         }
+        None => {}
     }
-    let slots: Vec<_> = slots.into_iter().collect();
-    for (index, a) in slots.iter().enumerate() {
-        for b in &slots[index + 1..] {
-            let a_address_bits = contracts[a].address_width_bits;
-            let b_address_bits = contracts[b].address_width_bits;
-            // Distinct address widths do not share one well-defined modular
-            // displacement domain. Refuse the optimization conservatively.
-            if a_address_bits != b_address_bits || ranges_overlap(*a, *b, a_address_bits) {
-                return Err(StackMemoryError::OverlappingSlots(*a, *b));
-            }
-        }
-    }
-    Ok(accesses)
-}
-
-fn admit_stack_contract(
-    contracts: &mut BTreeMap<StackSlot, architectura_core::MemoryAccessRequest>,
-    slot: StackSlot,
-    request: &architectura_core::MemoryAccessRequest,
-    site: EventSite,
-) -> Result<(), StackMemoryError> {
-    let ordinary_private_access =
-        matches!(
-            request.class,
-            architectura_core::MemoryAccessClass::NormalData
-                | architectura_core::MemoryAccessClass::Stack
-        ) && matches!(
-            request.volatility,
-            architectura_core::MemoryVolatility::NonVolatile
-        ) && matches!(
-            request.ordering,
-            architectura_core::MemoryOrdering::Unordered
-        ) && matches!(request.atomicity, architectura_core::Atomicity::NonAtomic)
-            && matches!(
-                request.reservation,
-                architectura_core::ReservationAction::None
-            )
-            && matches!(request.transfer_mask, architectura_core::TransferMask::All)
-            && matches!(request.guard, architectura_core::GuardPolicy::Unconditional)
-            && matches!(
-                request.addressable_unit,
-                architectura_core::AddressableUnitWidth::Bits(8)
-            )
-            && !matches!(
-                request.may_fault,
-                architectura_core::MayFaultPolicy::MustFault
-            );
-    if !ordinary_private_access {
-        return Err(StackMemoryError::UnsupportedMemory(site));
-    }
-
-    if let Some(existing) = contracts.get(&slot) {
-        // StackSlot is intentionally a compact public key. Refuse to merge two
-        // accesses unless their complete guest-memory contracts agree; address
-        // space, endian, class, and every other retained field remain semantic.
-        if existing != request {
-            return Err(StackMemoryError::UnsupportedMemory(site));
-        }
-    } else {
-        contracts.insert(slot, request.clone());
-    }
-    Ok(())
+    true
 }
 
 fn make_slot(
@@ -719,6 +658,7 @@ fn stack_offset(
     match node {
         Node::ReadReg { reg, .. }
             if register_view(*reg, file).parent == sp
+                && register_view(*reg, file).offset == 0
                 && fragment.bits(value) == Some(address_bits) =>
         {
             Some(0)
@@ -771,7 +711,7 @@ fn offset_constant(
     if source_bits == 0 || source_bits > 64 || address_bits == 0 || address_bits > 64 {
         return None;
     }
-    let value = find_const(fragment, value)? & width_mask(source_bits);
+    let value = find_const(fragment, value)?.as_u64()?;
     let extended = if source_bits < address_bits && value & (1_u64 << (source_bits - 1)) != 0 {
         value | !width_mask(source_bits)
     } else {
@@ -786,32 +726,6 @@ fn signed_residue(residue: u64, address_bits: u16) -> i64 {
     } else {
         ((residue << (64 - address_bits)) as i64) >> (64 - address_bits)
     }
-}
-
-fn ranges_overlap(a: StackSlot, b: StackSlot, address_bits: u16) -> bool {
-    if a == b {
-        return false;
-    }
-    let modulus = 1_u128 << address_bits;
-    let segments = |slot: StackSlot| {
-        let start = u128::from((slot.offset as u64) & width_mask(address_bits));
-        let length = u128::from(slot.bits / 8);
-        if length >= modulus {
-            [(0, modulus), (0, 0)]
-        } else if start + length <= modulus {
-            [(start, start + length), (0, 0)]
-        } else {
-            [(start, modulus), (0, start + length - modulus)]
-        }
-    };
-    let a_segments = segments(a);
-    let b_segments = segments(b);
-    a_segments.iter().any(|&(a_start, a_end)| {
-        a_start != a_end
-            && b_segments
-                .iter()
-                .any(|&(b_start, b_end)| b_start != b_end && a_start < b_end && b_start < a_end)
-    })
 }
 
 fn width_mask(bits: u16) -> u64 {
@@ -888,28 +802,24 @@ fn scan_block_accesses(
     }
 }
 
-fn find_const(fragment: &crate::ir::Fragment, value: ValueId) -> Option<u64> {
-    fragment.nodes.iter().find_map(|node| match node {
+fn find_const(fragment: &crate::ir::Fragment, value: ValueId) -> Option<ExactBitVec> {
+    let (event, node) = fragment.nodes_with_ids().find(|(_, node)| {
+        matches!(node, Node::Const { dst, .. } | Node::WideConst { dst, .. } if *dst == value)
+    })?;
+    if fragment
+        .event_semantic_sites(event)?
+        .into_iter()
+        .any(|site| site.pc_derived_constant().is_some())
+    {
+        return None;
+    }
+    match node {
         Node::Const {
-            dst,
-            value: constant,
-        } if *dst == value => Some(*constant),
+            value: constant, ..
+        } => ExactBitVec::from_u64(fragment.bits(value)?, *constant).ok(),
+        Node::WideConst { limbs, bits, .. } => ExactBitVec::new(*bits, limbs).ok(),
         _ => None,
-    })
-}
-
-fn value_has_pc_derived_constant(fragment: &crate::ir::Fragment, value: ValueId) -> bool {
-    let Some(event) = fragment
-        .nodes_with_ids()
-        .find_map(|(event, node)| node.outputs().contains(&value).then_some(event))
-    else {
-        return false;
-    };
-    fragment.event_semantic_sites(event).is_none_or(|sites| {
-        sites
-            .into_iter()
-            .any(|site| site.pc_derived_constant().is_some())
-    })
+    }
 }
 
 fn meet(a: MemoryConstant, b: MemoryConstant) -> MemoryConstant {
@@ -931,65 +841,5 @@ fn update(slot: &mut MemoryConstant, candidate: MemoryConstant) -> bool {
         true
     }
 }
-
-fn mask(bits: u16) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ranges_overlap, StackSlot};
-
-    #[test]
-    fn modular_ranges_overlap_across_signed_boundary() {
-        assert!(ranges_overlap(
-            StackSlot {
-                offset: i64::MAX,
-                bits: 16,
-            },
-            StackSlot {
-                offset: i64::MIN,
-                bits: 8,
-            },
-            64,
-        ));
-    }
-
-    #[test]
-    fn narrow_modular_ranges_wrap_at_the_guest_address_width() {
-        assert!(ranges_overlap(
-            StackSlot {
-                offset: 127,
-                bits: 16,
-            },
-            StackSlot {
-                offset: -128,
-                bits: 8,
-            },
-            8,
-        ));
-        assert!(ranges_overlap(
-            StackSlot {
-                offset: -1,
-                bits: 16,
-            },
-            StackSlot { offset: 0, bits: 8 },
-            8,
-        ));
-        assert!(!ranges_overlap(
-            StackSlot {
-                offset: 126,
-                bits: 8,
-            },
-            StackSlot {
-                offset: -128,
-                bits: 8,
-            },
-            8,
-        ));
-    }
-}
+#[cfg(all(test, feature = "x86"))]
+mod tests;

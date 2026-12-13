@@ -35,6 +35,7 @@ jobs:
           cargo fmt --all -- --check
           cargo fmt --manifest-path experiments/foreign-ir/Cargo.toml -- --check
           cargo fmt --manifest-path experiments/ghidra/Cargo.toml -- --check
+          cargo fmt --manifest-path playground/Cargo.toml -- --check
 
   lean-verification:
     name: Lean IR-simplifier proof
@@ -127,6 +128,8 @@ jobs:
               cargo test --locked --manifest-path experiments/foreign-ir/Cargo.toml --features emitter,typed-pcode --examples
           - name: Bitwright query semantics
             command: cargo test --locked --manifest-path experiments/bitwright/Cargo.toml --features batch
+          - name: Playground execution and optimization stages
+            command: cargo test --locked --manifest-path playground/Cargo.toml
           - name: Core and recorder serde
             command: cargo test --locked -p architectura-core --all-features && cargo test --locked -p architectura --lib --features record,serde
           - name: iced-x86 adapter

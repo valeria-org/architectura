@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+- Upgrade direct dependencies on `architectura`, `architectura-core` and `architectura-lang` together to `0.6`. Rust defaults and the C ABI are unchanged.
+- Enable the experimental `pcode` feature separately from `full` to export raw P-Code for a subset of little-endian AArch64 instructions. The [Ghidra pilot](experiments/ghidra/README.md) and [borrowed IR study](experiments/foreign-ir/traversal.md) remain repository experiments.
+- Trace individual memory bytes in the playground. Query overlapping stack stores, forward fully known loads and retain [fixed-image byte dependencies](docs/byte-provenance.md) when instruction effects become dead. Memory specialization remains opt-in.
 - Update optional symbolic execution and the standalone validation hosts to Bitwright 0.34.0. Consumers using `symex-interop` must align their direct Bitwright dependency. See the [migration guide](docs/symbolic-execution.md#bitwright-034).
 - Reduce cold symbolic simplification work by checking fault predicates only when a replacement needs validation and reusing temporary buffers within each call. See the [signed division measurements](experiments/bitwright/division.md).
 - Scope cached facts to their arena. Preserve contradictory paths and reject malformed symbolic extension results. Allow interrupted rewrites and saturation to be retried after increasing their budgets.
@@ -113,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native & bytecode frontends (`architectura`):** x86/x86-64 (`x86` / `x86-semantics`), AArch64 including SVE/SME scalable state (`arm64` / `arm64-semantics` / `arm64-guest`), WebAssembly (`wasm`), Ethereum Virtual Machine (`evm`), ECMA-335 CIL (`cil`), Lua 5.1–5.4 / LuaJIT 2.1 (`lua` / `lua-runtime`), and CPython 3.11.9 wordcode (`python`).
 - **Asem toolchain & native C/C++ API:** `.asem` source compiler and parallel `build.rs` generator (`architectura-lang`, `archsemc`), LSP server (`archsem-lsp`), Zed extension (`editors/zed/asem`), JSON table exporter (`archsem-export`), and C/C++17 native library (`archsem-capi`).
 
+[0.6.0]: https://github.com/valeria-org/architectura/releases/tag/v0.6.0
 [0.5.0]: https://github.com/valeria-org/architectura/releases/tag/v0.5.0
 [0.4.0]: https://github.com/valeria-org/architectura/tree/v0.4.0
 [0.3.0]: https://github.com/valeria-org/architectura/releases/tag/v0.3.0

@@ -42,6 +42,10 @@ pub struct SequenceOptions {
     /// Whether to assume fault boundaries don't observe register state during DCE.
     #[serde(default)]
     pub assume_fault_unobserved: bool,
+    /// Resolve eligible private stack and fixed image loads as ordinary,
+    /// non-faulting memory. The concrete trace always runs the original IR.
+    #[serde(default)]
+    pub forward_memory: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -92,6 +96,9 @@ pub struct SequencePipelineReport {
     pub written_registers: Vec<String>,
     pub written_flags: Vec<String>,
     pub stages: Vec<SequenceStageReport>,
+    pub forwarded_loads: Vec<crate::forward::ForwardedLoad>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarding_note: Option<&'static str>,
 }
 
 /// Metadata lookup for mapping lifted `Function` fragments back to their
@@ -99,6 +106,7 @@ pub struct SequencePipelineReport {
 #[derive(Clone, Debug)]
 pub struct FragmentMeta {
     pub insn_index: usize,
+    pub byte_len: usize,
     pub disassembly: String,
     pub mnemonic: String,
 }
@@ -111,6 +119,7 @@ pub fn run_sequence_pipeline(
     manifest: &ArchManifest,
     family: ArchFamily,
     options: &SequenceOptions,
+    image: Option<&crate::forward::MappedImage<'_>>,
 ) -> SequencePipelineReport {
     let (written_regs_list, written_flags_list, non_flag_parents) =
         collect_written_universe(raw_func, manifest, family);
@@ -177,6 +186,12 @@ pub fn run_sequence_pipeline(
 
     // ── Stage 2: Cross-Instruction Forwarding & SCCP ─────────────────────
     let mut f2 = f1.clone();
+    let (forwarded_loads, forwarding_note) =
+        if options.forward_memory && matches!(family, ArchFamily::X86 | ArchFamily::Aarch64) {
+            crate::forward::apply(&mut f2, meta_by_addr, manifest, image)
+        } else {
+            (Vec::new(), None)
+        };
     let mut fwd_cfg = if options.assume_fault_unobserved {
         FunctionOptimizeConfig::assume_fault_boundary_register_state_unobserved()
     } else {
@@ -292,6 +307,8 @@ pub fn run_sequence_pipeline(
         written_registers: written_regs_list,
         written_flags: written_flags_list,
         stages: vec![stage0, stage1, stage2, stage3],
+        forwarded_loads,
+        forwarding_note,
     }
 }
 

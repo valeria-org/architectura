@@ -1,10 +1,10 @@
-# Symbolic execution in Architectura 0.5
+# Symbolic execution in Architectura 0.6
 
 **Keep the executor as an optional module.** Most consumers can use the decoder,
 lifter, integer simplifier and concrete interpreter without a symbolic engine.
 The verification tools still need their instruction semantics, register replay
-and proof artifacts. The previous [0.4.0 manifest](https://github.com/valeria-org/architectura/blob/v0.4.0/architectura/Cargo.toml)
-enabled symbolic execution by default. In 0.5 it is opt-in.
+and proof artifacts. The [0.4.0 manifest](https://github.com/valeria-org/architectura/blob/v0.4.0/architectura/Cargo.toml)
+enabled symbolic execution by default. Since 0.5 it has been opt-in.
 
 ## Choosing an interface
 
@@ -43,18 +43,18 @@ shows the resulting dependency after upgrading.
 
 ```toml
 [dependencies]
-architectura = { version = "0.5", features = ["arm64", "symex"] }
+architectura = { version = "0.6", features = ["arm64", "symex"] }
 ```
 
-Change the version to `"0.5"` for all direct
+Change the version to `"0.6"` for all direct
 Architectura dependencies. Applications using only lifting can omit `symex`.
-The 0.5 defaults are `ir`, `simplify`, `record` and `reference`.
+The 0.6 defaults are `ir`, `simplify`, `record` and `reference`.
 For a smaller build, keep `default-features = false` and select only the
 modules in use. The LLVM 21 producer is an explicit `llvm` feature and
 does not pull in Bitwright.
 
 - `symex` enables the native engine, IR, simplifier and Bitwright.
-- `full` includes `symex` and the portable frontends. It excludes LLVM and the two specialized features below.
+- `full` includes `symex` and the portable frontends. Enable LLVM, P-Code export and the two specialized features below separately.
 - `transform-check` enables `symex` and the native fragment and function rewrite checks.
 - `symex-interop` enables `symex` and the experimental `symex::guarded` module.
   Keep any pilot in a separate validation target. Both sides must use the
@@ -62,7 +62,7 @@ does not pull in Bitwright.
 
 ### Bitwright 0.34
 
-After 0.5.0, consumers sharing expression handles through `symex-interop`
+In 0.6, consumers sharing expression handles through `symex-interop`
 must upgrade their own direct dependency to `bitwright = "0.34.0"` in the
 same dependency graph. Regenerate the consumer lockfile and check
 `cargo tree -d` for duplicate Bitwright versions. Create expressions in the
