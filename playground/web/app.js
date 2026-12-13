@@ -7,6 +7,7 @@ import {
   renderMicroarchView,
 } from "./views.js";
 import { renderInitEditor, renderStepperPanel } from "./sandbox-ui.js";
+import { firstAccess, renderBytesView } from "./bytes.js";
 
 const els = {
   wasmStatus: document.getElementById("wasm-status"),
@@ -17,6 +18,9 @@ const els = {
   presetSelect: document.getElementById("preset-select"),
   presetDesc: document.getElementById("preset-desc"),
   hexInput: document.getElementById("hex-input"),
+  memoryOptions: document.getElementById("memory-options"),
+  mapCode: document.getElementById("map-code"),
+  forwardMemory: document.getElementById("forward-memory"),
   byteCounter: document.getElementById("byte-counter"),
   stateCountBadge: document.getElementById("state-count-badge"),
   targetModeBadge: document.getElementById("target-mode-badge"),
@@ -37,6 +41,7 @@ const els = {
   exitLivenessSelect: document.getElementById("exit-liveness-select"),
   inspectorEmpty: document.getElementById("inspector-empty"),
   inspectorPanel: document.getElementById("inspector-panel"),
+  canvasScroll: document.getElementById("canvas-scroll"),
   viewStage: document.getElementById("view-stage"),
   toast: document.getElementById("toast"),
 };
@@ -45,11 +50,13 @@ const els = {
 let wasmExports = null;
 let currentReport = null;
 let selectedInsnIdx = 0;
-let activeTab = "storyboard"; // "storyboard" | "flow" | "matrix" | "microarch"
+let activeTab = "storyboard";
 let activeScope = "sequence"; // "sequence" | "single"
 let activeStageIdx = 3;
 let showRemoved = true;
 let activeStepIdx = 0;
+let activeEventIdx = 0;
+let activeLane = 0;
 let activeStatePresetIdx = 0;
 let dockCollapsed = false;
 let currentPresetObj = null;
@@ -76,7 +83,7 @@ function normalizeHex(raw) {
     .replace(/#.*$/gm, "")
     .replace(/;.*$/gm, "")
     .replace(/0x|\\x/gi, "")
-    .replace(/[^0-9a-fA-F]/g, "")
+    .replace(/[\s,:_-]/g, "")
     .toLowerCase();
 }
 
@@ -166,20 +173,49 @@ function setRailTab(tabName) {
   document.getElementById("rail-pane-state")?.classList.toggle("active", tabName === "state");
 }
 
-function setViewTab(tabName) {
+function selectView(tabName) {
+  if (tabName !== activeTab) els.canvasScroll.scrollTop = 0;
   activeTab = tabName;
+  document.querySelector(".stage-bar").classList.toggle("showing-bytes", tabName === "bytes");
   document.querySelectorAll(".view-tab").forEach((t) => {
     const isSelected = t.dataset.tab === activeTab;
     t.classList.toggle("active", isSelected);
     t.setAttribute("aria-selected", String(isSelected));
   });
+}
+
+function setStep(step, event = 0, lane = 0) {
+  activeStepIdx = step;
+  activeEventIdx = event;
+  activeLane = lane;
+  const idx = getActiveStep()?.insn_index;
+  if (idx != null) selectedInsnIdx = idx;
+}
+
+function selectFirstAccess(idx) {
+  const access = firstAccess(currentReport, idx);
+  if (access) setStep(access.step.step_index, access.index);
+}
+
+function setViewTab(tabName) {
+  if (tabName === "bytes" && activeTab !== "bytes" && currentReport && !getActiveStep()?.memory_events?.length) {
+    selectFirstAccess(selectedInsnIdx);
+  }
+  selectView(tabName);
   updateUrlHash();
-  renderInspector();
+  renderAll();
+}
+
+function openAccess(step, event = 0, lane = 0) {
+  setStep(step, event, lane);
+  setViewTab("bytes");
+  els.viewStage.querySelector(".byte-detail h2")?.focus();
 }
 
 // ── Presets & State Editor ───────────────────────────────────────────────
 
 function populatePresets(arch) {
+  els.memoryOptions.classList.toggle("hidden", !arch.startsWith("x86_") && arch !== "aarch64");
   const list = PRESETS[arch] || [];
   els.presetSelect.innerHTML = "";
   const customOpt = document.createElement("option");
@@ -199,10 +235,14 @@ function applyPreset(arch, idx, stateIdx = 0) {
   const list = PRESETS[arch] || [];
   const preset = list[idx];
   if (!preset) return;
+  const leaveExampleTab = activeTab === currentPresetObj?.defaultTab;
   currentPresetObj = preset;
   els.presetSelect.value = String(idx);
   els.baseInput.value = preset.base;
   els.hexInput.value = preset.hex;
+  els.mapCode.checked = Boolean(preset.mapCode);
+  els.forwardMemory.checked = Boolean(preset.forwardMemory);
+  if (preset.defaultTab || leaveExampleTab) selectView(preset.defaultTab || "storyboard");
   if (preset.defaultExitLiveness) {
     els.exitLivenessSelect.value = preset.defaultExitLiveness;
   }
@@ -228,7 +268,7 @@ function applyStatePreset(spIdx, triggerAnalyze = true) {
   } else {
     sandboxState = { registers: {}, memory: [], choicePolicy: "zero" };
   }
-  activeStepIdx = 0;
+  setStep(0);
   renderInitStateEditor();
   if (triggerAnalyze) runAnalysis();
 }
@@ -254,9 +294,16 @@ function renderInitStateEditor() {
       onEditState: (nextState, shouldRun) => {
         activeStatePresetIdx = -1;
         sandboxState = nextState;
-        activeStepIdx = 0;
+        setStep(0);
         renderInitStateEditor();
         if (shouldRun) runAnalysis();
+        else clearAnalysis("Apply the initial state to run again");
+      },
+      onDraft: (nextState) => {
+        sandboxState = nextState;
+        activeStatePresetIdx = -1;
+        setStep(0);
+        clearAnalysis("Apply the initial state to run again");
       },
     }
   );
@@ -296,8 +343,11 @@ function updateUrlHash() {
   params.set("hex", els.hexInput.value.trim());
   params.set("liveness", els.exitLivenessSelect.value);
   params.set("tab", activeTab);
+  if (els.mapCode.checked) params.set("map_code", "1");
+  if (els.forwardMemory.checked) params.set("forward_memory", "1");
   if (activeStatePresetIdx >= 0) params.set("sp", String(activeStatePresetIdx));
-  history.replaceState(null, "", `#${params.toString()}`);
+  const hash = `#${params.toString()}`;
+  if (location.hash !== hash) history.replaceState(null, "", hash);
 }
 
 function loadFromHash() {
@@ -310,7 +360,7 @@ function loadFromHash() {
   const liveness = params.get("liveness");
   const tab = params.get("tab");
   const spParam = params.get("sp");
-  if (!arch || !PRESETS[arch]) return false;
+  if (!arch || !Object.hasOwn(PRESETS, arch)) return false;
 
   els.archSelect.value = arch;
   populatePresets(arch);
@@ -334,20 +384,41 @@ function loadFromHash() {
     updateByteCounter();
   }
 
-  if (tab && ["storyboard", "flow", "matrix", "microarch"].includes(tab)) {
-    activeTab = tab;
-    document.querySelectorAll(".view-tab").forEach((t) => {
-      const isSelected = t.dataset.tab === activeTab;
-      t.classList.toggle("active", isSelected);
-      t.setAttribute("aria-selected", String(isSelected));
-    });
-  }
+  // Matching bytes alone must never opt a shared program into a memory policy.
+  const native = !els.memoryOptions.classList.contains("hidden");
+  els.mapCode.checked = native && params.get("map_code") === "1";
+  els.forwardMemory.checked = native && params.get("forward_memory") === "1";
+  if ([...document.querySelectorAll(".view-tab")].some((t) => t.dataset.tab === tab)) selectView(tab);
   return true;
 }
 
 // ── Main Analysis & Rendering ────────────────────────────────────────────
 
+function clearAnalysis(title = "No bytecode loaded", hint = "") {
+  clearTimeout(debounceTimer);
+  cleanupView?.();
+  cleanupView = null;
+  currentReport = null;
+  els.viewStage.replaceChildren();
+  els.instructionList.replaceChildren();
+  els.insnCountBadge.textContent = "0";
+  els.targetModeBadge.textContent = "—";
+  els.scopeSingleBtn.textContent = "Single";
+  els.stepperPanel.replaceChildren();
+  els.stepperPanel.classList.add("hidden");
+  els.stageButtons.replaceChildren();
+  els.stageDescBar.replaceChildren();
+  els.pipelineBar.classList.add("hidden");
+  els.inspectorPanel.classList.add("hidden");
+  els.inspectorEmpty.classList.remove("hidden");
+  els.inspectorEmpty.querySelector(".empty-title").textContent = title;
+  els.inspectorEmpty.querySelector(".empty-sub").textContent = hint;
+  showError(null);
+  showNote(null);
+}
+
 function runAnalysis() {
+  clearTimeout(debounceTimer);
   updateByteCounter();
   if (!wasmExports) return;
 
@@ -367,20 +438,35 @@ function runAnalysis() {
     sequence: {
       exit_liveness: exitLiveness,
       assume_fault_unobserved: assumeFaultUnobserved,
+      forward_memory: els.forwardMemory.checked,
     },
     sandbox: {
       registers: cleanRegs,
       memory: sandboxState.memory || [],
+      map_code: els.mapCode.checked,
       choice_policy: sandboxState.choicePolicy || "zero",
       max_steps: 64,
     },
   };
   updateUrlHash();
 
-  const res = callPlaygroundAnalyze(req);
+  if (!req.hex.trim()) {
+    clearAnalysis("No bytecode loaded", "Select an example or enter hex bytes.");
+    return;
+  }
+  let res;
+  try {
+    res = callPlaygroundAnalyze(req);
+  } catch (error) {
+    res = { ok: false, error: error.message };
+  }
   if (!res.ok) {
+    clearAnalysis("Analysis failed", "Check the bytecode and base address.");
     showError(res.error || "Unknown analysis error");
-    showNote(null);
+    return;
+  }
+  if (!res.instructions.length) {
+    clearAnalysis("No instructions decoded", res.note);
     return;
   }
 
@@ -394,8 +480,13 @@ function runAnalysis() {
   if (res.instructions.length <= 1) {
     activeScope = "single";
   }
-  if (res.execution?.steps && activeStepIdx >= res.execution.steps.length) {
-    activeStepIdx = 0;
+  if (!res.execution?.steps?.[activeStepIdx]) setStep(0);
+  if (activeTab === "bytes" && activeStepIdx === 0) selectFirstAccess();
+  const events = getActiveStep()?.memory_events;
+  if (!events?.[activeEventIdx]) activeEventIdx = 0;
+  if (!events?.[activeEventIdx]?.bytes[activeLane]) activeLane = 0;
+  if (activeTab === "bytes" && getActiveStep()?.insn_index != null) {
+    selectedInsnIdx = getActiveStep().insn_index;
   }
 
   renderAll();
@@ -450,16 +541,14 @@ function renderAll() {
       statePresets: currentPresetObj?.statePresets || [],
       activeStatePresetIdx,
       collapsed: dockCollapsed,
+      showBytesLink: activeTab !== "bytes",
     },
     {
       onSetStep: (nextStep) => {
-        activeStepIdx = nextStep;
-        const st = getActiveStep();
-        if (st && st.insn_index !== null && st.insn_index !== undefined) {
-          selectedInsnIdx = st.insn_index;
-        }
+        setStep(nextStep);
         renderAll();
       },
+      onAccess: openAccess,
       onApplyStatePreset: (spIdx) => applyStatePreset(spIdx, true),
       onOpenInitEditor: () => setRailTab("state"),
       onToggleCollapse: () => {
@@ -505,6 +594,12 @@ function renderAll() {
   els.instructionList.querySelectorAll(".disasm-row").forEach((btn) => {
     btn.addEventListener("click", () => {
       selectedInsnIdx = Number(btn.dataset.idx);
+      if (activeTab === "bytes") {
+        const step = r.execution?.steps.find((s) => s.insn_index === selectedInsnIdx);
+        if (step) setStep(step.step_index);
+        else selectView("storyboard");
+        updateUrlHash();
+      }
       renderAll();
     });
     btn.addEventListener("dblclick", () => {
@@ -579,10 +674,7 @@ function renderInspector() {
   const stage = getActiveStage();
   const activeStep = getActiveStep();
   const insnReport = r.instructions[selectedInsnIdx] || r.instructions[0];
-  const selectedInsnGraph =
-    stage?.instructions?.find((g) => g.insn_index === insnReport.index) ||
-    stage?.instructions?.[selectedInsnIdx] ||
-    null;
+  const selectedInsnGraph = stage?.instructions?.find((g) => g.insn_index === insnReport.index);
 
   if (cleanupView) {
     cleanupView();
@@ -598,6 +690,7 @@ function renderInspector() {
     selectedInsnGraph,
     showRemoved,
     activeStep,
+    onAccess: openAccess,
     onSelectInsn: (idx) => {
       selectedInsnIdx = idx;
       activeScope = "single";
@@ -618,7 +711,25 @@ function renderInspector() {
     },
   };
 
-  if (activeTab === "storyboard") {
+  if (activeTab === "bytes") {
+    renderBytesView(els.viewStage, {
+      ...ctx,
+      eventIndex: activeEventIdx,
+      lane: activeLane,
+      forwardMemory: els.forwardMemory.checked,
+      onLane: (i) => { activeLane = i; },
+      onInspect: (idx) => {
+        selectedInsnIdx = idx;
+        activeScope = "single";
+        setViewTab("storyboard");
+        els.instructionList.querySelector(".selected")?.focus({ preventScroll: true });
+      },
+      onInitial: (idx) => {
+        setRailTab("state");
+        els.initEditor.querySelector(`[data-mem-row="${idx}"] .init-mem-hex`)?.focus();
+      },
+    });
+  } else if (activeTab === "storyboard") {
     renderStoryboardView(els.viewStage, ctx);
   } else if (activeTab === "flow") {
     cleanupView = renderFlowGraphView(els.viewStage, ctx);
@@ -653,19 +764,32 @@ els.presetSelect.addEventListener("change", () => {
   runAnalysis();
 });
 
-els.hexInput.addEventListener("input", () => {
+function customBytecode() {
   els.presetSelect.value = "";
-  currentPresetObj = null;
+  if (currentPresetObj) {
+    currentPresetObj = null;
+    activeStatePresetIdx = -1;
+    renderInitStateEditor();
+  }
   els.presetDesc.classList.add("hidden");
-  updateByteCounter();
-  clearTimeout(debounceTimer);
+}
+
+function scheduleAnalysis() {
+  setStep(0);
+  selectedInsnIdx = 0;
+  clearAnalysis("Analyzing…");
   debounceTimer = setTimeout(runAnalysis, 220);
+}
+
+els.hexInput.addEventListener("input", () => {
+  customBytecode();
+  updateByteCounter();
+  scheduleAnalysis();
 });
 
-els.baseInput.addEventListener("input", () => {
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(runAnalysis, 220);
-});
+els.baseInput.addEventListener("input", scheduleAnalysis);
+els.mapCode.addEventListener("change", runAnalysis);
+els.forwardMemory.addEventListener("change", runAnalysis);
 
 els.hexInput.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -677,13 +801,15 @@ els.hexInput.addEventListener("keydown", (e) => {
 els.analyzeBtn.addEventListener("click", runAnalysis);
 
 els.clearBtn.addEventListener("click", () => {
-  els.presetSelect.value = "";
-  currentPresetObj = null;
-  els.presetDesc.classList.add("hidden");
+  customBytecode();
+  selectedInsnIdx = 0;
+  setStep(0);
   els.hexInput.value = "";
+  els.mapCode.checked = false;
+  els.forwardMemory.checked = false;
   updateByteCounter();
-  showError(null);
-  showNote(null);
+  clearAnalysis("No bytecode loaded", "Select an example or enter hex bytes.");
+  updateUrlHash();
 });
 
 els.scopeSeqBtn.addEventListener("click", () => {
@@ -731,15 +857,11 @@ document.addEventListener("keydown", (e) => {
   const steps = currentReport?.execution?.steps;
   if (e.key === "ArrowRight" && steps && activeStepIdx < steps.length - 1) {
     e.preventDefault();
-    activeStepIdx += 1;
-    const st = getActiveStep();
-    if (st && st.insn_index !== null && st.insn_index !== undefined) selectedInsnIdx = st.insn_index;
+    setStep(activeStepIdx + 1);
     renderAll();
   } else if (e.key === "ArrowLeft" && steps && activeStepIdx > 0) {
     e.preventDefault();
-    activeStepIdx -= 1;
-    const st = getActiveStep();
-    if (st && st.insn_index !== null && st.insn_index !== undefined) selectedInsnIdx = st.insn_index;
+    setStep(activeStepIdx - 1);
     renderAll();
   } else if (e.key === "1") {
     setViewTab("storyboard");
@@ -749,6 +871,8 @@ document.addEventListener("keydown", (e) => {
     setViewTab("matrix");
   } else if (e.key === "4") {
     setViewTab("microarch");
+  } else if (e.key === "5") {
+    setViewTab("bytes");
   } else if (e.key === "[" && activeStageIdx > 0) {
     activeStageIdx -= 1;
     renderAll();

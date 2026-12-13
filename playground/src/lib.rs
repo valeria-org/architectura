@@ -1,4 +1,5 @@
 mod format;
+mod forward;
 mod graph;
 mod names;
 mod sandbox;
@@ -1105,6 +1106,11 @@ fn analyze_native_sequence(
                 va,
                 sequence::FragmentMeta {
                     insn_index: insn.index,
+                    byte_len: if insn.lift_status == "decode_error" {
+                        0
+                    } else {
+                        insn.byte_len
+                    },
                     disassembly: insn.disassembly.clone(),
                     mnemonic: insn.mnemonic.clone(),
                 },
@@ -1150,10 +1156,24 @@ fn analyze_native_sequence(
         }
     }
 
-    let seq_report =
-        sequence::run_sequence_pipeline(&func, &meta_by_addr, manifest, family, seq_opts);
-    let exec_report =
-        sandbox::execute_function_trace(&func, &meta_by_addr, manifest, family, sandbox_cfg);
+    let mapped = (sandbox_cfg.map_code && seq_opts.forward_memory)
+        .then(|| forward::MappedImage::new(base_va, bytes, sandbox_cfg));
+    let seq_report = sequence::run_sequence_pipeline(
+        &func,
+        &meta_by_addr,
+        manifest,
+        family,
+        seq_opts,
+        mapped.as_ref(),
+    );
+    let exec_report = sandbox::execute_function_trace(
+        &func,
+        &meta_by_addr,
+        manifest,
+        family,
+        sandbox_cfg,
+        sandbox_cfg.map_code.then_some((base_va, bytes)),
+    );
 
     (
         (!cfg_blocks.is_empty()).then_some(cfg_blocks),
@@ -1855,6 +1875,11 @@ fn analyze_evm(
                 rel,
                 sequence::FragmentMeta {
                     insn_index: insn.index,
+                    byte_len: if insn.lift_status == "decode_error" {
+                        0
+                    } else {
+                        insn.byte_len
+                    },
                     disassembly: insn.disassembly.clone(),
                     mnemonic: insn.mnemonic.clone(),
                 },
@@ -1867,6 +1892,7 @@ fn analyze_evm(
         &architectura::evm::EVM_MANIFEST,
         ArchFamily::Evm,
         seq_opts,
+        None,
     ));
     let execution = Some(sandbox::execute_function_trace(
         &function,
@@ -1874,6 +1900,7 @@ fn analyze_evm(
         &architectura::evm::EVM_MANIFEST,
         ArchFamily::Evm,
         sandbox_cfg,
+        None,
     ));
 
     Ok(AnalyzeResponse {
@@ -1993,6 +2020,11 @@ fn analyze_wasm(
                         rel,
                         sequence::FragmentMeta {
                             insn_index: insn.index,
+                            byte_len: if insn.lift_status == "decode_error" {
+                                0
+                            } else {
+                                insn.byte_len
+                            },
                             disassembly: insn.disassembly.clone(),
                             mnemonic: insn.mnemonic.clone(),
                         },
@@ -2010,6 +2042,7 @@ fn analyze_wasm(
             &architectura::wasm::WASM_MANIFEST,
             ArchFamily::Wasm,
             seq_opts,
+            None,
         );
         let exec = sandbox::execute_function_trace(
             &func,
@@ -2017,6 +2050,7 @@ fn analyze_wasm(
             &architectura::wasm::WASM_MANIFEST,
             ArchFamily::Wasm,
             sandbox_cfg,
+            None,
         );
         (Some(seq), Some(exec))
     } else {

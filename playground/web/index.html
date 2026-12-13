@@ -105,6 +105,16 @@
             aria-label="Hex bytecode"
             placeholder="Hex bytes (spaces, 0x, # or // comments)…"
           ></textarea>
+          <div class="memory-options" id="memory-options">
+            <label class="inline-check" title="Initialize data memory from the input bytes at Base. Explicit memory entries override these bytes.">
+              <input type="checkbox" id="map-code" />
+              <span>Map code as data</span>
+            </label>
+            <label class="inline-check" title="Let the Forward stage fold eligible memory loads under this assumption.">
+              <input type="checkbox" id="forward-memory" />
+              <span>Forward loads · assume non-faulting RAM</span>
+            </label>
+          </div>
         </div>
 
         <div id="rail-pane-state" class="rail-pane">
@@ -122,6 +132,7 @@
           <button class="view-tab" data-tab="flow" role="tab" aria-selected="false" type="button">Flow Graph</button>
           <button class="view-tab" data-tab="matrix" role="tab" aria-selected="false" type="button">Spec &amp; Matrix</button>
           <button class="view-tab" data-tab="microarch" role="tab" aria-selected="false" type="button">Bit-Level RTL</button>
+          <button class="view-tab" data-tab="bytes" role="tab" aria-selected="false" type="button" title="Byte origins in the concrete trace (5)">Bytes</button>
         </nav>
 
         <span class="hairline-v" aria-hidden="true"></span>
@@ -154,7 +165,7 @@
 
       <!-- Edge-to-Edge Scrollable View Area -->
       <div class="canvas-scroll" id="canvas-scroll">
-        <div id="inspector-empty" class="empty-state">
+        <div id="inspector-empty" class="empty-state" role="status">
           <p class="empty-title">No bytecode loaded</p>
           <p class="empty-sub">Select an example in the top bar or enter hex bytes in the left rail.</p>
         </div>
