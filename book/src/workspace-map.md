@@ -8,7 +8,7 @@ Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.100
 | --- | --- | --- | --- | --- |
 | `architectura-core` | `IrEmitter` trait, `SemProgram` micro-op VM & verifier, `ArchManifest`, `DecodeContext`, `ControlEffect` / `SemanticControl`, `Choice`, `OpaqueIntrinsic`, canonical wire encoder | `[]` | `serde` (RON/JSON artifact loading & serialization) | MIT |
 | `architectura-lang` | Asem compiler library (lexer, parser, lowerer, Rust & `.asemc` emitter, parallel `SemanticsBuild` driver for `build.rs`) | `[]` | `serde` | MIT |
-| `architectura` | Unified user-facing library re-exporting `architectura::core` plus IR, simplification, recording, reference execution, symbolic execution, LLVM lowering, and all native ISA / bytecode VM frontends | `["ir", "simplify", "record", "reference", "symex"]` | `x86`, `x86-semantics`, `arm64`, `arm64-semantics`, `arm64-guest`, `wasm`, `evm`, `cil`, `lua`, `lua-runtime`, `python`, `transform-check`, `llvm`, `serde`, `full` | MIT |
+| `architectura` | Unified user-facing library re-exporting `architectura::core` plus IR, simplification, recording, reference execution, symbolic execution, LLVM lowering, and all native ISA / bytecode VM frontends | `["ir", "simplify", "record", "reference"]` | `x86`, `x86-semantics`, `arm64`, `arm64-semantics`, `arm64-guest`, `wasm`, `evm`, `cil`, `lua`, `lua-runtime`, `python`, `symex`, `symex-interop`, `pcode`, `transform-check`, `llvm`, `serde`, `full` | MIT |
 
 ## Modules & Features Inside `architectura`
 
@@ -22,6 +22,7 @@ Architectura is organized as a Cargo workspace (`edition = "2024"`, MSRV **1.100
 | `architectura::record` | `record` *(default)* | `IrEmitter` action-stream recorder producing validated `RecordedInstruction` traces (`serde` adds JSON/RON serialization) |
 | `architectura::reference` | `reference` *(default)* | Independent bounded concrete reference executor (`ConcreteEnvironment`, `ReferenceEmitter`; `arm64-guest` adds AArch64 guest services) |
 | `architectura::symex` | `symex` *(opt-in from 0.5)* | Bounded symbolic execution, concolic execution, proof obligations, and validation artifacts (`transform-check` adds rewrite translation validation) |
+| `architectura::pcode` | `pcode` | Experimental raw P-Code export for a subset of little-endian AArch64 instructions |
 | `architectura::llvm` | `llvm` | Reference LLVM 21.1 IR emitter (`LlvmEmitter` via `llvm-sys`) and Register-SSA replay sink (host-only) |
 
 ### Architecture & Bytecode Frontends

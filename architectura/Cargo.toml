@@ -1,6 +1,6 @@
 [package]
 name = "architectura"
-version = "0.5.0"
+version = "0.6.0"
 description = "Standalone, IR-agnostic instruction semantics for lifting, executing, simplifying, and verifying machine code and VM bytecode."
 edition.workspace = true
 license.workspace = true
@@ -23,7 +23,7 @@ autoexamples = false
 autobenches = false
 
 [package.metadata.docs.rs]
-features = ["full", "symex-interop"]
+features = ["full", "symex-interop", "pcode"]
 
 [features]
 default = ["ir", "simplify", "record", "reference"]
