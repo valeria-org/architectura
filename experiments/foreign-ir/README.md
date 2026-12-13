@@ -1,4 +1,14 @@
-# A symbolic comparison in a foreign IR
+# Symbolic execution experiments
+
+Start with the [borrowed traversal comparison](traversal.md) for the
+handwritten, eager and lazy visitors, supported contracts and adoption
+guidance. See the [direct instruction emitter](emitter.md), [live LLVM
+refinement](live-llvm.md) and [raw P-Code interoperability](../ghidra/README.md)
+for independent comparisons. The [scaling study](scaling.md) compares longer
+loops, larger graphs, multi-instruction jobs and memory traces, and records
+the adoption decision. The original guarded scalar control follows.
+
+## Guarded scalar comparison
 
 **Finding.** A host that already lowers to Bitwright can reuse a guarded
 scalar value with one context and no second lift. The original Bitwright
@@ -45,7 +55,8 @@ at `d == 1` transfers the argument to a successor that can be missing.
 The comparison observes the appropriate payload, whether the successor
 is unresolved, and both bytes. A missing successor on both sides still
 requires comparing the live argument and memory. Agreement at an open
-cut yields `Unknown(Unresolved)`. Discovering the successor extends the
+cut yields `Unknown(Unresolved)`. A difference with an open edge returns
+`InconclusiveWithOpenEdge` with its replayed input. Discovery extends the
 saved frontier by one step. A test proves agreement with a fresh lowering.
 This is one acyclic region with one known cut identity. General CFG
 invalidation, cyclic joins and calls remain host responsibilities.
@@ -72,8 +83,10 @@ exhausted step, expression, circuit or search budgets remain inconclusive.
 undecided slice in the live context, including any guard and exactness
 flag. Inspect the guard there before its context is dropped. Only a
 search-budget result resumes the same question. The compact `compare`
-report keeps the stop category. This fixture disables speculative
-simplification and case splitting to keep the solver budget explicit.
+report keeps the stop category. Other frontends can use `solve_observing`
+to inspect the same evidence across multiple questions on one budget.
+This fixture disables speculative simplification and case splitting to
+keep the solver budget explicit.
 A serial and a three-worker run compare the complete reports including work
 counts. The [LLVM tests](tests/llvm.rs) check three directional
 refinements and replay reverse witnesses using Rust checked shifts,
@@ -81,6 +94,10 @@ unsigned division and signed division. See the [LLVM review](../../docs/llvm-sym
 for why an equality test alone is insufficient.
 
 ## Bitwright 0.34.0 migration
+
+The migration comparison used revision `8bb5cd9d` as its candidate. It
+predates the additional memory, visit and replay charges below. Use the
+same revision for both builds in a new direct vs shared comparison.
 
 The [migration results](migration.csv) compare two shared release builds.
 The baseline is Architectura v0.5.0 at `a89a10c2` with its standalone
@@ -169,7 +186,7 @@ set bits. It required four solver slices. The shift witness used a count of
 the shift into a no-op. Both implementations detected a changed domain
 with `x = 0, d = 0`, even though the totalized result bits match.
 
-[Allocation instrumentation](src/main.rs) wraps the system allocator in
+[Allocation instrumentation](src/meter/mod.rs) wraps the system allocator in
 the measurement binary only. A separate warm call measures successful
 allocations and peak live requested bytes on the calling thread, including
 temporary storage during resizing. It asserts zero retained bytes at
@@ -178,8 +195,12 @@ this measurement. The timing runs have accounting switched off.
 
 ## Resource contract
 
-The host sets limits of 64 steps, 1,024 context expressions, 8,192
-circuit nodes and 64 resumable solver slices. A slice requests at most
+The host sets limits of 64 steps, 256 visits, 512 memory operations,
+1,024 context expressions, 8,192 circuit nodes and 64 resumable solver
+slices. Count each diamond region and known successor as a visit.
+The comparison charges two initial stores and five operations per side
+(two stores, a merge and two loads). Concrete replay charges each visited
+region, a step per side and the stores on the path actually taken. A slice requests at most
 128 conflicts and 2,048 propagations. Use the actual counters, which can
 include setup work. The observed first slice reported 2,049 cumulative
 propagations. The probe checks the cancellation callback between lowering

@@ -44,6 +44,14 @@ def check_experiment():
         raise SystemExit(f"Unmatched Bitwright control and shared builds\n{control}\n{shared}")
     if interop.get("architectura") != {"ir", "simplify", "symex", "symex-interop"}:
         raise SystemExit(f"Unexpected foreign IR features\n{shared}")
+    for feature in ("emitter", "live-llvm", "typed-pcode"):
+        tree, packages, engine = resolve(*manifest, "--no-default-features", "--features", feature)
+        flags = packages.get("architectura", set())
+        if engine != baseline or "symex-interop" not in flags or (
+            ("llvm-sys" in packages) != (feature == "live-llvm")
+            or ("pcode" in flags) != (feature == "typed-pcode")
+        ):
+            raise SystemExit(f"Unexpected dependencies for {feature}\n{tree}")
     check_bitwright(interop, actual, proofs=True)
     for proofs in (False, True):
         flags = ["--features", "batch"] if proofs else []
@@ -52,6 +60,17 @@ def check_experiment():
         if proofs and versions != baseline:
             raise SystemExit(f"Batch and foreign IR use different versions: {versions} {baseline}")
     print("OK foreign IR and isolated batch feature controls")
+
+
+def check_pcode():
+    for args in (
+        ("-p", "architectura", "--no-default-features", "--features", "pcode"),
+        ("--manifest-path", "experiments/ghidra/Cargo.toml"),
+    ):
+        tree, packages, engine = resolve(*args)
+        if "pcode" not in packages.get("architectura", set()) or engine or "llvm-sys" in packages:
+            raise SystemExit(f"Expected standalone raw P-Code export for {args}\n{tree}")
+        print(f"OK raw P-Code without Bitwright or LLVM: {' '.join(args)}")
 
 
 def check(enabled, *args):
@@ -78,6 +97,7 @@ def check(enabled, *args):
 
 if __name__ == "__main__":
     check_experiment()
+    check_pcode()
     check(False)
     check(False, "-p", "architectura")
     check(False, "-p", "architectura", "--no-default-features")

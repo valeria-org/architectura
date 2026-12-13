@@ -1,6 +1,15 @@
-//! A deliberately tiny foreign SSA diamond. The host owns the meaning of its
-//! operations and its edges. There is no Architectura Function or ExprArena.
-//! The baseline build changes only the scalar implementation in direct.rs.
+//! Independent symbolic execution experiments. The host owns operations,
+//! edges and validation. The original diamond below remains the control
+//! for scalar interop. See [borrowed] for the traversal comparison.
+
+pub mod borrowed;
+pub mod driver;
+#[cfg(feature = "emitter")]
+pub mod emitter;
+#[cfg(feature = "live-llvm")]
+pub mod live_llvm;
+#[cfg(feature = "typed-pcode")]
+pub mod typed_pcode;
 
 use bitwright::memory::{Endian, Memory, Version};
 use bitwright::prove::{Config, Limits as Search, Outcome, Question, Unknown};
@@ -46,11 +55,13 @@ pub const BASE: Diamond = Diamond {
     successor: Some(1),
 };
 
-/// Deterministic limits for the fixed-shape traversal, expression context and
-/// prover. The model has exactly two byte addresses, one join and no loops.
+/// Shared deterministic job limits. The host also sets the expression
+/// context cap and enforces a separate memory ceiling.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub steps: u32,
+    pub visits: u32,
+    pub memory_ops: u32,
     pub expressions: u32,
     pub circuit_nodes: usize,
     pub solver_slices: u32,
@@ -60,6 +71,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             steps: 64,
+            visits: 256,
+            memory_ops: 512,
             expressions: 1024,
             circuit_nodes: 8192,
             solver_slices: 64,
@@ -70,6 +83,9 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     pub steps: u32,
+    pub visits: u32,
+    pub memory_ops: u32,
+    pub forks: u32,
     pub expressions: usize,
     pub questions: u32,
     pub slices: u32,
@@ -83,6 +99,13 @@ pub struct Work {
 pub enum Stop {
     Cancelled,
     Steps,
+    Visits,
+    Memory,
+    #[cfg(feature = "emitter")]
+    LiftLimit(architectura::core::LimitExceeded),
+    MissingCoverage,
+    MissingDefinition,
+    StaleFrontier,
     Expressions,
     Circuit,
     Search,
@@ -140,6 +163,8 @@ impl Input {
 pub enum Verdict {
     Equal,
     Different(Input),
+    /// The replay differs at a partial observation. Discovery can change it.
+    InconclusiveWithOpenEdge(Input),
     Unknown(Stop),
 }
 
@@ -191,35 +216,64 @@ pub fn interpret(ir: Diamond, input: Input) -> Result<Observation, Stop> {
     })
 }
 
-struct Budget<'a> {
-    limits: Limits,
-    work: Work,
-    cancelled: &'a mut dyn FnMut(&Work) -> bool,
-    observe_unknown: &'a mut dyn FnMut(&Context, &Unknown),
+pub struct Budget<'a> {
+    pub limits: Limits,
+    pub work: Work,
+    pub cancelled: &'a mut dyn FnMut(&Work) -> bool,
 }
 
 impl Budget<'_> {
-    fn undecided(&mut self, cx: &Context, reason: &Unknown) -> Stop {
-        (self.observe_unknown)(cx, reason);
+    fn undecided(
+        &mut self,
+        cx: &Context,
+        reason: &Unknown,
+        prior_nodes: usize,
+        observe: &mut dyn FnMut(&Context, &Unknown),
+    ) -> Stop {
+        observe(cx, reason);
         match reason.reason() {
             Unknown::Budget { .. } => Stop::Search,
             Unknown::TooLarge { nodes } => {
-                self.work.circuit_nodes = self.work.circuit_nodes.max(*nodes);
+                self.work.circuit_nodes = self
+                    .work
+                    .circuit_nodes
+                    .max(prior_nodes.saturating_add(*nodes));
                 Stop::Circuit
             }
             _ => Stop::Unsupported,
         }
     }
 
-    fn poll(&mut self, cx: &Context) -> Result<(), Stop> {
+    pub fn poll(&mut self, cx: &Context) -> Result<(), Stop> {
         self.work.expressions = cx.len();
+        if self.work.expressions > self.limits.expressions as usize {
+            return Err(Stop::Expressions);
+        }
         if (self.cancelled)(&self.work) {
             return Err(Stop::Cancelled);
         }
         Ok(())
     }
 
-    fn step(&mut self, cx: &Context) -> Result<(), Stop> {
+    pub fn visit(&mut self, cx: &Context) -> Result<(), Stop> {
+        self.poll(cx)?;
+        if self.work.visits >= self.limits.visits {
+            return Err(Stop::Visits);
+        }
+        self.work.visits += 1;
+        Ok(())
+    }
+
+    pub fn memory(&mut self, cx: &Context) -> Result<(), Stop> {
+        self.poll(cx)?;
+        if self.work.memory_ops >= self.limits.memory_ops {
+            return Err(Stop::Memory);
+        }
+        self.work.memory_ops += 1;
+        Ok(())
+    }
+
+    pub fn step(&mut self, cx: &Context) -> Result<(), Stop> {
         self.poll(cx)?;
         if self.work.steps >= self.limits.steps {
             return Err(Stop::Steps);
@@ -242,7 +296,7 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn new(cx: &mut Context, memory: &mut Memory) -> Result<Self, Stop> {
+    fn new(cx: &mut Context, memory: &mut Memory, b: &mut Budget<'_>) -> Result<Self, Stop> {
         let x = cx.symbol(SymbolKey::U64(0), Width::W8)?;
         let d = cx.symbol(SymbolKey::U64(1), Width::W8)?;
         let count = cx.symbol(SymbolKey::U64(2), Width::W16)?;
@@ -252,7 +306,9 @@ impl Inputs {
         let yes = cx.ult(x, high)?;
         let taken = cx.eq(d, one)?;
         let other = cx.not(taken)?;
+        b.memory(cx)?;
         let initial = memory.store(cx, memory.initial(), zero, x)?;
+        b.memory(cx)?;
         let initial = memory.store(cx, initial, one, d)?;
         Ok(Self {
             x,
@@ -345,6 +401,7 @@ impl Frontier {
         ir: Diamond,
         b: &mut Budget<'_>,
     ) -> Result<Self, Stop> {
+        b.visit(cx)?;
         b.step(cx)?;
         let yes = i.lower(cx, ir.yes)?;
         b.step(cx)?;
@@ -359,6 +416,7 @@ impl Frontier {
         let mut written = i.initial;
         for (addr, value) in writes {
             b.step(cx)?;
+            b.memory(cx)?;
             written = memory.store(cx, written, addr, value)?;
         }
         b.step(cx)?;
@@ -366,12 +424,13 @@ impl Frontier {
         b.step(cx)?;
         let value = Value::merge(cx, Value::total(i.yes), yes, no)?;
         b.step(cx)?;
+        b.memory(cx)?;
         let joined = memory.merge(cx, i.yes, written, i.initial)?;
         b.step(cx)?;
-        let cells = [
-            memory.load(cx, joined, i.zero, 1)?,
-            memory.load(cx, joined, i.one, 1)?,
-        ];
+        b.memory(cx)?;
+        let first = memory.load(cx, joined, i.zero, 1)?;
+        b.memory(cx)?;
+        let cells = [first, memory.load(cx, joined, i.one, 1)?];
         let mut state = Self {
             value,
             cells,
@@ -384,6 +443,7 @@ impl Frontier {
     }
 
     fn extend(&mut self, cx: &mut Context, add: u8, b: &mut Budget<'_>) -> Result<(), Stop> {
+        b.visit(cx)?;
         b.step(cx)?;
         let k = cx.constant_u64(Width::W8, u64::from(add))?;
         let bits = cx.add(self.value.bits(), k)?;
@@ -421,17 +481,33 @@ impl Frontier {
     }
 }
 
-fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict, Stop> {
+pub type Model = Vec<(SymbolKey, bitwright::BitVec)>;
+
+/// Return a counterexample to agreement, or None after a completed proof.
+/// The host must replay the model against its own concrete semantics.
+/// The scalar result cannot carry an array assignment, so a refutation
+/// requiring one is inconclusive.
+pub fn solve(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Option<Model>, Stop> {
+    solve_observing(cx, mismatch, b, &mut |_, _| {})
+}
+
+/// As in [solve], with access to each undecided slice and its live guard.
+pub fn solve_observing(
+    cx: &mut Context,
+    mismatch: Expr,
+    b: &mut Budget<'_>,
+    observe: &mut dyn FnMut(&Context, &Unknown),
+) -> Result<Option<Model>, Stop> {
     b.step(cx)?;
-    if b.limits.circuit_nodes == 0 {
+    if b.work.circuit_nodes >= b.limits.circuit_nodes {
         return Err(Stop::Circuit);
     }
-    if b.limits.solver_slices == 0 {
+    if b.work.slices >= b.limits.solver_slices {
         return Err(Stop::Search);
     }
     // Construction is one non-preemptible unit. Disable speculative pre-solving.
     let mut cfg = Config::default();
-    cfg.max_nodes = b.limits.circuit_nodes;
+    cfg.max_nodes = b.limits.circuit_nodes - b.work.circuit_nodes;
     cfg.simplify = false;
     cfg.samples = 0;
     cfg.early_enumeration_bits = 0;
@@ -445,8 +521,9 @@ fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict
     let property = cx.not(mismatch)?;
     b.work.questions += 1;
     let mut question = Question::valid(cx, property, &cfg)?;
-    b.work.circuit_nodes = question.stats().nodes;
-    for _ in 0..b.limits.solver_slices {
+    let previous = b.work;
+    b.work.circuit_nodes += question.stats().nodes;
+    while b.work.slices < b.limits.solver_slices {
         b.poll(cx)?;
         b.work.slices += 1;
         let answer = question.solve(
@@ -457,12 +534,12 @@ fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict
             },
         )?;
         let stats = question.stats();
-        b.work.circuit_nodes = stats.nodes;
-        b.work.propagations = stats.propagations;
-        b.work.conflicts = stats.conflicts;
-        b.work.decisions = stats.decisions;
+        b.work.circuit_nodes = previous.circuit_nodes + stats.nodes;
+        b.work.propagations = previous.propagations + stats.propagations;
+        b.work.conflicts = previous.conflicts + stats.conflicts;
+        b.work.decisions = previous.decisions + stats.decisions;
         if let Outcome::Unknown(reason) = answer {
-            let stop = b.undecided(cx, &reason);
+            let stop = b.undecided(cx, &reason, previous.circuit_nodes, observe);
             b.poll(cx)?;
             if stop == Stop::Search {
                 continue;
@@ -471,30 +548,62 @@ fn prove(cx: &mut Context, mismatch: Expr, b: &mut Budget<'_>) -> Result<Verdict
         }
         b.poll(cx)?;
         match answer {
-            Outcome::Proved(_) => return Ok(Verdict::Equal),
-            Outcome::Refuted(model) => {
-                return Ok(Verdict::Different(Input::from_model(model)?));
+            Outcome::Proved(_) => return Ok(None),
+            Outcome::Refuted(_) if question.array_model().is_some() => {
+                return Err(Stop::Unsupported)
             }
+            Outcome::Refuted(model) => return Ok(Some(model)),
             _ => return Err(Stop::Unsupported),
         }
     }
     Err(Stop::Search)
 }
 
-fn run(cx: &mut Context, l: Diamond, r: Diamond, b: &mut Budget<'_>) -> Result<Verdict, Stop> {
+fn run(
+    cx: &mut Context,
+    l: Diamond,
+    r: Diamond,
+    b: &mut Budget<'_>,
+    observe: &mut dyn FnMut(&Context, &Unknown),
+) -> Result<Verdict, Stop> {
     b.step(cx)?;
     // Cells 0 and 1 are seeded from x and d. Every address is 0, 1 or x&1.
     // State outside this two-cell fixture is explicitly zero so a symbolic
     // read-through during a merge cannot invent additional model inputs.
     let mut memory = Memory::new("bytes", Width::W8, Width::W8, Endian::Little).zeroed();
-    let inputs = Inputs::new(cx, &mut memory)?;
+    let inputs = Inputs::new(cx, &mut memory, b)?;
     let left = Frontier::lower(cx, &mut memory, &inputs, l, b)?;
     let right = Frontier::lower(cx, &mut memory, &inputs, r, b)?;
     let mismatch = left.mismatch(cx, &inputs, right, b)?;
-    let verdict = prove(cx, mismatch, b)?;
+    let verdict = match solve_observing(cx, mismatch, b, observe)? {
+        None => Verdict::Equal,
+        Some(model) => Verdict::Different(Input::from_model(model)?),
+    };
+    let incomplete = l.successor.is_none() || r.successor.is_none();
     match verdict {
-        Verdict::Different(w) if interpret(l, w)? == interpret(r, w)? => Err(Stop::BadWitness),
-        Verdict::Equal if l.successor.is_none() || r.successor.is_none() => Err(Stop::Unresolved),
+        Verdict::Different(w) => {
+            let mut replay = |graph: Diamond| {
+                b.visit(cx)?;
+                b.step(cx)?;
+                if w.x < 128 {
+                    b.memory(cx)?;
+                    b.memory(cx)?;
+                }
+                if w.d == 1 && graph.successor.is_some() {
+                    b.visit(cx)?;
+                }
+                interpret(graph, w)
+            };
+            if replay(l)? == replay(r)? {
+                return Err(Stop::BadWitness);
+            }
+            Ok(if incomplete {
+                Verdict::InconclusiveWithOpenEdge(w)
+            } else {
+                verdict
+            })
+        }
+        Verdict::Equal if incomplete => Err(Stop::Unresolved),
         _ => Ok(verdict),
     }
 }
@@ -523,12 +632,11 @@ pub fn compare_observing(
         limits,
         work: Work::default(),
         cancelled: &mut cancel,
-        observe_unknown: &mut observe_unknown,
     };
     let mut cx = Context::new();
     cx.set_max_nodes(limits.expressions);
-    let verdict = run(&mut cx, l, r, &mut b).unwrap_or_else(Verdict::Unknown);
-    b.work.expressions = cx.len();
+    let answer = run(&mut cx, l, r, &mut b, &mut observe_unknown);
+    let verdict = b.poll(&cx).and(answer).unwrap_or_else(Verdict::Unknown);
     Report {
         verdict,
         work: b.work,

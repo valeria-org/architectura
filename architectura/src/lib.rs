@@ -11,6 +11,7 @@
 //! - `reference` *(feature `reference`, default)* — Concrete reference interpreter (`ConcreteEnvironment`).
 //! - `symex` *(feature `symex`, opt-in)* — Bounded symbolic and concolic execution with Bitwright.
 //! - `llvm` *(feature `llvm`)* — LLVM 21 IR emission backend.
+//! - `pcode` *(feature `pcode`)* — Experimental raw P-Code export of one instruction.
 //! - **ISA & VM frontends:** `x86` (`x86` / `x86-semantics`), `arm64` (`arm64` / `arm64-semantics`), `wasm`, `evm`, `cil`, `lua` (+ `lua-runtime`), and `python`.
 
 pub use architectura_core as core;
@@ -41,6 +42,10 @@ pub mod symex;
 
 #[cfg(feature = "llvm")]
 pub mod llvm;
+
+#[cfg(feature = "pcode")]
+#[forbid(unsafe_code)]
+pub mod pcode;
 
 #[cfg(feature = "x86-semantics")]
 pub mod x86;

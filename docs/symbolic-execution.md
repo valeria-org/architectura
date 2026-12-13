@@ -21,6 +21,20 @@ and overlaps with Bitwright. The [foreign IR experiment](../experiments/foreign-
 compares a direct Bitwright implementation with the scalar interface. See also the
 [LLVM and Taroo integration guide](llvm-symbolic-integration.md).
 
+## Experimental adapters
+
+The [borrowed execution study](../experiments/foreign-ir/traversal.md)
+measures traversal separately from the original guarded scalar comparison.
+The generic driver, direct symbolic emitter, live LLVM visitor and typed
+P-Code reader remain in an unpublished workspace. Existing native
+verification APIs and default features are unchanged.
+
+For a consumer of raw operations, the separate optional `pcode` feature
+exports a single checked instruction using the supported AArch64 profile.
+See the [Ghidra pilot](../experiments/ghidra/README.md) for the language
+layout, restrictions and independent execution tests. The Rust exporter
+requires neither a symbolic engine nor a JVM.
+
 ## Rust migration
 
 For an application using the symbolic APIs, add the feature **before**
